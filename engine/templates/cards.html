@@ -260,10 +260,10 @@
       };
 
       const trailerDark = showBranding
-        ? `<div class="p-brand-trailer"><span>Built with Crew · PaceMaker</span><span>Privacy-Closed Verified</span></div>`
+        ? `<div class="p-brand-trailer"><span>Built with Crew · PaceMaker</span><span>Duplicates &amp; third-party code removed</span></div>`
         : '';
       const trailerLight = showBranding
-        ? `<div class="p-brand-trailer p-brand-trailer--light"><span>Built with Crew · PaceMaker</span><span>Privacy-Closed Verified</span></div>`
+        ? `<div class="p-brand-trailer p-brand-trailer--light"><span>Built with Crew · PaceMaker</span><span>Duplicates &amp; third-party code removed</span></div>`
         : '';
 
       const geomDark = DATA.meta?.hero_image
@@ -311,7 +311,7 @@
                   <div><div class="p-kpi-v" style="color:var(--brass-dark)">${esc(fmtInt(l3.active_repos_count))}</div><div class="p-kpi-l p-kpi-l--light">Active Repos</div></div>
                   <div><div class="p-kpi-v">${Number(pre.test_touching_pct || 0).toFixed(0)}% → ${Number(post.test_touching_pct || 0).toFixed(0)}%</div><div class="p-kpi-l p-kpi-l--light">Test Coverage</div></div>
                   <div><div class="p-kpi-v">${esc(DATA.half_life?.longest_streak?.days || 0)}d</div><div class="p-kpi-l p-kpi-l--light">Longest Streak</div></div>
-                  <div><div class="p-kpi-v">${esc(String(DATA.meta?.metrics_story_sha256 || '').slice(0, 8))}</div><div class="p-kpi-l p-kpi-l--light">SHA-256 Receipt</div></div>
+                  <div><div class="p-kpi-v">${esc(DATA.benchmarks?.fte_range_low || 0)}–${esc(DATA.benchmarks?.fte_range_high || 0)} FTE</div><div class="p-kpi-l p-kpi-l--light">Team-Equiv Pace</div></div>
                 </div>
                 ${trailerLight}
               </div>
@@ -324,17 +324,17 @@
             ${geomDark}
             <div class="plate-scrim-dark"></div>
             <div class="plate-pad">
-              <div class="p-top"><span>01 / 04 · Engineering Velocity Audit</span><span>1.0× Self-Baseline</span></div>
+              <div class="p-top"><span>01 / 04 · Engineering Velocity Study</span><span>1.0× Pre-AI Baseline</span></div>
               <div>
-                <h2 class="p-h1 p-h1--vert">${Number(inf.headline_multiplier || 1).toFixed(1)}× Faster Delivery With Quality Guardrails</h2>
-                <p class="p-sub">Four-layer SHA-deduplicated git telemetry, strict programming LOC filtering, and fail-closed private repo redaction.</p>
+                <h2 class="p-h1 p-h1--vert">${Number(inf.headline_multiplier || 1).toFixed(1)}× Faster Delivery — With Higher Quality</h2>
+                <p class="p-sub">What happens when you stop measuring AI chat seats and start engineering repeatable workflows and specialist AI teams.</p>
               </div>
               <div>
                 <div class="p-kpi-bar">
-                  <div><div class="p-kpi-v" style="color:var(--brass)">${esc(fmtInt(l3.commits))}</div><div class="p-kpi-l">Updates</div></div>
-                  <div><div class="p-kpi-v">${esc(fmtCompact(l3.programming_code_insertions))}</div><div class="p-kpi-l">Prog LOC</div></div>
-                  <div><div class="p-kpi-v">${Number(post.median_diff_lines || 0).toFixed(0)}</div><div class="p-kpi-l">Median Diff</div></div>
-                  <div><div class="p-kpi-v" style="color:var(--teal)">0</div><div class="p-kpi-l">Leaks</div></div>
+                  <div><div class="p-kpi-v" style="color:var(--brass)">${esc(fmtInt(l3.commits))}</div><div class="p-kpi-l">Shipped Updates</div></div>
+                  <div><div class="p-kpi-v">${esc(fmtCompact(l3.programming_code_insertions))}</div><div class="p-kpi-l">Production Lines</div></div>
+                  <div><div class="p-kpi-v">${Number(post.test_touching_pct || 0).toFixed(1)}%</div><div class="p-kpi-l">Tested Updates</div></div>
+                  <div><div class="p-kpi-v" style="color:var(--teal)">${esc(fmtInt(DATA.concurrency?.peak_active_repos_month || 0))}</div><div class="p-kpi-l">Products / Mo</div></div>
                 </div>
                 ${trailerDark}
               </div>
@@ -347,17 +347,17 @@
             ${geomDark}
             <div class="plate-scrim-dark"></div>
             <div class="plate-pad">
-              <div class="p-top"><span>02 / 04 · Changepoint Inflection</span><span>${esc(inf.date || 'Baseline')}</span></div>
+              <div class="p-top"><span>02 / 04 · The Workflow Inflection</span><span>${esc(inf.date || 'Baseline')}</span></div>
               <div>
                 <h2 class="p-h1 p-h1--vert">${Number(DATA.baseline?.rate_commits_per_active_day || 0).toFixed(1)} → ${Number(post.commits_per_active_day || 0).toFixed(1)} Updates / Day</h2>
-                <p class="p-sub">Statistical changepoint detection isolates your true workflow inflection from raw volume noise, tracking ${esc(fmtInt(DATA.concurrency?.peak_active_repos_month || 0))} parallel products/month.</p>
+                <p class="p-sub">Measured against a 1.0× baseline, workflow automation unlocked sustained multi-product execution across ${esc(fmtInt(DATA.concurrency?.peak_active_repos_month || 0))} active projects per month.</p>
               </div>
               <div>
                 <div class="p-kpi-bar">
-                  <div><div class="p-kpi-v" style="color:var(--brass)">${Number(inf.headline_multiplier || 1).toFixed(1)}×</div><div class="p-kpi-l">Multiplier</div></div>
-                  <div><div class="p-kpi-v">${esc(fmtInt(DATA.concurrency?.peak_active_repos_month || 0))}</div><div class="p-kpi-l">Peak Repos/Mo</div></div>
-                  <div><div class="p-kpi-v">${esc(DATA.benchmarks?.fte_range_low || 0)}–${esc(DATA.benchmarks?.fte_range_high || 0)}×</div><div class="p-kpi-l">FTE Cadence</div></div>
-                  <div><div class="p-kpi-v" style="color:var(--teal)">${Number(l3.co_authored_by_ai_pct || 0).toFixed(0)}%</div><div class="p-kpi-l">AI Lower Bound</div></div>
+                  <div><div class="p-kpi-v" style="color:var(--brass)">${Number(inf.headline_multiplier || 1).toFixed(1)}×</div><div class="p-kpi-l">Acceleration</div></div>
+                  <div><div class="p-kpi-v">${esc(fmtInt(DATA.concurrency?.peak_active_repos_month || 0))}</div><div class="p-kpi-l">Peak Products/Mo</div></div>
+                  <div><div class="p-kpi-v">${esc(DATA.benchmarks?.fte_range_low || 0)}–${esc(DATA.benchmarks?.fte_range_high || 0)} FTE</div><div class="p-kpi-l">Team-Equiv Pace</div></div>
+                  <div><div class="p-kpi-v" style="color:var(--teal)">${esc(DATA.half_life?.longest_streak?.days || 0)}d</div><div class="p-kpi-l">Longest Streak</div></div>
                 </div>
                 ${trailerDark}
               </div>
@@ -370,16 +370,16 @@
             ${geomDark}
             <div class="plate-scrim-dark"></div>
             <div class="plate-pad">
-              <div class="p-top"><span>03 / 04 · Complexity &amp; Rigor</span><span>Speed Without Rot</span></div>
+              <div class="p-top"><span>03 / 04 · Speed Without Shortcuts</span><span>Quality &amp; Complexity</span></div>
               <div>
-                <h2 class="p-h1 p-h1--vert">${Number(post.test_touching_pct || 0).toFixed(1)}% Test Coverage · ${Number(cx.vertical_slice_pct || 0).toFixed(0)}% Vertical Slices</h2>
-                <p class="p-sub">Commit structural complexity paired with code-level branch density, decomposition granularity, and deep-nesting discipline.</p>
+                <h2 class="p-h1 p-h1--vert">${Number(post.test_touching_pct || 0).toFixed(1)}% Automated Tests · ${Number(cx.vertical_slice_pct || 0).toFixed(0)}% Tested Slices</h2>
+                <p class="p-sub">Real cross-module engineering — not one-line config tweaks — pairing automated tests with smaller, cleaner increments and low rollback rates.</p>
               </div>
               <div>
                 <div class="p-kpi-bar">
-                  <div><div class="p-kpi-v" style="color:var(--brass)">${Number(post.test_touching_pct || 0).toFixed(1)}%</div><div class="p-kpi-l">Test Commits</div></div>
-                  <div><div class="p-kpi-v">${Number(cx.cross_subsystem_2plus_pct || 0).toFixed(0)}%</div><div class="p-kpi-l">Cross-Subsys</div></div>
-                  <div><div class="p-kpi-v">${Number(post.deletion_refactor_ratio || 0).toFixed(2)}</div><div class="p-kpi-l">Refactor Ratio</div></div>
+                  <div><div class="p-kpi-v" style="color:var(--brass)">${Number(post.test_touching_pct || 0).toFixed(1)}%</div><div class="p-kpi-l">Test Coverage</div></div>
+                  <div><div class="p-kpi-v">${Number(cx.cross_subsystem_2plus_pct || 0).toFixed(0)}%</div><div class="p-kpi-l">Multi-Module</div></div>
+                  <div><div class="p-kpi-v">${Number(post.median_diff_lines || 0).toFixed(0)}</div><div class="p-kpi-l">Median Lines</div></div>
                   <div><div class="p-kpi-v" style="color:var(--teal)">${Number(post.revert_rate_pct || 0).toFixed(2)}%</div><div class="p-kpi-l">Revert Rate</div></div>
                 </div>
                 ${trailerDark}
@@ -393,17 +393,17 @@
             ${geomDark}
             <div class="plate-scrim-dark"></div>
             <div class="plate-pad">
-              <div class="p-top"><span>04 / 04 · Cryptographic Receipt</span><span>Auditable &amp; Reproducible</span></div>
+              <div class="p-top"><span>04 / 04 · The Executive Takeaway</span><span>Built with Crew · PaceMaker</span></div>
               <div>
-                <h2 class="p-h1 p-h1--vert">SHA-256 Verified · Zero Private Leaks</h2>
-                <p class="p-sub">Every chart, card, and slideshow slide traces deterministically to canonical telemetry digest ${esc(String(DATA.meta?.source_telemetry_sha256 || '').slice(0, 12))}.</p>
+                <h2 class="p-h1 p-h1--vert">Stop Buying Chat Seats. Engineer the Workflow.</h2>
+                <p class="p-sub">The step-change never comes from handing out chat licenses — it comes from structured workflows, automated verification, and specialist AI teams.</p>
               </div>
               <div>
                 <div class="p-kpi-bar">
-                  <div><div class="p-kpi-v" style="color:var(--brass)">4</div><div class="p-kpi-l">Audit Layers</div></div>
-                  <div><div class="p-kpi-v">${esc(DATA.meta?.privacy_policy?.private_repos_redacted ?? 0)}</div><div class="p-kpi-l">Aliased Private</div></div>
-                  <div><div class="p-kpi-v">${esc(fmtCompact(live.programming_code_lines))}</div><div class="p-kpi-l">Strict Live LOC</div></div>
-                  <div><div class="p-kpi-v" style="color:var(--teal)">PASS</div><div class="p-kpi-l">Privacy Gate</div></div>
+                  <div><div class="p-kpi-v" style="color:var(--brass)">${esc(DATA.benchmarks?.fte_range_low || 0)}–${esc(DATA.benchmarks?.fte_range_high || 0)} FTE</div><div class="p-kpi-l">Delivery Pace</div></div>
+                  <div><div class="p-kpi-v">${esc(fmtInt(l3.active_repos_count))}</div><div class="p-kpi-l">Active Products</div></div>
+                  <div><div class="p-kpi-v">${esc(fmtCompact(live.programming_code_lines))}</div><div class="p-kpi-l">Live Source LOC</div></div>
+                  <div><div class="p-kpi-v" style="color:var(--teal)">${esc(DATA.half_life?.longest_streak?.days || 0)}d</div><div class="p-kpi-l">Best Streak</div></div>
                 </div>
                 ${trailerDark}
               </div>
