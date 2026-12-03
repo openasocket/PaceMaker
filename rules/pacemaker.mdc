@@ -1,0 +1,17 @@
+---
+description: "Reproducible git velocity auditing, tool/harness inflection analysis, executive/technical interactive reports, 10-chapter Year-in-Review Wrapped decks, and 2x DPR LinkedIn visual stat cards."
+alwaysApply: false
+---
+
+# PaceMaker (`/pacemaker`) — Cursor IDE & Cursor CLI (`cursor-cli`) Agent Rule
+
+Reproducible git velocity auditing, tool/harness inflection analysis, executive/technical HTML reports, 10-chapter Year-in-Review Wrapped decks, and `2x` DPR LinkedIn visual stat cards.
+
+- **Alter Egos:** Cadence Carl (`carl`, default) & Cadence Clara (`clara`)
+- **Gates:** Reproducible-Telemetry · Inflection-Verified · Privacy-Closed
+- **Skills:** `/pacemaker`, `/pacemaker-audit`, `/pacemaker-inflection`, `/pacemaker-report`, `/pacemaker-executive`
+- **Wire Envelope:** `[PACEMAKER-AUDIT]`
+- **Primary Ruleset:** Follow `skills/pacemaker/SKILL.md` and `AGENTS.md` when active.
+- **Single-Owner Store:** `.pacemaker.json` (never mutate sibling Crew stores).
+- **Cursor IDE & Cursor CLI:** Compatible with both Cursor IDE (`cursor`) and Cursor CLI (`cursor-cli` / `cursor-agent` / `agent`) via `~/.cursor/{skills,agents,rules,hooks.json}`.
+- **Standalone Standby:** Dormant by default until invoked via `/pacemaker <prompt>`, `/pacemaker on`, or `/crew on`.

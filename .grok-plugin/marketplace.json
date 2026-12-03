@@ -1,0 +1,11 @@
+{
+  "name": "pacemaker",
+  "plugins": [
+    {
+      "name": "pacemaker",
+      "description": "Reproducible git velocity auditing, tool/harness inflection analysis, executive/technical interactive reports, 10-chapter Year-in-Review Wrapped decks, and 2x DPR LinkedIn visual stat cards.",
+      "source": "./",
+      "category": "productivity"
+    }
+  ]
+}

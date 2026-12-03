@@ -1,0 +1,23 @@
+{
+  "name": "pacemaker",
+  "displayName": "PaceMaker",
+  "version": "0.1.0",
+  "description": "Reproducible git velocity auditing, tool/harness inflection analysis, executive/technical interactive reports, 10-chapter Year-in-Review Wrapped decks, and 2x DPR LinkedIn visual stat cards.",
+  "author": {
+    "name": "pacemaker contributors"
+  },
+  "license": "AGPL-3.0-only",
+  "keywords": [
+    "git-analytics",
+    "engineering-velocity",
+    "ai-harness-inflection",
+    "year-in-review",
+    "executive-reporting",
+    "cursor-cli",
+    "multi-agent-crew"
+  ],
+  "rules": "./rules",
+  "skills": "./skills",
+  "agents": "./agents",
+  "hooks": "./hooks/cursor-hooks.json"
+}

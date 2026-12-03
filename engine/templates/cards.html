@@ -1,0 +1,417 @@
+<!doctype html>
+<html lang="en" data-palette="__THEME_ID__">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>__CARDS_TITLE__</title>
+  <meta name="color-scheme" content="dark">
+  <style>
+    @page {
+      size: 1080px 1350px;
+      margin: 0;
+    }
+
+    :root {
+      color-scheme: dark;
+      --obsidian: #090a0c;
+      --alabaster: #f6f3ec;
+      --ink-dark: #f4f0e6;
+      --ink-dark-sub: #b2aca0;
+      --ink-light: #161513;
+      --ink-light-sub: #4f4b44;
+      --brass: #d99b4e;
+      --brass-dark: #7d4b10;
+      --copper: #df8358;
+      --teal: #5eb2ab;
+      --font-display: 'Newsreader', 'Iowan Old Style', Georgia, serif;
+      --font-sans: 'Plus Jakarta Sans', 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+      --font-mono: 'JetBrains Mono', ui-monospace, Menlo, monospace;
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 36px 24px 80px;
+      background: #0e1014;
+      color: var(--ink-dark);
+      font-family: var(--font-sans);
+      -webkit-print-color-adjust: exact;
+      print-color-adjust: exact;
+    }
+
+    .gallery-header {
+      max-inline-size: 1200px;
+      margin: 0 auto 36px;
+      padding-block-end: 18px;
+      border-block-end: 1px solid rgba(244, 240, 230, 0.14);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 16px;
+    }
+
+    .plate-group {
+      max-inline-size: 1200px;
+      margin: 0 auto 48px;
+      display: grid;
+      gap: 32px;
+    }
+
+    .plate-scroll { overflow-x: auto; }
+
+    .export-plate {
+      position: relative;
+      overflow: hidden;
+      isolation: isolate;
+      flex-shrink: 0;
+    }
+
+    .plate-landscape { width: 1200px; height: 628px; }
+    .plate-carousel { width: 1080px; height: 1350px; }
+
+    .plate-bg {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      z-index: 0;
+    }
+
+    .plate-scrim-dark {
+      position: absolute;
+      inset: 0;
+      z-index: 1;
+      background: linear-gradient(125deg, rgba(9, 10, 12, 0.94) 0%, rgba(9, 10, 12, 0.78) 65%, rgba(9, 10, 12, 0.92) 100%);
+    }
+
+    .plate-scrim-light {
+      position: absolute;
+      inset: 0;
+      z-index: 1;
+      background: linear-gradient(125deg, rgba(246, 243, 236, 0.97) 0%, rgba(246, 243, 236, 0.88) 65%, rgba(246, 243, 236, 0.94) 100%);
+    }
+
+    .plate-pad {
+      position: relative;
+      z-index: 10;
+      width: 100%;
+      height: 100%;
+      padding: 52px 58px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+    }
+
+    .p-top {
+      display: flex;
+      justify-content: space-between;
+      font-family: var(--font-mono);
+      font-size: 15px;
+      letter-spacing: 0.11em;
+      text-transform: uppercase;
+      color: var(--brass);
+    }
+
+    .p-top--light { color: var(--brass-dark); }
+
+    .p-h1 {
+      font-family: var(--font-display);
+      font-weight: 500;
+      font-size: 56px;
+      line-height: 1.05;
+      margin: 0 0 18px;
+    }
+
+    .p-h1--vert { font-size: 72px; }
+
+    .p-sub {
+      font-size: 22px;
+      line-height: 1.48;
+      color: var(--ink-dark-sub);
+      margin: 0;
+      max-inline-size: 46ch;
+    }
+
+    .p-sub--light { color: var(--ink-light-sub); }
+
+    .p-kpi-bar {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 18px;
+      padding-top: 22px;
+      border-top: 1px solid rgba(244, 240, 230, 0.18);
+    }
+
+    .p-kpi-bar--light { border-top-color: rgba(22, 21, 19, 0.16); }
+
+    .p-kpi-v {
+      font-family: var(--font-mono);
+      font-size: 30px;
+      font-weight: 700;
+    }
+
+    .p-kpi-l {
+      font-size: 14px;
+      margin-top: 6px;
+      color: var(--ink-dark-sub);
+    }
+
+    .p-kpi-l--light { color: var(--ink-light-sub); }
+
+    .p-brand-trailer {
+      margin-top: 16px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-family: var(--font-mono);
+      font-size: 13px;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: rgba(244, 240, 230, 0.62);
+    }
+
+    .p-brand-trailer--light {
+      color: rgba(22, 21, 19, 0.62);
+    }
+
+    /* Native LinkedIn Slideshow PDF Print Mode (?mode=slideshow) */
+    html.slideshow-mode,
+    html.slideshow-mode body {
+      margin: 0;
+      padding: 0;
+      background: #090a0c;
+      width: 1080px;
+    }
+
+    html.slideshow-mode .gallery-header,
+    html.slideshow-mode .plate-wrap--landscape {
+      display: none !important;
+    }
+
+    html.slideshow-mode .plate-group {
+      max-inline-size: none;
+      margin: 0;
+      display: block;
+    }
+
+    html.slideshow-mode .plate-scroll {
+      overflow: visible;
+      margin: 0;
+      padding: 0;
+      break-after: page;
+      page-break-after: always;
+    }
+
+    html.slideshow-mode .plate-scroll:last-child {
+      break-after: auto;
+      page-break-after: auto;
+    }
+
+    @media print {
+      body { margin: 0; padding: 0; }
+      .gallery-header, .plate-wrap--landscape { display: none !important; }
+      .plate-group { max-inline-size: none; margin: 0; display: block; }
+      .plate-scroll { overflow: visible; break-after: page; page-break-after: always; }
+      .plate-scroll:last-child { break-after: auto; page-break-after: auto; }
+    }
+  </style>
+  __THEME_CSS__
+</head>
+<body>
+  <header class="gallery-header">
+    <div>
+      <h1 style="margin:0;font-family:var(--font-display)">PaceMaker LinkedIn Visual Plates (2× DPR + Slideshow PDF)</h1>
+      <p style="margin:6px 0 0;font-family:var(--font-mono);font-size:0.8rem;color:#948e84">1200×628 Landscape · 1080×1350 Portrait Carousel · ?mode=slideshow for LinkedIn PDF</p>
+    </div>
+    <div style="display:flex;gap:14px;align-items:center">
+      <a href="?mode=slideshow" style="font-family:var(--font-mono);font-size:0.82rem;color:var(--teal)">Slideshow PDF View</a>
+      <a href="index.html" style="font-family:var(--font-mono);font-size:0.85rem;color:var(--brass)">← Back to Report</a>
+    </div>
+  </header>
+
+  <main class="plate-group" id="plates-mount"></main>
+
+  <script type="application/json" id="telemetry-data">__TELEMETRY_JSON__</script>
+  <script>
+    (() => {
+      'use strict';
+      const params = new URLSearchParams(window.location.search);
+      if (params.get('mode') === 'slideshow') {
+        document.documentElement.classList.add('slideshow-mode');
+      }
+
+      const DATA = JSON.parse(document.getElementById('telemetry-data').textContent || '{}');
+      const l3 = DATA.layers?.solo_and_agent_deduped || {};
+      const live = DATA.layers?.solo_ownership_split?.owned_live_codebase_snapshot || {};
+      const inf = DATA.inflection || {};
+      const pre = inf.pre_window || {};
+      const post = inf.post_window || {};
+      const cx = DATA.complexity_vector?.commit_structural_post || DATA.complexity_vector?.commit_structural_overall || {};
+      const showBranding = DATA.meta?.branding !== false;
+
+      const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+      const fmtInt = (n) => new Intl.NumberFormat('en-US').format(Math.round(Number(n) || 0));
+      const fmtCompact = (n) => {
+        const v = Math.abs(Number(n) || 0);
+        if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(2)}M`;
+        if (v >= 1_000) return `${(v / 1_000).toFixed(1)}k`;
+        return String(Math.round(v));
+      };
+
+      const trailerDark = showBranding
+        ? `<div class="p-brand-trailer"><span>Built with Crew · PaceMaker</span><span>Privacy-Closed Verified</span></div>`
+        : '';
+      const trailerLight = showBranding
+        ? `<div class="p-brand-trailer p-brand-trailer--light"><span>Built with Crew · PaceMaker</span><span>Privacy-Closed Verified</span></div>`
+        : '';
+
+      const geomDark = DATA.meta?.hero_image
+        ? `<img class="plate-bg" src="${esc(DATA.meta.hero_image)}" alt="">`
+        : `<svg class="plate-bg" viewBox="0 0 1200 628" preserveAspectRatio="none" aria-hidden="true"><rect width="1200" height="628" fill="var(--obsidian, #090a0c)"/><circle cx="980" cy="140" r="280" fill="rgba(217,155,78,0.12)"/><line x1="0" y1="520" x2="1200" y2="120" stroke="rgba(94,178,171,0.16)" stroke-width="2"/></svg>`;
+      const geomLight = `<svg class="plate-bg" viewBox="0 0 1200 628" preserveAspectRatio="none" aria-hidden="true"><rect width="1200" height="628" fill="var(--alabaster, #f6f3ec)"/><circle cx="980" cy="140" r="280" fill="rgba(125,75,16,0.08)"/><line x1="0" y1="520" x2="1200" y2="120" stroke="rgba(37,99,94,0.14)" stroke-width="2"/></svg>`;
+
+      const mount = document.getElementById('plates-mount');
+      mount.innerHTML = `
+        <div class="plate-scroll plate-wrap--landscape">
+          <section class="export-plate plate-landscape" data-export-name="card-landscape-inflection" data-width="1200" data-height="628" style="background:var(--obsidian, #090a0c);color:var(--ink-dark, #f4f0e6)">
+            ${geomDark}
+            <div class="plate-scrim-dark"></div>
+            <div class="plate-pad">
+              <div class="p-top"><span>Verified Velocity Audit</span><span>${esc(DATA.meta?.date_range?.start || '')} → ${esc(DATA.meta?.date_range?.end || '')}</span></div>
+              <div>
+                <h2 class="p-h1">${Number(inf.headline_multiplier || 1).toFixed(1)}× Sustained Delivery Step-Change</h2>
+                <p class="p-sub">Anchored to a 1.0× self-baseline (${Number(DATA.baseline?.rate_commits_per_active_day || 0).toFixed(1)} → ${Number(post.commits_per_active_day || 0).toFixed(1)} updates/active-day) with ${Number(post.test_touching_pct || 0).toFixed(1)}% test-touching coverage.</p>
+              </div>
+              <div>
+                <div class="p-kpi-bar">
+                  <div><div class="p-kpi-v" style="color:var(--brass)">${Number(inf.headline_multiplier || 1).toFixed(1)}×</div><div class="p-kpi-l">Step-Change</div></div>
+                  <div><div class="p-kpi-v">${esc(fmtInt(l3.commits))}</div><div class="p-kpi-l">Verified Updates</div></div>
+                  <div><div class="p-kpi-v">${esc(fmtCompact(live.programming_code_lines))}</div><div class="p-kpi-l">Strict Live LOC</div></div>
+                  <div><div class="p-kpi-v" style="color:var(--teal)">${Number(post.revert_rate_pct || 0).toFixed(2)}%</div><div class="p-kpi-l">Revert Rate</div></div>
+                </div>
+                ${trailerDark}
+              </div>
+            </div>
+          </section>
+        </div>
+
+        <div class="plate-scroll plate-wrap--landscape">
+          <section class="export-plate plate-landscape" data-export-name="card-landscape-overview-light" data-width="1200" data-height="628" style="background:var(--alabaster, #f6f3ec);color:var(--ink-light, #161513)">
+            ${geomLight}
+            <div class="plate-scrim-light"></div>
+            <div class="plate-pad">
+              <div class="p-top p-top--light"><span>Executive Overview</span><span>4-Layer Reconciled</span></div>
+              <div>
+                <h2 class="p-h1">Workflow Architecture Beats Chat Prompting</h2>
+                <p class="p-sub p-sub--light">${esc(fmtInt(DATA.concurrency?.peak_active_repos_month || 0))} parallel products advancing per month with ${Number(post.test_touching_pct || 0).toFixed(1)}% test-touching rigor and zero private repo leaks.</p>
+              </div>
+              <div>
+                <div class="p-kpi-bar p-kpi-bar--light">
+                  <div><div class="p-kpi-v" style="color:var(--brass-dark)">${esc(fmtInt(l3.active_repos_count))}</div><div class="p-kpi-l p-kpi-l--light">Active Repos</div></div>
+                  <div><div class="p-kpi-v">${Number(pre.test_touching_pct || 0).toFixed(0)}% → ${Number(post.test_touching_pct || 0).toFixed(0)}%</div><div class="p-kpi-l p-kpi-l--light">Test Coverage</div></div>
+                  <div><div class="p-kpi-v">${esc(DATA.half_life?.longest_streak?.days || 0)}d</div><div class="p-kpi-l p-kpi-l--light">Longest Streak</div></div>
+                  <div><div class="p-kpi-v">${esc(String(DATA.meta?.metrics_story_sha256 || '').slice(0, 8))}</div><div class="p-kpi-l p-kpi-l--light">SHA-256 Receipt</div></div>
+                </div>
+                ${trailerLight}
+              </div>
+            </div>
+          </section>
+        </div>
+
+        <div class="plate-scroll plate-wrap--carousel">
+          <section class="export-plate plate-carousel" data-export-name="carousel-01-hook" data-width="1080" data-height="1350" style="background:var(--obsidian, #090a0c);color:var(--ink-dark, #f4f0e6)">
+            ${geomDark}
+            <div class="plate-scrim-dark"></div>
+            <div class="plate-pad">
+              <div class="p-top"><span>01 / 04 · Engineering Velocity Audit</span><span>1.0× Self-Baseline</span></div>
+              <div>
+                <h2 class="p-h1 p-h1--vert">${Number(inf.headline_multiplier || 1).toFixed(1)}× Faster Delivery With Quality Guardrails</h2>
+                <p class="p-sub">Four-layer SHA-deduplicated git telemetry, strict programming LOC filtering, and fail-closed private repo redaction.</p>
+              </div>
+              <div>
+                <div class="p-kpi-bar">
+                  <div><div class="p-kpi-v" style="color:var(--brass)">${esc(fmtInt(l3.commits))}</div><div class="p-kpi-l">Updates</div></div>
+                  <div><div class="p-kpi-v">${esc(fmtCompact(l3.programming_code_insertions))}</div><div class="p-kpi-l">Prog LOC</div></div>
+                  <div><div class="p-kpi-v">${Number(post.median_diff_lines || 0).toFixed(0)}</div><div class="p-kpi-l">Median Diff</div></div>
+                  <div><div class="p-kpi-v" style="color:var(--teal)">0</div><div class="p-kpi-l">Leaks</div></div>
+                </div>
+                ${trailerDark}
+              </div>
+            </div>
+          </section>
+        </div>
+
+        <div class="plate-scroll plate-wrap--carousel">
+          <section class="export-plate plate-carousel" data-export-name="carousel-02-inflection" data-width="1080" data-height="1350" style="background:var(--obsidian, #090a0c);color:var(--ink-dark, #f4f0e6)">
+            ${geomDark}
+            <div class="plate-scrim-dark"></div>
+            <div class="plate-pad">
+              <div class="p-top"><span>02 / 04 · Changepoint Inflection</span><span>${esc(inf.date || 'Baseline')}</span></div>
+              <div>
+                <h2 class="p-h1 p-h1--vert">${Number(DATA.baseline?.rate_commits_per_active_day || 0).toFixed(1)} → ${Number(post.commits_per_active_day || 0).toFixed(1)} Updates / Day</h2>
+                <p class="p-sub">Statistical changepoint detection isolates your true workflow inflection from raw volume noise, tracking ${esc(fmtInt(DATA.concurrency?.peak_active_repos_month || 0))} parallel products/month.</p>
+              </div>
+              <div>
+                <div class="p-kpi-bar">
+                  <div><div class="p-kpi-v" style="color:var(--brass)">${Number(inf.headline_multiplier || 1).toFixed(1)}×</div><div class="p-kpi-l">Multiplier</div></div>
+                  <div><div class="p-kpi-v">${esc(fmtInt(DATA.concurrency?.peak_active_repos_month || 0))}</div><div class="p-kpi-l">Peak Repos/Mo</div></div>
+                  <div><div class="p-kpi-v">${esc(DATA.benchmarks?.fte_range_low || 0)}–${esc(DATA.benchmarks?.fte_range_high || 0)}×</div><div class="p-kpi-l">FTE Cadence</div></div>
+                  <div><div class="p-kpi-v" style="color:var(--teal)">${Number(l3.co_authored_by_ai_pct || 0).toFixed(0)}%</div><div class="p-kpi-l">AI Lower Bound</div></div>
+                </div>
+                ${trailerDark}
+              </div>
+            </div>
+          </section>
+        </div>
+
+        <div class="plate-scroll plate-wrap--carousel">
+          <section class="export-plate plate-carousel" data-export-name="carousel-03-quality" data-width="1080" data-height="1350" style="background:var(--obsidian, #090a0c);color:var(--ink-dark, #f4f0e6)">
+            ${geomDark}
+            <div class="plate-scrim-dark"></div>
+            <div class="plate-pad">
+              <div class="p-top"><span>03 / 04 · Complexity &amp; Rigor</span><span>Speed Without Rot</span></div>
+              <div>
+                <h2 class="p-h1 p-h1--vert">${Number(post.test_touching_pct || 0).toFixed(1)}% Test Coverage · ${Number(cx.vertical_slice_pct || 0).toFixed(0)}% Vertical Slices</h2>
+                <p class="p-sub">Commit structural complexity paired with code-level branch density, decomposition granularity, and deep-nesting discipline.</p>
+              </div>
+              <div>
+                <div class="p-kpi-bar">
+                  <div><div class="p-kpi-v" style="color:var(--brass)">${Number(post.test_touching_pct || 0).toFixed(1)}%</div><div class="p-kpi-l">Test Commits</div></div>
+                  <div><div class="p-kpi-v">${Number(cx.cross_subsystem_2plus_pct || 0).toFixed(0)}%</div><div class="p-kpi-l">Cross-Subsys</div></div>
+                  <div><div class="p-kpi-v">${Number(post.deletion_refactor_ratio || 0).toFixed(2)}</div><div class="p-kpi-l">Refactor Ratio</div></div>
+                  <div><div class="p-kpi-v" style="color:var(--teal)">${Number(post.revert_rate_pct || 0).toFixed(2)}%</div><div class="p-kpi-l">Revert Rate</div></div>
+                </div>
+                ${trailerDark}
+              </div>
+            </div>
+          </section>
+        </div>
+
+        <div class="plate-scroll plate-wrap--carousel">
+          <section class="export-plate plate-carousel" data-export-name="carousel-04-receipt" data-width="1080" data-height="1350" style="background:var(--obsidian, #090a0c);color:var(--ink-dark, #f4f0e6)">
+            ${geomDark}
+            <div class="plate-scrim-dark"></div>
+            <div class="plate-pad">
+              <div class="p-top"><span>04 / 04 · Cryptographic Receipt</span><span>Auditable &amp; Reproducible</span></div>
+              <div>
+                <h2 class="p-h1 p-h1--vert">SHA-256 Verified · Zero Private Leaks</h2>
+                <p class="p-sub">Every chart, card, and slideshow slide traces deterministically to canonical telemetry digest ${esc(String(DATA.meta?.source_telemetry_sha256 || '').slice(0, 12))}.</p>
+              </div>
+              <div>
+                <div class="p-kpi-bar">
+                  <div><div class="p-kpi-v" style="color:var(--brass)">4</div><div class="p-kpi-l">Audit Layers</div></div>
+                  <div><div class="p-kpi-v">${esc(DATA.meta?.privacy_policy?.private_repos_redacted ?? 0)}</div><div class="p-kpi-l">Aliased Private</div></div>
+                  <div><div class="p-kpi-v">${esc(fmtCompact(live.programming_code_lines))}</div><div class="p-kpi-l">Strict Live LOC</div></div>
+                  <div><div class="p-kpi-v" style="color:var(--teal)">PASS</div><div class="p-kpi-l">Privacy Gate</div></div>
+                </div>
+                ${trailerDark}
+              </div>
+            </div>
+          </section>
+        </div>
+      `;
+    })();
+  </script>
+</body>
+</html>

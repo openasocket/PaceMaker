@@ -1,0 +1,23 @@
+{
+  "name": "pacemaker",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Reproducible git velocity auditing, tool/harness inflection analysis, executive/technical interactive reports, 10-chapter Year-in-Review Wrapped decks, and 2x DPR LinkedIn visual stat cards.",
+  "license": "AGPL-3.0-only",
+  "repository": "https://github.com/pacemaker-crew/PaceMaker",
+  "engines": {
+    "node": ">=18"
+  },
+  "pi": {
+    "extensions": [
+      "./pi-extension/index.js"
+    ]
+  },
+  "bin": {
+    "pacemaker-sync": "./scripts/install-all.js"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "sync": "node scripts/install-all.js"
+  }
+}
