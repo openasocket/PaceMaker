@@ -336,6 +336,8 @@ export function buildReport({
   return {
     outDir,
     audience: effectiveAudience,
+    scope_profile: story.meta?.scope_profile || 'multi-repo-portfolio',
+    quality_radar_status: story.quality_radar?.overall_status || 'HEALTHY',
     theme: themeSpec.id,
     branding: Boolean(branding),
     hipster,

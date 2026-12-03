@@ -15,6 +15,8 @@ python3 engine/compute_metrics.py \
   --manifest <output-dir>/data/repo_manifest.json \
   --out <output-dir>/data/metrics_story.json \
   --methodology <output-dir>/data/methodology.md \
+  [--pulse-out <output-dir>/data/crew_pulse.json] \
+  [--store-out .pacemaker.json] \
   --audience executive
 ```
 
@@ -37,7 +39,11 @@ python3 engine/compute_metrics.py \
      - If `NeckBeard` is installed (`detectNeckBeard()`), invoke `NeckBeard` or read its `.neckbeard.json` ledger / `rustygraphify-out/graph.json` directly (read-only) for deep data-flow and trust-boundary mapping across eras; otherwise rely on PaceMaker's built-in standalone trust-boundary proxies (`shell: false` vs `shell: true`, `unsafe`/`.unwrap()`, CI/contract files).
 3. **Time-Window Integrity (Zero Contamination)**:
    - Harness Flywheel ROI (`downstream product commits per 1 harness/tooling commit`) MUST strictly filter both numerator and denominator to the post-inflection window (`date >= inflection_date`), never mixing pre-break baseline months into post-break ROI.
-4. **Signature Executive & Technical Metrics**:
+4. **Adaptive Scope Profiles & Crew Quality Radar (`quality_radar` + `crew_pulse`)**:
+   - Classifies workspace as `single-repo`, `few-repos`, or `multi-repo-portfolio`, switching concurrency headlines to parallel subsystems/week when `active_repos <= 2`.
+   - Sets honest `inflection.status = "baseline_only"` (`1.0x`) on short histories (`< 10` commits or `< 4` active days) instead of fabricating a step-change multiplier.
+   - Evaluates 6 delivery-health & regression signals (`test_coverage_trend`, `diff_bloat_signal`, `vertical_slice_rate`, `revert_rate_signal`, `complexity_health`, `harness_roi_verdict`), emits `[PACEMAKER-PULSE]`, and optionally updates `.pacemaker.json` (`--store-out`).
+5. **Signature Executive & Technical Metrics**:
    - **FTE Delivery Throughput Range**: Conservative benchmark of `10–20` IC commits/week (explicitly framed as delivery cadence proxy, never a headcount replacement claim).
    - **Cognitive Concurrency**: Peak simultaneous active repos/products in a single month and single day.
    - **Velocity Half-Life**: Share of cumulative output shipped in the most recent 30/45/60 days.

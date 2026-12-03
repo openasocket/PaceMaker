@@ -1,5 +1,5 @@
 // PaceMaker (Cadence Carl / Cadence Clara) native plugin for OpenCode & Kilo Code.
-// Mounts all 5 PaceMaker skills, registers /pacemaker command, and injects active rules + compact .pacemaker.json digest.
+// Mounts all 6 PaceMaker skills, registers /pacemaker command, and injects active rules + compact .pacemaker.json digest.
 
 import { createRequire } from 'node:module';
 import fs from 'node:fs';

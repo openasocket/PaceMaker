@@ -2,17 +2,22 @@
 
 Follow `AGENTS.md` in the repository root for every task.
 
-## Core Gates & Guardrails
+## Step 0 — Mandatory Armored Intake
 
-- **`Reproducible-Telemetry`:** Extract 4 transparent git layers (`raw_all_repos`, `deduped_all_commits`, `solo_and_agent_deduped`, `solo_ownership_split` owned vs. upstream forks), deduplicate worktrees/clones by exact commit SHA, exclude lockfiles/binaries/minified/vendored/oversized dumps, separate strict programming-language LOC from broad LOC, and emit canonical SHA-256 digests (`telemetry_sha256`, `manifest_sha256`, `metrics_story_sha256`).
-- **`Inflection-Verified`:** Anchor every productivity multiplier against the developer's own `1.0x` pre-AI baseline (never raw commit volume alone), detect era changepoints statistically, avoid pre-break time-window contamination in flywheel/ROI calculations, and measure before-vs-after quality alongside velocity (test-touching %, median diff size, doc %, deletion/refactor ratio, revert rate).
-- **`Privacy-Closed`:** Fail closed on private or unverified repositories (`--privacy auto|strict`), alias every private repo before serialization, run an automated leak check before writing public telemetry or HTML reports, and never emit raw personal paths, emails, secrets, or private repo names.
-- **Single-Owner Store & Wire Envelope:** `.pacemaker.json` is PaceMaker's sole-owner store. Emit canonical `[PACEMAKER-AUDIT]` envelopes and hand off read-only verification to `pacemaker-auditor`.
+Never assume a single workspace root or blindly scan `$HOME`. Before scanning, ask for target repo/folder path(s) (`--root` repeatable / `--roots`, `--exclude`), goal (Crew Quality Pulse vs Executive/LinkedIn vs Both), solo vs `--all-authors` team mode, and `--privacy auto|strict|open`.
 
-## Skills in `skills/`
+## 4 Core Gates & Guardrails
 
-- `pacemaker` — Master workflow: audit git workspace -> detect tool/harness inflections -> build Executive or Technical interactive HTML report + 10-chapter Wrapped deck + 2x DPR LinkedIn visual cards + independent red-team verification.
-- `pacemaker-audit` — 4-layer git telemetry extraction, strict programming LOC filtering, fail-closed privacy redaction, and SHA-256 receipts.
-- `pacemaker-inflection` — `1.0x` baseline anchoring, changepoint detection, and before-vs-after tool/orchestrator impact on volume, velocity, and quality.
-- `pacemaker-report` — Dark/Light editorial HTML report, 10-chapter Spotify-Wrapped Year-in-Review, and `2x` DPR Chrome CDP LinkedIn stat card export.
-- `pacemaker-executive` — C-suite / non-technical executive narrative translation (zero git jargon above the fold, full CTO verification in Technical Appendix / First Comment A).
+- **`Reproducible-Receipt`:** Extract 4 transparent git layers + weekly/daily Subsystem Concurrency via `engine/analyze_velocity.py` (armored for 1 repo, multiple folders, or 100+ repos), deduplicate overlapping roots/worktrees/clones by exact SHA, exclude lockfiles/binaries/minified/vendored/oversized dumps, separate strict programming LOC from broad LOC, and emit canonical SHA-256 digests.
+- **`Inflection-Verified`:** Anchor multipliers to the developer's own `1.0x` baseline (or honest `baseline_only` on short histories `<10` commits / `<4` active days), avoid pre-break time-window contamination, and separate `Pure Orchestrator` vs. `Crew + Orchestrator` eras.
+- **`Privacy-Closed`:** Fail closed on private/unverified repositories (`--privacy auto|strict`), alias every private repo before serialization, and assert zero private repo names, supplied root paths, personal home paths, emails, or secrets leak.
+- **`Quality-Guarded`:** Evaluate all 6 Crew Quality Radar signals (test trends, diff bloat, vertical slices, revert spikes, complexity decomposition targets, empirical harness ROI), update `.pacemaker.json`, and emit `[PACEMAKER-PULSE]` handoffs to `HeadHoncho`, `NeckBeard`, `MeasureUp`, `PropellerHead`, and `EdgeLord`.
+
+## 6 Skills in `skills/`
+
+- `pacemaker` — Master workflow: Armored Intake -> 4-layer audit -> Quality Radar & inflection -> Executive/Technical HTML + Wrapped + `1080×1350` LinkedIn Slideshow PDF -> red-team verification.
+- `pacemaker-pulse` — Crew's internal Quality & Velocity Health Radar (`[PACEMAKER-PULSE]` + `.pacemaker.json` + Crew persona alerts).
+- `pacemaker-audit` — Armored multi-root/single-repo 4-layer git telemetry, subsystem concurrency, `--all-authors`, `.neckbeard.json` reuse, fail-closed privacy, and SHA-256 receipts.
+- `pacemaker-inflection` — Adaptive `single-repo`/`few-repos`/`multi-repo-portfolio` analytics, `1.0x` baseline or `baseline_only`, Quality Radar, and 10-chapter Wrapped payload.
+- `pacemaker-report` — Adaptive dark/light editorial HTML report with Crew Quality Radar panel, 4 zero-purple themes, `2x` DPR PNGs, and native LinkedIn Slideshow PDF export.
+- `pacemaker-executive` — C-suite / non-technical executive narrative translation above the fold + full CTO receipts in Technical Appendix / First Comment A.

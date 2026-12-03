@@ -1,8 +1,8 @@
 {
   "name": "pacemaker",
   "displayName": "PaceMaker",
-  "version": "0.1.0",
-  "description": "Reproducible git velocity auditing, tool/harness inflection analysis, executive/technical interactive reports, 10-chapter Year-in-Review Wrapped decks, and 2x DPR LinkedIn visual stat cards.",
+  "version": "0.2.0",
+  "description": "Crew Quality & Velocity Reporting Agent: armored single-repo to 100+ repo git auditing, quality/complexity regression radar ([PACEMAKER-PULSE]), tool/harness ROI & inflection analysis, executive/technical HTML reports, Wrapped decks, and 1080x1350 LinkedIn Slideshow PDFs.",
   "author": {
     "name": "pacemaker contributors"
   },

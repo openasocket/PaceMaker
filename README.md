@@ -1,18 +1,18 @@
 <p align="center">
-  <img src="assets/logo-dark.png" width="200" alt="PaceMaker (Cadence Clara / Cadence Carl) — Engineering Velocity, Inflections & Executive Receipts">
+  <img src="assets/logo-dark.png" width="200" alt="PaceMaker (Cadence Clara / Cadence Carl) — Crew Quality & Velocity Reporting Agent">
 </p>
 
-<h1 align="center">PaceMaker — Cadence Carl / Cadence Clara</h1>
+<h1 align="center">PaceMaker — Cadence Carl / Cadence Clara (`v0.2.0`)</h1>
 
 <p align="center">
-  <em>Audits any local workspace of git repositories, isolates true 1.0× baseline-to-orchestrator inflections, measures commit &amp; code complexity, and ships executive HTML briefings, 10-chapter Spotify-Wrapped Year-in-Reviews, 2× DPR LinkedIn cards, and native 1080×1350 LinkedIn Slideshow PDFs — across all 10 AI coding harnesses.</em>
+  <em>Crew's Quality &amp; Velocity Reporting Agent: armored from 1 single git repo to multiple folders to 100+ repos. Tracks delivery health, catches quality/complexity regressions (<code>[PACEMAKER-PULSE]</code>), empirically audits tool/harness ROI, and ships adaptive Executive HTML briefings, 10-chapter Spotify-Wrapped Year-in-Reviews, 2× DPR LinkedIn cards, and native 1080×1350 LinkedIn Slideshow PDFs — across all 10 AI coding harnesses.</em>
 </p>
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/badge-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="assets/badge.svg">
-    <img src="assets/badge-dark.svg" width="468" height="32" alt="PaceMaker Verified: Reproducible · Fail-Closed · Executive-Ready">
+    <img src="assets/badge-dark.svg" width="468" height="32" alt="PaceMaker Verified: Reproducible · Fail-Closed · Quality-Guarded">
   </picture>
 </p>
 
@@ -20,27 +20,40 @@
   <img src="assets/hero-dual-dark.png" width="760" alt="Cadence Carl and Cadence Clara — PaceMaker Dual Persona Banner">
 </p>
 
+## Dual Mission Inside Crew
+
+1. **Core Crew Quality & Velocity Health Radar (`/pacemaker-pulse`)**:
+   - Continuously audits delivery health across **1 repo, a few separate folders, or 100+ repos** (solo or `--all-authors` team mode).
+   - Catches quality & structural regressions early: test-rate drops (`>5 pp`), diff bloat (`>300` LOC median or `>35%` mega-commits), low vertical-slice rigor, revert spikes (`>1%`), and deep-nesting / function-size drift (`>=20%` deep nesting or `>50` LOC/fn).
+   - Updates `.pacemaker.json` and routes empirical velocity+quality evidence via `[PACEMAKER-PULSE]` to `HeadHoncho`, `NeckBeard`, `MeasureUp`, `PropellerHead`, and `EdgeLord`.
+2. **Executive Showcase & Organic Crew Awareness (`/pacemaker`, `/pacemaker-report`, `/pacemaker-executive`)**:
+   - Produces offline-ready dark/light Executive HTML briefings (with embedded Crew Ops Quality Radar), 10-chapter Spotify-Wrapped Year-in-Review decks, `2×` DPR PNG stat cards, and native `1080×1350` LinkedIn Slideshow PDFs (`Built with Crew · PaceMaker`, removable via `--no-branding`).
+
 ## Quick Start
 
-### 1. Run the Portable Pipeline on Any Local Git Workspace
+### 1. Run on a Single Repo, Multiple Folders, or a Full Workspace
 
 ```bash
-# Stage 1: Extract 4-layer SHA-deduplicated, privacy-closed git telemetry
+# Stage 1: Armored 4-layer SHA-deduplicated telemetry (1 repo, repeatable --root, or --roots)
 python3 engine/analyze_velocity.py \
-  --root /path/to/your/workspace \
+  --root /path/to/single-repo-or-folder-a \
+  --root /path/to/folder-b \
   --out ./out/data \
   --privacy auto \
   --verify
+# Add --all-authors for team/repo-wide health mode, and --exclude "archive,sandbox" to skip folders
 
-# Stage 2: Compute 1.0x baseline, inflection changepoint, quality & complexity vector, 10-chapter Wrapped
+# Stage 2: Adaptive inflection / baseline_only + 6-signal Crew Quality Radar + .pacemaker.json pulse
 python3 engine/compute_metrics.py \
   --telemetry ./out/data/raw_telemetry.json \
   --manifest ./out/data/repo_manifest.json \
   --out ./out/data/metrics_story.json \
   --methodology ./out/data/methodology.md \
+  --pulse-out ./out/data/crew_pulse.json \
+  --store-out .pacemaker.json \
   --audience executive
 
-# Stage 3: Build offline-ready HTML report, Wrapped deck & LinkedIn visual plates
+# Stage 3: Build adaptive offline-ready HTML report (with Quality Radar), Wrapped deck & LinkedIn plates
 node engine/build_report.mjs \
   --metrics ./out/data/metrics_story.json \
   --out ./out \
@@ -66,6 +79,17 @@ node scripts/install-all.js
 node scripts/install-all.js --only=cursor-cli
 ```
 
+## 6 Bundled Skills
+
+| Skill | Purpose |
+|---|---|
+| `pacemaker` | Master workflow with Mandatory Armored Intake (asks for paths, goal, scope & privacy before scanning) |
+| `pacemaker-pulse` | Fast Crew Quality & Velocity Health Radar (`[PACEMAKER-PULSE]` + `.pacemaker.json` + Crew persona alerts) |
+| `pacemaker-audit` | Armored 1-to-100+ repo 4-layer git telemetry, subsystem concurrency, `--all-authors`, `.neckbeard.json` reuse, fail-closed privacy |
+| `pacemaker-inflection` | Adaptive `single-repo` / `few-repos` / `multi-repo-portfolio` metrics, `1.0×` baseline or `baseline_only`, Quality Radar & Wrapped |
+| `pacemaker-report` | Adaptive dark/light HTML report + Quality Radar panel, 4 themes, `--theme-css`/`--images-dir`, `2×` DPR PNGs & Slideshow PDF |
+| `pacemaker-executive` | Plain-English C-suite framing above the fold + full CTO receipts in Technical Appendix & First Comment A |
+
 ## 10-Harness Compatibility Matrix
 
 | # | Harness | Config / Manifests | Sync Target |
@@ -83,13 +107,10 @@ node scripts/install-all.js --only=cursor-cli
 
 ## Key Capabilities
 
-- **4-Layer Git Telemetry & Privacy-Closed Gate**: Separates `raw_all_repos`, `deduped_all_commits`, `solo_and_agent_deduped`, and `solo_ownership_split` (owned vs. forks + live HEAD). Deduplicates linked worktrees/clones by exact SHA, filters lockfiles/binaries/minified/vendored/oversized dumps, separates strict programming-language LOC from broad LOC, and fails closed on private/unverified repos.
-- **`1.0×` Baseline, Era Separation & Complexity Vector**: Statistically detects changepoints, splits `Pure Orchestrator` vs. `Crew + Orchestrator` eras, pairs velocity with test-touching %, median diff size, doc %, deletion/refactor ratio, revert rate, commit structural complexity (size buckets, blast radius, vertical slices), and code-level structural complexity (McCabe branch density/kLOC, avg lines/function, deep-nesting rate, systems/trust-boundary ops/kLOC).
-- **Native LinkedIn Slideshow PDF + `2×` DPR Visual Cards**: `cards.html?mode=slideshow` renders `1080×1350` slides edge-to-edge 1-per-page via Chrome CDP `Page.printToPDF` -> `exports/linkedin-slideshow.pdf` (verified `%PDF-` header & exact page count) alongside `2×` DPR PNG plates.
-- **Branding & Curated Zero-Purple Themes**: Ships 4 curated themes (`obsidian-brass`, `alabaster-editorial`, `blueprint-cobalt`, `forest-copper`), `--theme-css <custom.css>`, `--images-dir <dir>`, and understated `Built with Crew · PaceMaker` trailers (disable anytime with `--no-branding`).
-- **Crew Ecosystem Composition (`Hipster` & `NeckBeard`)**:
-  - **`[PACEMAKER->HIPSTER]`**: `detectHipster()` auto-detects installed `Hipster` across all 10 harnesses for full visual theme & art-direction overhauls while keeping audited telemetry immutable.
-  - **`[PACEMAKER->NECKBEARD]`**: `detectNeckBeard()` detects installed `NeckBeard`, and `engine/analyze_velocity.py` automatically ingests existing `.neckbeard.json` ledgers and `rustygraphify-out/graph.json` artifacts read-only rather than duplicating trust-boundary analysis.
+- **Armored Multi-Root & Single-Repo Telemetry**: Repeatable `--root` / `--roots`, automatic overlap & worktree deduplication, `--all-authors` team mode, `--exclude`, graceful handling of empty repos, shallow clones, detached `HEAD`, zero remotes, non-ASCII filenames (`core.quotePath=false`), symlink escapes, and corrupted `.git` checkouts.
+- **Subsystem Concurrency & Honest `baseline_only` Mode**: Single-repo and monorepo developers get real parallel subsystem velocity (`src/auth`, `crates/core`, `packages/api` active per week/day) instead of `"1 repo/week"`, and short histories (`<10` commits or `<4` active days) honestly report `baseline_only` (`1.0×`).
+- **6-Signal Crew Quality-Regression Radar**: Monitors test-coverage trends, Era-2 AI-chat diff bloat, vertical slices, revert spikes, deep-nesting / function-size decomposition targets, and empirical tool/harness ROI verdicts.
+- **Crew Ecosystem Composition (`Hipster`, `NeckBeard`, `MeasureUp`, `PropellerHead`, `EdgeLord`, `HeadHoncho`)**: Auto-detects `Hipster` for visual theme/photography overhauls (`[PACEMAKER->HIPSTER]`), ingests `.neckbeard.json` & `rustygraphify-out/graph.json` read-only (`[PACEMAKER->NECKBEARD]`), and routes quality alerts across Crew via `[PACEMAKER-PULSE]`.
 
 ## Running Tests
 

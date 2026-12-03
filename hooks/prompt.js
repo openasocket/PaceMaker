@@ -20,7 +20,7 @@ const {
 
 function parseCommand(rawPrompt) {
   const text = String(rawPrompt || '').trim();
-  const m = text.match(/^\/(?:pacemaker|cadence)(?:-(audit|inflection|report|executive))?(?:\s+([\s\S]*))?$/i);
+  const m = text.match(/^\/(?:pacemaker|cadence)(?:-(audit|inflection|report|executive|pulse))?(?:\s+([\s\S]*))?$/i);
   if (!m) return null;
   const skillSuffix = m[1] ? m[1].toLowerCase() : null;
   const rest = (m[2] || '').trim();
@@ -30,6 +30,9 @@ function parseCommand(rawPrompt) {
   if (!rest) return { action: 'status' };
   const tokens = rest.split(/\s+/);
   const first = tokens[0].toLowerCase();
+  if (first === 'pulse') {
+    return { action: 'skill', skill: 'pacemaker-pulse', args: tokens.slice(1).join(' ') };
+  }
   const lvl = normalizeLevel(first);
   if (lvl && tokens.length === 1) {
     return { action: 'set-level', level: lvl };
@@ -89,7 +92,7 @@ function handleSubcommand(parsed, cwd = process.cwd(), env = process.env, sessio
     const digest = formatStoreDigest(cwd);
     return `PaceMaker [${personaLabel(persona)}] · level=${level}${digest ? ` · ${digest}` : ''}`;
   }
-  return 'Usage: /pacemaker [lite|full|paranoid|off|persona carl|clara|audience executive|technical|privacy auto|strict|open|status|<prompt>]';
+  return 'Usage: /pacemaker [pulse|lite|full|paranoid|off|persona carl|clara|audience executive|technical|privacy auto|strict|open|status|<prompt>]';
 }
 
 module.exports = {

@@ -10,8 +10,10 @@ orchestration/harness markers, enforces a fail-closed privacy leak gate, and emi
 SHA-256 verification digests.
 
 Usage:
-  python3 engine/analyze_velocity.py --root <workspace-dir> --out <output-dir> \
-    [--authors "Name,email@example.com"] [--privacy auto|strict|open] \
+  python3 engine/analyze_velocity.py --root <repo-or-dir> [--root <dir2>] \
+    [--roots <p1,p2>] --out <output-dir> \
+    [--authors "Name,email@example.com" | --all-authors] \
+    [--exclude "sandbox,archive"] [--privacy auto|strict|open] \
     [--cutoff 2026-12-31T23:59:59Z] [--verify]
   python3 engine/analyze_velocity.py --self-test
 """
@@ -33,10 +35,33 @@ import sys
 import tempfile
 from typing import Any
 
-SCHEMA_VERSION = "1.0.0"
+SCHEMA_VERSION = "2.0.0"
 MAX_SCAN_DEPTH = 4
 GIT_TIMEOUT_SECONDS = 180
 MAX_WORKERS = min(8, max(2, (os.cpu_count() or 4)))
+
+SUBSYSTEM_CONTAINERS = frozenset({
+    "src",
+    "crates",
+    "packages",
+    "apps",
+    "services",
+    "libs",
+    "lib",
+    "modules",
+    "cmd",
+    "internal",
+    "pkg",
+    "components",
+    "features",
+    "engine",
+    "skills",
+    "agents",
+    "hooks",
+    "scripts",
+    "tests",
+    "test",
+})
 
 SKIP_DIRS = frozenset({
     ".git",
@@ -271,16 +296,25 @@ def git_env() -> dict[str, str]:
 
 
 def run_git(repo_path: pathlib.Path, args: list[str], timeout: int = GIT_TIMEOUT_SECONDS) -> subprocess.CompletedProcess[str]:
-    cmd = ["git", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "-C", str(repo_path)] + args
-    return subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        errors="replace",
-        timeout=timeout,
-        env=git_env(),
-        check=False,
-    )
+    cmd = [
+        "git",
+        "-c", "core.fsmonitor=false",
+        "-c", "core.untrackedCache=false",
+        "-c", "core.quotePath=false",
+        "-C", str(repo_path),
+    ] + args
+    try:
+        return subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=timeout,
+            env=git_env(),
+            check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return subprocess.CompletedProcess(cmd, returncode=128, stdout="", stderr=str(exc))
 
 
 def canonical_sha256(obj: Any) -> str:
@@ -288,30 +322,78 @@ def canonical_sha256(obj: Any) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
-def detect_default_authors(root_dir: pathlib.Path) -> list[str]:
-    """Read local git user.name and user.email when --authors is omitted."""
+def normalize_roots(
+    root_dir: pathlib.Path | str | None = None,
+    roots: list[pathlib.Path | str] | None = None,
+) -> list[pathlib.Path]:
+    """Resolve and deduplicate one or more user-supplied workspace folders or direct git repo paths."""
+    raw: list[pathlib.Path] = []
+    if root_dir is not None:
+        raw.append(pathlib.Path(root_dir))
+    if roots:
+        for r in roots:
+            if r is not None and str(r).strip():
+                raw.append(pathlib.Path(r))
+    if not raw:
+        raise ValueError("At least one --root or --roots path is required")
+
+    resolved: list[pathlib.Path] = []
+    seen_real: set[str] = set()
+    for r in raw:
+        rr = r.expanduser().resolve()
+        if not rr.exists() or not rr.is_dir():
+            raise FileNotFoundError(f"Workspace root does not exist or is not a directory: {rr}")
+        real = os.path.realpath(rr)
+        if real not in seen_real:
+            seen_real.add(real)
+            resolved.append(rr)
+    return resolved
+
+
+def parse_exclude_names(raw_excludes: list[str] | str | None) -> set[str]:
+    out: set[str] = set()
+    if not raw_excludes:
+        return out
+    items = [raw_excludes] if isinstance(raw_excludes, str) else list(raw_excludes)
+    for item in items:
+        for tok in str(item).split(","):
+            clean = tok.strip().strip("/").lower()
+            if clean:
+                out.add(clean)
+    return out
+
+
+def detect_default_authors(root_dirs: pathlib.Path | list[pathlib.Path]) -> list[str]:
+    """Read local/global git user.name and user.email when --authors is omitted."""
+    dirs = [root_dirs] if isinstance(root_dirs, pathlib.Path) else list(root_dirs)
     tokens: list[str] = []
-    for key in ("user.name", "user.email"):
-        proc = subprocess.run(
-            ["git", "config", "--get", key],
-            cwd=str(root_dir),
-            capture_output=True,
-            text=True,
-            errors="replace",
-            timeout=10,
-            env=git_env(),
-            check=False,
-        )
-        val = proc.stdout.strip()
-        if val and val.lower() not in [t.lower() for t in tokens]:
-            tokens.append(val)
+    for search_dir in dirs[:4]:
+        for key in ("user.name", "user.email"):
+            try:
+                proc = subprocess.run(
+                    ["git", "config", "--get", key],
+                    cwd=str(search_dir),
+                    capture_output=True,
+                    text=True,
+                    errors="replace",
+                    timeout=10,
+                    env=git_env(),
+                    check=False,
+                )
+            except (subprocess.TimeoutExpired, OSError):
+                continue
+            val = proc.stdout.strip()
+            if val and val.lower() not in [t.lower() for t in tokens]:
+                tokens.append(val)
+        if tokens:
+            break
     return tokens
 
 
-def parse_author_tokens(raw_authors: str | None, root_dir: pathlib.Path) -> list[str]:
+def parse_author_tokens(raw_authors: str | None, root_dirs: pathlib.Path | list[pathlib.Path]) -> list[str]:
     if raw_authors and raw_authors.strip():
         return [tok.strip().lower() for tok in raw_authors.split(",") if tok.strip()]
-    detected = detect_default_authors(root_dir)
+    detected = detect_default_authors(root_dirs)
     return [tok.lower() for tok in detected if tok.strip()]
 
 
@@ -396,52 +478,99 @@ def is_within_root(path: pathlib.Path, resolved_root: pathlib.Path) -> bool:
         return False
 
 
-def discover_git_checkouts(root_dir: pathlib.Path) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
-    resolved_root = root_dir.resolve()
+def discover_git_checkouts_multi(
+    resolved_roots: list[pathlib.Path],
+    exclude_names: set[str] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, str]], int, list[dict[str, str]]]:
+    """Discover git checkouts across 1..N roots (single repos or parent folders) with overlap deduplication."""
+    excludes = exclude_names or set()
     checkouts: list[dict[str, Any]] = []
     skipped: list[dict[str, str]] = []
+    warnings: list[dict[str, str]] = []
+    seen_realpaths: set[str] = set()
+    overlapping_deduped = 0
 
-    for dirpath, dirnames, filenames in os.walk(resolved_root, followlinks=False):
-        cur = pathlib.Path(dirpath)
-        rel = cur.relative_to(resolved_root)
-        depth = len(rel.parts)
+    for root_idx, resolved_root in enumerate(resolved_roots):
+        def _on_walk_error(_err: OSError) -> None:
+            warnings.append({
+                "code": "unreadable_directory",
+                "root_index": str(root_idx),
+                "message": "Skipped unreadable directory during workspace traversal.",
+            })
 
-        if depth > MAX_SCAN_DEPTH:
-            dirnames[:] = []
-            continue
+        for dirpath, dirnames, filenames in os.walk(resolved_root, followlinks=False, onerror=_on_walk_error):
+            cur = pathlib.Path(dirpath)
+            rel = cur.relative_to(resolved_root)
+            depth = len(rel.parts)
 
-        if not is_within_root(cur, resolved_root):
-            skipped.append({"path": str(rel), "reason": "symlink_escape_outside_root"})
-            dirnames[:] = []
-            continue
-
-        has_git_dir = ".git" in dirnames
-        has_git_file = ".git" in filenames
-        if has_git_dir or has_git_file:
-            git_entry = cur / ".git"
-            if not is_within_root(git_entry, resolved_root):
-                skipped.append({"path": str(rel), "reason": "git_symlink_escape_outside_root"})
-            else:
-                checkouts.append({
-                    "abs_path": cur,
-                    "rel_path": "." if str(rel) == "." else str(rel),
-                    "depth": depth,
-                    "git_kind": "worktree_file" if has_git_file else "git_dir",
-                })
-
-        next_dirs = []
-        for d in sorted(dirnames):
-            if d in SKIP_DIRS:
+            if depth > MAX_SCAN_DEPTH:
+                dirnames[:] = []
                 continue
-            cand = cur / d
-            if cand.is_symlink() and not is_within_root(cand, resolved_root):
-                skipped.append({"path": str(rel / d), "reason": "symlink_escape_outside_root"})
-                continue
-            next_dirs.append(d)
-        dirnames[:] = next_dirs
 
-    checkouts.sort(key=lambda r: r["rel_path"])
+            if not is_within_root(cur, resolved_root):
+                skipped.append({"path": f"root[{root_idx}]:symlink", "reason": "symlink_escape_outside_root"})
+                dirnames[:] = []
+                continue
+
+            if depth > 0 and cur.name.lower() in excludes:
+                skipped.append({"path": f"root[{root_idx}]:excluded", "reason": "excluded_by_user"})
+                dirnames[:] = []
+                continue
+
+            has_git_dir = ".git" in dirnames
+            has_git_file = ".git" in filenames
+            if has_git_dir or has_git_file:
+                git_entry = cur / ".git"
+                if not is_within_root(git_entry, resolved_root):
+                    skipped.append({"path": f"root[{root_idx}]:git_symlink", "reason": "git_symlink_escape_outside_root"})
+                else:
+                    real_cur = os.path.realpath(cur)
+                    if real_cur in seen_realpaths:
+                        overlapping_deduped += 1
+                    else:
+                        seen_realpaths.add(real_cur)
+                        checkouts.append({
+                            "abs_path": cur,
+                            "real_path": real_cur,
+                            "root_dir": resolved_root,
+                            "root_index": root_idx,
+                            "rel_path": "." if str(rel) == "." else str(rel),
+                            "depth": depth,
+                            "git_kind": "worktree_file" if has_git_file else "git_dir",
+                        })
+
+            next_dirs = []
+            for d in sorted(dirnames):
+                if d in SKIP_DIRS:
+                    continue
+                if d.lower() in excludes:
+                    skipped.append({"path": f"root[{root_idx}]:excluded", "reason": "excluded_by_user"})
+                    continue
+                cand = cur / d
+                if cand.is_symlink() and not is_within_root(cand, resolved_root):
+                    skipped.append({"path": f"root[{root_idx}]:symlink", "reason": "symlink_escape_outside_root"})
+                    continue
+                next_dirs.append(d)
+            dirnames[:] = next_dirs
+
+    checkouts.sort(key=lambda r: (r["root_index"], r["rel_path"]))
+    return checkouts, skipped, overlapping_deduped, warnings
+
+
+def discover_git_checkouts(root_dir: pathlib.Path) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+    checkouts, skipped, _, _ = discover_git_checkouts_multi([root_dir.resolve()])
     return checkouts, skipped
+
+
+def extract_subsystem(norm_path: str) -> str:
+    """Extract top-level code subsystem/module path (e.g., src/auth, crates/core, packages/api)."""
+    p = norm_path.replace("\\", "/").strip("/")
+    parts = [seg for seg in p.split("/") if seg and seg != "."]
+    if len(parts) >= 3 and parts[0].lower() in SUBSYSTEM_CONTAINERS:
+        return f"{parts[0]}/{parts[1]}"
+    if len(parts) >= 2:
+        return parts[0]
+    return "(root)"
 
 
 def parse_github_nwo(url: str) -> str | None:
@@ -523,7 +652,20 @@ def inspect_repo_metadata(
 ) -> dict[str, Any]:
     repo_path: pathlib.Path = entry["abs_path"]
     rel_path: str = entry["rel_path"]
+    root_index: int = int(entry.get("root_index", 0))
     leaf_name = resolved_root.name if rel_path == "." else pathlib.Path(rel_path).name
+
+    # Validate readable/non-corrupted git repository first (fail gracefully instead of crashing!)
+    git_dir_res = run_git(repo_path, ["rev-parse", "--git-dir"], timeout=15)
+    if git_dir_res.returncode != 0 or not git_dir_res.stdout.strip():
+        return {
+            "corrupted": True,
+            "error_reason": "corrupted_or_unreadable_git_dir",
+            "root_index": root_index,
+            "rel_path": rel_path,
+            "abs_path": str(repo_path),
+            "repo_name": leaf_name,
+        }
 
     common_res = run_git(repo_path, ["rev-parse", "--path-format=absolute", "--git-common-dir"], timeout=15)
     if common_res.returncode == 0 and common_res.stdout.strip():
@@ -531,6 +673,16 @@ def inspect_repo_metadata(
     else:
         common_dir = os.path.realpath(repo_path / ".git")
     common_dir_hash = hashlib.sha256(common_dir.encode("utf-8")).hexdigest()[:12]
+
+    shallow_res = run_git(repo_path, ["rev-parse", "--is-shallow-repository"], timeout=10)
+    is_shallow = shallow_res.returncode == 0 and shallow_res.stdout.strip().lower() == "true"
+
+    head_exists_res = run_git(repo_path, ["rev-parse", "--verify", "HEAD"], timeout=10)
+    has_head = head_exists_res.returncode == 0
+    is_detached_head = False
+    if has_head:
+        sym_res = run_git(repo_path, ["symbolic-ref", "-q", "HEAD"], timeout=10)
+        is_detached_head = sym_res.returncode != 0
 
     rem_res = run_git(repo_path, ["remote", "-v"], timeout=15)
     remotes: dict[str, str] = {}
@@ -596,13 +748,19 @@ def inspect_repo_metadata(
 
     base_name = pathlib.Path(canonical_repo).name
     return {
+        "corrupted": False,
+        "root_index": root_index,
         "repo_name": leaf_name,
+        "canonical_key": common_dir_hash,
         "canonical_repo": canonical_repo,
         "base_name": base_name,
         "rel_path": rel_path,
         "abs_path": str(repo_path),
         "common_dir_hash": common_dir_hash,
         "is_worktree": is_worktree,
+        "is_shallow": is_shallow,
+        "is_detached_head": is_detached_head,
+        "has_head": has_head,
         "origin_nwo": origin_nwo,
         "upstream_nwo": upstream_nwo,
         "has_license": has_license,
@@ -811,19 +969,26 @@ def parse_repo_commits(
     cutoff_iso: str | None,
 ) -> dict[str, Any]:
     repo_path = pathlib.Path(meta["abs_path"])
-    # Check if repo has any commits
+    # Check if repo has any commits (handles empty repos / unborn HEAD gracefully)
     head_check = run_git(repo_path, ["rev-parse", "--verify", "HEAD"], timeout=15)
     if head_check.returncode != 0:
         return {"meta": meta, "commits": [], "live": snapshot_live_head(repo_path), "empty": True}
 
     fmt = "%x1e%H%x1f%P%x1f%an%x1f%ae%x1f%aI%x1f%s%x1f%b%x1d"
-    cmd = ["log", "--all", f"--format={fmt}", "--numstat"]
+    # Include both --all and HEAD so detached-HEAD commits not on a named branch are captured cleanly
+    cmd = ["log", "--all", "HEAD", f"--format={fmt}", "--numstat"]
     if cutoff_iso:
         cmd.append(f"--before={cutoff_iso}")
 
     res = run_git(repo_path, cmd, timeout=GIT_TIMEOUT_SECONDS)
     if res.returncode != 0:
-        return {"meta": meta, "commits": [], "live": snapshot_live_head(repo_path), "empty": True}
+        return {
+            "meta": meta,
+            "commits": [],
+            "live": snapshot_live_head(repo_path),
+            "empty": True,
+            "warning": "git_log_failed_gracefully_skipped",
+        }
 
     commits: list[dict[str, Any]] = []
     records = res.stdout.split("\x1e")
@@ -843,9 +1008,10 @@ def parse_repo_commits(
         parents = [p for p in parents_str.strip().split() if p]
         is_merge = len(parents) > 1
 
-        # Parse local date & hour from author ISO string (e.g., 2026-03-14T15:22:01-05:00)
+        # Parse local date, ISO week & hour from author ISO string (e.g., 2026-03-14T15:22:01-05:00)
         date_str = author_iso[:10]
         month_str = author_iso[:7]
+        week_str = ""
         hour_int = 0
         weekday_int = 0
         try:
@@ -854,8 +1020,15 @@ def parse_repo_commits(
             weekday_int = dt.weekday()
             date_str = dt.strftime("%Y-%m-%d")
             month_str = dt.strftime("%Y-%m")
+            iso_year, iso_week, _ = dt.isocalendar()
+            week_str = f"{iso_year}-W{iso_week:02d}"
         except Exception:
-            pass
+            try:
+                d_fallback = datetime.date.fromisoformat(date_str)
+                iso_year, iso_week, _ = d_fallback.isocalendar()
+                week_str = f"{iso_year}-W{iso_week:02d}"
+            except Exception:
+                week_str = f"{month_str}-W00"
 
         co_authors = [m.group(1).strip() for m in CO_AUTHOR_RE.finditer(body)]
         has_ai_co_author = any(AI_TRAILER_HINT_RE.search(ca) for ca in co_authors)
@@ -875,6 +1048,8 @@ def parse_repo_commits(
         prod_source_files_touched = 0
         touched_dirs: set[str] = set()
         touched_paths: list[str] = []
+        code_subsystems: set[str] = set()
+        all_subsystems: set[str] = set()
         lang_ins: dict[str, int] = collections.defaultdict(int)
 
         for line in numstat_part.splitlines():
@@ -889,6 +1064,8 @@ def parse_repo_commits(
             touched_paths.append(norm_path)
             parent_dir = str(pathlib.PurePosixPath(norm_path).parent)
             touched_dirs.add(parent_dir)
+            sub = extract_subsystem(norm_path)
+            all_subsystems.add(sub)
             if raw_ins == "-" or raw_del == "-":
                 # binary file
                 continue
@@ -912,6 +1089,7 @@ def parse_repo_commits(
             else:
                 code_ins += ins_n
                 code_del += del_n
+                code_subsystems.add(sub)
                 if finfo["is_programming"]:
                     prog_ins += ins_n
                     prog_del += del_n
@@ -920,6 +1098,7 @@ def parse_repo_commits(
                         prod_source_files_touched += 1
 
         orch_markers = detect_orchestration_markers(subject, body, touched_paths)
+        commit_subsystems = sorted(code_subsystems or all_subsystems)
 
         commits.append({
             "sha": sha,
@@ -928,6 +1107,7 @@ def parse_repo_commits(
             "author_email": author_email.strip().lower(),
             "author_iso": author_iso.strip(),
             "date": date_str,
+            "week": week_str,
             "month": month_str,
             "hour": hour_int,
             "weekday": weekday_int,
@@ -948,6 +1128,7 @@ def parse_repo_commits(
             "doc_files_touched": doc_files_touched,
             "prod_source_files_touched": prod_source_files_touched,
             "distinct_dirs": len(touched_dirs),
+            "subsystems": commit_subsystems,
             "is_vertical_slice": (prod_source_files_touched > 0 and test_files_touched > 0),
             "lang_ins": dict(lang_ins),
         })
@@ -960,6 +1141,7 @@ def classify_commit_author(
     commit: dict[str, Any],
     author_tokens: list[str],
     is_owned_repo: bool,
+    all_authors: bool = False,
 ) -> str:
     """Return 'solo_human', 'owned_agent', or 'third_party'."""
     aname = commit["author_name"].lower()
@@ -967,6 +1149,11 @@ def classify_commit_author(
 
     if EXTERNAL_BOT_RE.search(aname) or EXTERNAL_BOT_RE.search(aemail):
         return "third_party"
+
+    if all_authors:
+        if is_owned_repo and (AGENT_AUTHOR_HINT_RE.search(aname) or AGENT_AUTHOR_HINT_RE.search(aemail)):
+            return "owned_agent"
+        return "solo_human"
 
     for tok in author_tokens:
         if tok and (tok == aname or tok == aemail or tok in aemail or tok in aname):
@@ -981,23 +1168,34 @@ def classify_commit_author(
 def assign_public_display_names(
     repo_results: list[dict[str, Any]],
 ) -> tuple[dict[str, str], list[str]]:
-    """Assign deterministic leak-free public display names for private/unverified repos."""
+    """Assign deterministic leak-free public display names keyed by canonical_key (git object store)."""
     canonical_map: dict[str, dict[str, Any]] = {}
     for res in repo_results:
         meta = res["meta"]
-        ckey = meta["canonical_repo"]
+        ckey = meta["canonical_key"]
         if ckey not in canonical_map or (canonical_map[ckey]["meta"]["is_worktree"] and not meta["is_worktree"]):
             canonical_map[ckey] = res
 
     display_names: dict[str, str] = {}
     private_real_names: list[str] = []
+    used_public_names: collections.Counter[str] = collections.Counter()
     private_idx = 0
 
-    for ckey in sorted(canonical_map.keys()):
+    ordered_keys = sorted(
+        canonical_map.keys(),
+        key=lambda k: (canonical_map[k]["meta"]["root_index"], canonical_map[k]["meta"]["canonical_repo"], k),
+    )
+
+    for ckey in ordered_keys:
         res = canonical_map[ckey]
         meta = res["meta"]
         if meta["visibility"] in ("public_verified", "public_local_evidence", "public_open_mode", "upstream_oss"):
-            display_names[ckey] = meta["base_name"]
+            base = meta["base_name"]
+            used_public_names[base.lower()] += 1
+            if used_public_names[base.lower()] > 1:
+                display_names[ckey] = f"{base} ({used_public_names[base.lower()]})"
+            else:
+                display_names[ckey] = base
         else:
             private_idx += 1
             live = res.get("live") or {}
@@ -1041,14 +1239,20 @@ def _iter_string_values(obj: Any) -> list[str]:
     return out
 
 
-def assert_zero_privacy_leaks(telemetry: dict[str, Any], private_real_names: list[str], root_dir: pathlib.Path) -> list[str]:
+def assert_zero_privacy_leaks(
+    telemetry: dict[str, Any],
+    private_real_names: list[str],
+    root_dirs: pathlib.Path | list[pathlib.Path],
+) -> list[str]:
     """Fail-closed leak check: verify zero private repo names or personal root paths appear in public telemetry."""
     serialized = json.dumps(telemetry, ensure_ascii=False)
     leaks: list[str] = []
 
-    root_str = str(root_dir.resolve())
-    if root_str in serialized:
-        leaks.append(f"workspace_root_path:{root_str}")
+    roots_list = [root_dirs] if isinstance(root_dirs, pathlib.Path) else list(root_dirs)
+    for rdir in roots_list:
+        for cand in {str(rdir.resolve()), os.path.realpath(rdir)}:
+            if len(cand) > 3 and cand in serialized:
+                leaks.append(f"workspace_root_path:{cand}")
 
     home_str = str(pathlib.Path.home())
     if len(home_str) > 3 and home_str in serialized:
@@ -1089,34 +1293,77 @@ def assert_zero_privacy_leaks(telemetry: dict[str, Any], private_real_names: lis
 
 
 def analyze_workspace(
-    root_dir: pathlib.Path,
-    out_dir: pathlib.Path,
+    root_dir: pathlib.Path | None = None,
+    out_dir: pathlib.Path | None = None,
     authors_arg: str | None = None,
     privacy_mode: str = "auto",
     cutoff_iso: str | None = None,
     verify: bool = False,
+    roots: list[pathlib.Path | str] | None = None,
+    all_authors: bool = False,
+    exclude_names: list[str] | str | None = None,
 ) -> dict[str, Any]:
-    resolved_root = root_dir.resolve()
-    if not resolved_root.is_dir():
-        raise FileNotFoundError(f"Workspace root does not exist or is not a directory: {resolved_root}")
+    if out_dir is None:
+        raise ValueError("out_dir is required")
+    resolved_roots = normalize_roots(root_dir=root_dir, roots=roots)
+    excludes = parse_exclude_names(exclude_names)
 
-    author_tokens = parse_author_tokens(authors_arg, resolved_root)
-    if not author_tokens:
-        raise ValueError("Could not detect git user.name/user.email; supply --authors \"Name,email@example.com\"")
+    author_tokens = [] if all_authors else parse_author_tokens(authors_arg, resolved_roots)
     owner_hints = detect_github_owner_hint(author_tokens)
     gh_info = probe_gh_visibility(privacy_mode)
     snapshot_cutoff = cutoff_iso or datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-    checkouts, skipped = discover_git_checkouts(resolved_root)
-    metas = [inspect_repo_metadata(entry, resolved_root, gh_info, owner_hints, privacy_mode) for entry in checkouts]
+    checkouts, skipped, overlapping_deduped, warnings = discover_git_checkouts_multi(resolved_roots, excludes)
+
+    # Fallback: if solo mode and global git config wasn't set, try repo-local config from first checkout
+    if not all_authors and not author_tokens and checkouts:
+        author_tokens = detect_default_authors([c["abs_path"] for c in checkouts[:3]])
+        owner_hints = detect_github_owner_hint(author_tokens)
+    if not all_authors and not author_tokens:
+        raise ValueError("Could not detect git user.name/user.email; supply --authors \"Name,email@example.com\" or pass --all-authors")
+
+    raw_metas = [
+        inspect_repo_metadata(entry, entry["root_dir"], gh_info, owner_hints, privacy_mode)
+        for entry in checkouts
+    ]
+    metas: list[dict[str, Any]] = []
+    corrupted_count = 0
+    shallow_count = 0
+    detached_count = 0
+    for m in raw_metas:
+        if m.get("corrupted"):
+            corrupted_count += 1
+            warnings.append({
+                "code": m.get("error_reason", "corrupted_or_unreadable_git_dir"),
+                "root_index": str(m.get("root_index", 0)),
+                "message": "Skipped corrupted or unreadable .git checkout gracefully.",
+            })
+            continue
+        if m.get("is_shallow"):
+            shallow_count += 1
+            warnings.append({
+                "code": "shallow_clone_detected",
+                "root_index": str(m.get("root_index", 0)),
+                "message": "Shallow git repository detected; commit history may be truncated.",
+            })
+        if m.get("is_detached_head"):
+            detached_count += 1
+        metas.append(m)
 
     repo_results: list[dict[str, Any]] = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
         futures = [pool.submit(parse_repo_commits, m, cutoff_iso) for m in metas]
         for fut in futures:
-            repo_results.append(fut.result())
+            res = fut.result()
+            if res.get("warning"):
+                warnings.append({
+                    "code": str(res["warning"]),
+                    "root_index": str(res["meta"].get("root_index", 0)),
+                    "message": "Skipped unreadable git log history cleanly.",
+                })
+            repo_results.append(res)
 
-    repo_results.sort(key=lambda r: r["meta"]["rel_path"])
+    repo_results.sort(key=lambda r: (r["meta"]["root_index"], r["meta"]["rel_path"]))
     display_names, private_real_names = assign_public_display_names(repo_results)
 
     # Layer 1: Raw all repos (every commit in every discovered checkout)
@@ -1160,11 +1407,11 @@ def analyze_workspace(
                 ):
                     deduped_commits[sha] = (c, meta)
 
-    # Canonical repo inventory & live HEAD snapshot
+    # Canonical repo inventory & live HEAD snapshot (keyed by unique git object store common_dir_hash)
     canonical_repos: dict[str, dict[str, Any]] = {}
     for res in repo_results:
         meta = res["meta"]
-        ckey = meta["canonical_repo"]
+        ckey = meta["canonical_key"]
         if ckey not in canonical_repos or (canonical_repos[ckey]["meta"]["is_worktree"] and not meta["is_worktree"]):
             canonical_repos[ckey] = res
 
@@ -1255,6 +1502,8 @@ def analyze_workspace(
     l3_reverts = 0
     l3_days: set[str] = set()
     l3_active_repos: set[str] = set()
+    l3_active_subsystems: set[tuple[str, str]] = set()
+    l3_unique_authors: set[str] = set()
     l3_diff_sizes: list[int] = []
     l3_orch_counts: collections.Counter[str] = collections.Counter()
     l3_hours: collections.Counter[int] = collections.Counter()
@@ -1290,6 +1539,7 @@ def analyze_workspace(
     }
 
     daily_map: dict[str, dict[str, Any]] = {}
+    weekly_map: dict[str, dict[str, Any]] = {}
     monthly_map: dict[str, dict[str, Any]] = {}
     repo_summary_map: dict[str, dict[str, Any]] = {}
     commit_events: list[dict[str, Any]] = []
@@ -1305,12 +1555,14 @@ def analyze_workspace(
         l2_code_del += c["code_del"]
         l2_days.add(c["date"])
 
-        role = classify_commit_author(c, author_tokens, meta["is_owned_repo"])
+        role = classify_commit_author(c, author_tokens, meta["is_owned_repo"], all_authors=all_authors)
         if role == "third_party":
             continue
 
-        disp = display_names[meta["canonical_repo"]]
+        disp = display_names[meta["canonical_key"]]
         l3_commits += 1
+        author_key = (c["author_email"] or c["author_name"] or "unknown").lower()
+        l3_unique_authors.add(author_key)
         if role == "solo_human":
             l3_solo_human += 1
         else:
@@ -1347,6 +1599,9 @@ def analyze_workspace(
         l3_diff_sizes.append(diff_size)
         l3_days.add(c["date"])
         l3_active_repos.add(disp)
+        commit_sub_keys = [(disp, s) for s in (c.get("subsystems") or ["(root)"])]
+        for sk in commit_sub_keys:
+            l3_active_subsystems.add(sk)
         l3_hours[c["hour"]] += 1
         l3_weekdays[c["weekday"]] += 1
 
@@ -1380,6 +1635,7 @@ def analyze_workspace(
             "doc_commits": 0,
             "reverts": 0,
             "repos": set(),
+            "subsystems": set(),
             "diff_sizes": [],
         })
         drow["commits"] += 1
@@ -1392,7 +1648,39 @@ def analyze_workspace(
         drow["doc_commits"] += int(c["doc_files_touched"] > 0)
         drow["reverts"] += int(c["is_revert"])
         drow["repos"].add(disp)
+        for sk in commit_sub_keys:
+            drow["subsystems"].add(sk)
         drow["diff_sizes"].append(diff_size)
+
+        # Weekly series (essential for single-repo & monorepo subsystem concurrency!)
+        wrow = weekly_map.setdefault(c["week"], {
+            "week": c["week"],
+            "commits": 0,
+            "active_days": set(),
+            "prog_ins": 0,
+            "prog_del": 0,
+            "code_ins": 0,
+            "ai_co_authored": 0,
+            "orch_commits": 0,
+            "test_commits": 0,
+            "doc_commits": 0,
+            "reverts": 0,
+            "repos": set(),
+            "subsystems": set(),
+        })
+        wrow["commits"] += 1
+        wrow["active_days"].add(c["date"])
+        wrow["prog_ins"] += c["prog_ins"]
+        wrow["prog_del"] += c["prog_del"]
+        wrow["code_ins"] += c["code_ins"]
+        wrow["ai_co_authored"] += int(c["has_ai_co_author"])
+        wrow["orch_commits"] += int(bool(c["orchestration_markers"]))
+        wrow["test_commits"] += int(c["test_files_touched"] > 0)
+        wrow["doc_commits"] += int(c["doc_files_touched"] > 0)
+        wrow["reverts"] += int(c["is_revert"])
+        wrow["repos"].add(disp)
+        for sk in commit_sub_keys:
+            wrow["subsystems"].add(sk)
 
         # Monthly series
         mrow = monthly_map.setdefault(c["month"], {
@@ -1408,6 +1696,7 @@ def analyze_workspace(
             "doc_commits": 0,
             "reverts": 0,
             "repos": set(),
+            "subsystems": set(),
         })
         mrow["commits"] += 1
         mrow["active_days"].add(c["date"])
@@ -1420,6 +1709,8 @@ def analyze_workspace(
         mrow["doc_commits"] += int(c["doc_files_touched"] > 0)
         mrow["reverts"] += int(c["is_revert"])
         mrow["repos"].add(disp)
+        for sk in commit_sub_keys:
+            mrow["subsystems"].add(sk)
 
         # Repo summary (strictly keyed by public display_name!)
         rrow = repo_summary_map.setdefault(disp, {
@@ -1454,6 +1745,7 @@ def analyze_workspace(
         # Compact sanitized per-commit event for exact inflection/window/complexity math
         commit_events.append({
             "date": c["date"],
+            "week": c["week"],
             "month": c["month"],
             "repo": disp,
             "is_owned": meta["is_owned_repo"],
@@ -1464,6 +1756,7 @@ def analyze_workspace(
             "prog_del": c["prog_del"],
             "files_touched": c["files_touched"],
             "distinct_dirs": c["distinct_dirs"],
+            "subsystems_count": len(commit_sub_keys),
             "is_vertical_slice": c["is_vertical_slice"],
             "touches_test": c["test_files_touched"] > 0,
             "touches_doc": c["doc_files_touched"] > 0,
@@ -1496,7 +1789,29 @@ def analyze_workspace(
             "doc_commits": row["doc_commits"],
             "reverts": row["reverts"],
             "active_repos_count": len(row["repos"]),
+            "active_subsystems_count": len(row["subsystems"]),
             "median_diff_lines": round(statistics.median(row["diff_sizes"]), 1) if row["diff_sizes"] else 0.0,
+        })
+
+    weekly_series = []
+    for wkey in sorted(weekly_map.keys()):
+        row = weekly_map[wkey]
+        ad = len(row["active_days"])
+        weekly_series.append({
+            "week": row["week"],
+            "commits": row["commits"],
+            "active_days": ad,
+            "commits_per_active_day": round(row["commits"] / ad, 2) if ad else 0.0,
+            "programming_code_insertions": row["prog_ins"],
+            "programming_code_deletions": row["prog_del"],
+            "code_insertions": row["code_ins"],
+            "ai_co_authored": row["ai_co_authored"],
+            "orchestration_commits": row["orch_commits"],
+            "test_commits": row["test_commits"],
+            "doc_commits": row["doc_commits"],
+            "reverts": row["reverts"],
+            "active_repos_count": len(row["repos"]),
+            "active_subsystems_count": len(row["subsystems"]),
         })
 
     monthly_series = []
@@ -1518,6 +1833,7 @@ def analyze_workspace(
             "doc_commits": row["doc_commits"],
             "reverts": row["reverts"],
             "active_repos_count": len(row["repos"]),
+            "active_subsystems_count": len(row["subsystems"]),
         })
 
     repos_public = sorted(
@@ -1545,16 +1861,23 @@ def analyze_workspace(
             "private_repos_redacted": len(private_real_names),
         },
         "workspace_inventory": {
+            "roots_scanned_count": len(resolved_roots),
+            "author_mode": "team" if all_authors else "solo",
             "discovered_git_checkouts": len(checkouts),
+            "overlapping_checkouts_deduped": overlapping_deduped,
             "unique_git_object_stores": len(unique_stores),
             "canonical_repos_total": len(canonical_repos),
             "canonical_owned_repos": owned_canonical_count,
             "canonical_upstream_oss_repos": upstream_canonical_count,
             "worktree_checkouts": worktree_count,
             "empty_checkouts": empty_count,
+            "shallow_checkouts": shallow_count,
+            "detached_head_checkouts": detached_count,
+            "corrupted_or_unreadable_checkouts": corrupted_count,
             "skipped_paths_count": len(skipped),
             "canonical_visibility_breakdown": dict(sorted(vis_counts.items())),
         },
+        "warnings": warnings,
         "layers": {
             "raw_all_repos": {
                 "discovered_checkouts": len(checkouts),
@@ -1599,6 +1922,9 @@ def analyze_workspace(
                 "date_start": date_start,
                 "date_end": date_end,
                 "active_repos_count": len(l3_active_repos),
+                "active_subsystems_count": len(l3_active_subsystems),
+                "unique_authors_count": len(l3_unique_authors),
+                "author_mode": "team" if all_authors else "solo",
                 "programming_code_insertions": l3_prog_ins,
                 "programming_code_deletions": l3_prog_del,
                 "programming_code_net_lines": l3_prog_ins - l3_prog_del,
@@ -1675,13 +2001,14 @@ def analyze_workspace(
             "by_weekday": [{"weekday": WEEKDAY_NAMES[i], "commits": l3_weekdays.get(i, 0)} for i in range(7)],
         },
         "monthly_series": monthly_series,
+        "weekly_series": weekly_series,
         "daily_series": daily_series,
         "repos": repos_public,
         "commit_events": commit_events,
     }
 
     # Fail-closed privacy leak gate before writing anything!
-    leaks = assert_zero_privacy_leaks(telemetry, private_real_names, resolved_root)
+    leaks = assert_zero_privacy_leaks(telemetry, private_real_names, resolved_roots)
     if leaks:
         raise RuntimeError(f"Privacy-Closed Gate BLOCKED write due to detected leaks: {leaks}")
 
@@ -1693,10 +2020,11 @@ def analyze_workspace(
     }
 
     manifest_repos = []
-    for ckey in sorted(canonical_repos.keys()):
+    for ckey in sorted(canonical_repos.keys(), key=lambda k: (canonical_repos[k]["meta"]["root_index"], canonical_repos[k]["meta"]["canonical_repo"], k)):
         meta = canonical_repos[ckey]["meta"]
         manifest_repos.append({
-            "canonical_repo": ckey,
+            "canonical_repo": meta["canonical_repo"],
+            "canonical_key": ckey,
             "display_name": display_names[ckey],
             "visibility": meta["visibility"],
             "visibility_reason": meta["visibility_reason"],
@@ -1766,16 +2094,59 @@ def _git_commit_synthetic(repo: pathlib.Path, rel_file: str, content: str, msg: 
 
 
 def run_self_test() -> None:
-    """Self-test 4-layer dedup, strict LOC filtering, AI/orchestration markers, privacy leak gate, and SHA-256 verification."""
+    """Self-test single-repo, multi-folder overlap dedup, empty/corrupted repos, team mode, worktree dedup, complexity, .neckbeard.json reuse, privacy leak gate, and SHA-256 verification."""
     with tempfile.TemporaryDirectory(prefix="pacemaker-audit-selftest-") as td:
-        root = pathlib.Path(td) / "workspace"
-        out = pathlib.Path(td) / "out"
-        root.mkdir(parents=True)
+        base = pathlib.Path(td)
 
-        # 1. Private local-only repo (must be aliased and NEVER appear in raw_telemetry.json!)
-        priv_repo = root / "TopSecretStealthEngine"
+        # --- Case 1: Single standalone repo passed directly as --root <repo> (0 remotes, 3 commits, multiple subsystems, non-ASCII filename) ---
+        solo_repo = base / "SingleStealthApp"
+        solo_repo.mkdir(parents=True)
+        run_git(solo_repo, ["init", "-b", "main"])
+        _git_commit_synthetic(
+            solo_repo, "src/auth/login.py", "def login(u):\n    return bool(u)\n",
+            "feat: auth module", "2026-02-02T10:00:00-05:00", "Alex Dev", "alex@example.com"
+        )
+        _git_commit_synthetic(
+            solo_repo, "src/api/routes.py", "def handle():\n    return 200\n",
+            "feat: api module", "2026-02-03T11:00:00-05:00", "Alex Dev", "alex@example.com"
+        )
+        _git_commit_synthetic(
+            solo_repo, "tests/test_café.py", "def test_ok():\n    assert True\n",
+            "test: non-ascii filename test", "2026-02-04T12:00:00-05:00", "Alex Dev", "alex@example.com"
+        )
+        out_single = base / "out-single"
+        res_single = analyze_workspace(
+            root_dir=solo_repo,
+            out_dir=out_single,
+            authors_arg="Alex Dev,alex@example.com",
+            privacy_mode="auto",
+            verify=True,
+        )
+        single_raw = json.loads((out_single / "raw_telemetry.json").read_text(encoding="utf-8"))
+        assert "SingleStealthApp" not in json.dumps(single_raw), "Single private repo leaked!"
+        assert single_raw["layers"]["solo_and_agent_deduped"]["commits"] == 3
+        assert single_raw["layers"]["solo_and_agent_deduped"]["active_repos_count"] == 1
+        assert single_raw["layers"]["solo_and_agent_deduped"]["active_subsystems_count"] >= 3, (
+            f"Expected >= 3 subsystems (src/auth, src/api, tests), got {single_raw['layers']['solo_and_agent_deduped']['active_subsystems_count']}"
+        )
+        assert len(single_raw["weekly_series"]) >= 1
+        assert single_raw["weekly_series"][0]["active_subsystems_count"] >= 3
+
+        # --- Case 2 & 3 & 4: Multi-folder (--root dirA --root dirA/priv_repo --root dirB) + overlapping dedup + empty repo + corrupted .git + worktree + .neckbeard.json + --all-authors ---
+        dir_a = base / "folderA"
+        dir_b = base / "folderB"
+        out = base / "out-multi"
+        dir_a.mkdir(parents=True)
+        dir_b.mkdir(parents=True)
+
+        # Private local-only repo with .neckbeard.json
+        priv_repo = dir_a / "TopSecretStealthEngine"
         priv_repo.mkdir()
         run_git(priv_repo, ["init", "-b", "main"])
+        (priv_repo / ".neckbeard.json").write_text(
+            json.dumps({"trustBoundaries": ["fs-read", "git-exec"], "invariants": ["no-symlink"]}),
+            encoding="utf-8",
+        )
         _git_commit_synthetic(
             priv_repo, "src/core.py", "def run():\n    return 42\n",
             "feat: initial baseline", "2026-01-10T10:00:00-05:00", "Alex Dev", "alex@example.com"
@@ -1795,12 +2166,12 @@ def run_self_test() -> None:
             "2026-03-16T15:00:00-05:00", "Alex Dev", "alex@example.com"
         )
 
-        # Create a linked worktree to test exact-SHA deduplication
-        wt_path = root / "TopSecretStealthEngine-wt"
+        # Linked worktree inside dir_b pointing to priv_repo in dir_a
+        wt_path = dir_b / "TopSecretStealthEngine-wt"
         run_git(priv_repo, ["worktree", "add", "-b", "wt-branch", str(wt_path)])
 
-        # 2. Public-evidence repo (github remote + MIT LICENSE)
-        pub_repo = root / "open-toolkit"
+        # Public-evidence repo in dir_b with a teammate commit
+        pub_repo = dir_b / "open-toolkit"
         pub_repo.mkdir()
         run_git(pub_repo, ["init", "-b", "main"])
         run_git(pub_repo, ["remote", "add", "origin", "https://github.com/alex/open-toolkit.git"])
@@ -1812,26 +2183,56 @@ def run_self_test() -> None:
             pub_repo, "src/index.ts", "export const ok = true;\n",
             "feat: add ts entrypoint", "2026-03-20T11:00:00-05:00", "Alex Dev", "alex@example.com"
         )
+        _git_commit_synthetic(
+            pub_repo, "src/peer.ts", "export const peer = 1;\n",
+            "feat: teammate commit", "2026-03-21T11:00:00-05:00", "Sam Peer", "sam@example.com"
+        )
 
+        # Empty repo (0 commits, unborn HEAD) in dir_b
+        empty_repo = dir_b / "brand-new-empty"
+        empty_repo.mkdir()
+        run_git(empty_repo, ["init", "-b", "main"])
+
+        # Corrupted .git checkout in dir_b (must be skipped gracefully with warning!)
+        corrupt_repo = dir_b / "broken-git-checkout"
+        corrupt_repo.mkdir()
+        (corrupt_repo / ".git").write_text("gitdir: /nonexistent/corrupted/path\n", encoding="utf-8")
+
+        # Excluded repo in dir_a
+        excluded_repo = dir_a / "scratch-ignore"
+        excluded_repo.mkdir()
+        run_git(excluded_repo, ["init", "-b", "main"])
+        _git_commit_synthetic(
+            excluded_repo, "main.py", "print(1)\n",
+            "chore: should be excluded", "2026-03-22T11:00:00-05:00", "Alex Dev", "alex@example.com"
+        )
+
+        # Pass overlapping roots: dir_a AND dir_a/TopSecretStealthEngine AND dir_b!
         res = analyze_workspace(
-            root_dir=root,
+            roots=[dir_a, priv_repo, dir_b],
             out_dir=out,
             authors_arg="Alex Dev,alex@example.com",
             privacy_mode="auto",
+            exclude_names="scratch-ignore",
             verify=True,
         )
 
         raw_text = (out / "raw_telemetry.json").read_text(encoding="utf-8")
+        raw_obj = json.loads(raw_text)
         assert "TopSecretStealthEngine" not in raw_text, "Private repo name leaked into raw_telemetry.json!"
         assert "open-toolkit" in raw_text, "Verified public repo name should appear in raw_telemetry.json"
+        assert raw_obj["workspace_inventory"]["roots_scanned_count"] == 3
+        assert raw_obj["workspace_inventory"]["overlapping_checkouts_deduped"] == 1
+        assert raw_obj["workspace_inventory"]["empty_checkouts"] >= 1
+        assert raw_obj["workspace_inventory"]["corrupted_or_unreadable_checkouts"] == 1
 
         layers = res["layers"]
-        # Raw sees 4 commits in priv_repo + 4 in worktree + 2 in pub_repo = 10
-        assert layers["raw_all_repos"]["commits"] == 10, f"Expected 10 raw commits, got {layers['raw_all_repos']['commits']}"
-        # Deduped eliminates worktree double counting -> 6 unique commits
-        assert layers["deduped_all_commits"]["commits"] == 6, f"Expected 6 deduped commits, got {layers['deduped_all_commits']['commits']}"
+        # Raw sees 4 in priv_repo (deduped overlap!) + 4 in worktree + 3 in pub_repo = 11
+        assert layers["raw_all_repos"]["commits"] == 11, f"Expected 11 raw commits, got {layers['raw_all_repos']['commits']}"
+        # Deduped eliminates worktree double counting -> 7 unique commits (4 priv + 3 pub)
+        assert layers["deduped_all_commits"]["commits"] == 7, f"Expected 7 deduped commits, got {layers['deduped_all_commits']['commits']}"
+        # Solo mode excludes Sam Peer -> 6 solo commits
         assert layers["solo_and_agent_deduped"]["commits"] == 6
-        # Lockfile excluded from both programming_code_insertions and code_insertions
         assert layers["solo_and_agent_deduped"]["programming_code_insertions"] == 5, (
             f"Expected 5 strict programming lines, got {layers['solo_and_agent_deduped']['programming_code_insertions']}"
         )
@@ -1839,6 +2240,24 @@ def run_self_test() -> None:
         assert layers["solo_and_agent_deduped"]["orchestration_marked_commits"] == 1
         assert layers["solo_and_agent_deduped"]["test_touching_commits"] == 1
         assert layers["solo_and_agent_deduped"]["revert_commits"] == 1
+        trust_reuse = layers["solo_ownership_split"]["owned_live_codebase_snapshot"]["trust_boundary_reuse"]
+        assert trust_reuse["neckbeard_ledgers_ingested"] == 1
+        assert trust_reuse["neckbeard_trust_boundaries"] == 2
+
+        # Team mode (--all-authors) includes Sam Peer -> 7 commits & 2 unique authors
+        out_team = base / "out-team"
+        res_team = analyze_workspace(
+            roots=[dir_a, dir_b],
+            out_dir=out_team,
+            all_authors=True,
+            privacy_mode="auto",
+            exclude_names="scratch-ignore",
+            verify=True,
+        )
+        assert res_team["layers"]["solo_and_agent_deduped"]["commits"] == 7
+        assert res_team["layers"]["solo_and_agent_deduped"]["unique_authors_count"] == 2
+        assert res_team["layers"]["solo_and_agent_deduped"]["author_mode"] == "team"
+
         # Verify Rust inline #[cfg(test)] stripping & complexity metrics
         rust_sample = (
             "pub async fn fetch(ok: bool) -> i32 {\n"
@@ -1860,14 +2279,20 @@ def run_self_test() -> None:
         live_cx = layers["solo_ownership_split"]["owned_live_codebase_snapshot"]["code_complexity"]
         assert live_cx["prod_files_analyzed"] >= 2
         assert live_cx["functions"] >= 1
-        print("analyze_velocity.py --self-test PASS (4 layers, worktree dedup, strict LOC, complexity vector, privacy leak gate, SHA-256 verified)")
+        print(
+            "analyze_velocity.py --self-test PASS (single-repo, multi-folder overlap dedup, empty/corrupted repos, "
+            "team mode, worktree dedup, subsystem concurrency, strict LOC, complexity vector, .neckbeard.json reuse, privacy leak gate, SHA-256 verified)"
+        )
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="PaceMaker portable 4-layer git velocity analyzer")
-    parser.add_argument("--root", type=pathlib.Path, help="Workspace root directory containing git repos")
+    parser = argparse.ArgumentParser(description="PaceMaker armored 4-layer git velocity analyzer (1 repo to 100+ repos)")
+    parser.add_argument("--root", action="append", dest="root_list", default=[], help="Workspace folder or direct git repo path (repeatable)")
+    parser.add_argument("--roots", type=str, default=None, help="Comma-separated list of workspace folders or direct git repo paths")
     parser.add_argument("--out", type=pathlib.Path, help="Output directory for raw_telemetry.json and repo_manifest.json")
     parser.add_argument("--authors", type=str, default=None, help="Comma-separated author names/emails (default: auto-detect via git config)")
+    parser.add_argument("--all-authors", "--team", action="store_true", dest="all_authors", help="Include all human & owned-agent contributors (team/repo-wide health mode)")
+    parser.add_argument("--exclude", action="append", dest="exclude_list", default=[], help="Comma-separated folder/repo names to exclude (repeatable)")
     parser.add_argument("--privacy", choices=("auto", "strict", "open"), default="auto", help="Fail-closed privacy mode (default: auto)")
     parser.add_argument("--cutoff", type=str, default=None, help="Optional ISO-8601 UTC cutoff timestamp")
     parser.add_argument("--verify", action="store_true", help="Re-read and verify canonical SHA-256 digests after write")
@@ -1878,16 +2303,22 @@ def main() -> int:
         run_self_test()
         return 0
 
-    if not args.root or not args.out:
-        parser.error("--root and --out are required unless --self-test is specified")
+    all_roots: list[str] = list(args.root_list or [])
+    if args.roots:
+        all_roots.extend(p.strip() for p in args.roots.split(",") if p.strip())
+
+    if not all_roots or not args.out:
+        parser.error("At least one --root/--roots path and --out are required unless --self-test is specified")
 
     result = analyze_workspace(
-        root_dir=args.root,
+        roots=all_roots,
         out_dir=args.out,
         authors_arg=args.authors,
         privacy_mode=args.privacy,
         cutoff_iso=args.cutoff,
         verify=args.verify,
+        all_authors=args.all_authors,
+        exclude_names=args.exclude_list,
     )
     print(json.dumps({
         "status": "PASS",
@@ -1896,6 +2327,8 @@ def main() -> int:
         "telemetry_sha256": result["telemetry_sha256"],
         "manifest_sha256": result["manifest_sha256"],
         "primary_commits": result["layers"]["solo_and_agent_deduped"]["commits"],
+        "active_repos": result["layers"]["solo_and_agent_deduped"]["active_repos_count"],
+        "active_subsystems": result["layers"]["solo_and_agent_deduped"]["active_subsystems_count"],
         "strict_programming_live_loc": result["layers"]["solo_ownership_split"]["owned_live_codebase_snapshot"]["programming_code_lines"],
     }, indent=2))
     return 0

@@ -27,6 +27,9 @@ const {
   const blocks = [rules(level, persona)];
   const digest = formatStoreDigest(cwd);
   if (digest) blocks.push(digest);
+  if (store && store.latestPulse && store.latestPulse.envelope) {
+    blocks.push(store.latestPulse.envelope);
+  }
 
   emitContext('SessionStart', blocks.join('\n\n'));
 })().finally(() => setTimeout(() => process.exit(0), 0));
