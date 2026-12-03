@@ -1,0 +1,321 @@
+'use strict';
+
+// Shared utilities for PaceMaker (Cadence Carl / Cadence Clara) hooks & plugins.
+// Zero external dependencies; fail-closed stdin parsing, store management, and rule formatting.
+
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+
+const PLUGIN_ID = 'pacemaker';
+const STORE_FILE = '.pacemaker.json';
+const LEVELS = Object.freeze(['lite', 'full', 'paranoid']);
+const DEFAULT_LEVEL = 'off';
+const DEFAULT_PERSONA = 'carl';
+const MAX_STDIN_BYTES = 2 * 1024 * 1024;
+const MAX_STORE_BYTES = 128 * 1024;
+
+const PERSONA_NAMES = Object.freeze({
+  carl: 'Cadence Carl',
+  clara: 'Cadence Clara',
+});
+
+const FORBIDDEN_SECRET_PATTERNS = [
+  /(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}/,
+  /sk-[A-Za-z0-9_-]{20,}/,
+  /AKIA[0-9A-Z]{16}/,
+  /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/,
+];
+
+function normalizeLevel(raw) {
+  if (raw === undefined || raw === null) return null;
+  const val = String(raw).trim().toLowerCase();
+  if (val === 'lite' || val === 'full' || val === 'paranoid' || val === 'off') return val;
+  if (val === 'ultra' || val === 'strict') return 'paranoid';
+  if (val === 'on' || val === 'default') return 'full';
+  return null;
+}
+
+function normalizePersona(raw) {
+  if (raw === undefined || raw === null) return null;
+  const val = String(raw).trim().toLowerCase();
+  if (val === 'carl' || val === 'cadence-carl') return 'carl';
+  if (val === 'clara' || val === 'cadence-clara') return 'clara';
+  return null;
+}
+
+function personaLabel(personaId) {
+  return PERSONA_NAMES[normalizePersona(personaId) || DEFAULT_PERSONA];
+}
+
+function defaultLevel(env = process.env) {
+  const fromEnv = normalizeLevel(env && env.PACEMAKER_LEVEL);
+  return fromEnv || DEFAULT_LEVEL;
+}
+
+function defaultPersona(env = process.env) {
+  const fromEnv = normalizePersona(env && env.PACEMAKER_PERSONA);
+  return fromEnv || DEFAULT_PERSONA;
+}
+
+function stateDir(env = process.env) {
+  const home = (env && (env.HOME || env.USERPROFILE)) || os.homedir();
+  const base = (env && env.XDG_STATE_HOME) || path.join(home, '.local', 'state');
+  return path.join(base, PLUGIN_ID);
+}
+
+function safeSessionKey(sessionId) {
+  const clean = String(sessionId || 'default').replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 80);
+  return clean || 'default';
+}
+
+function readSessionState(sessionId, env = process.env) {
+  const file = path.join(stateDir(env), `${safeSessionKey(sessionId)}.json`);
+  try {
+    const st = fs.lstatSync(file);
+    if (st.isSymbolicLink() || !st.isFile() || st.size > 16384) return null;
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeSessionState(sessionId, patch, env = process.env) {
+  const dir = stateDir(env);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const file = path.join(dir, `${safeSessionKey(sessionId)}.json`);
+  const prev = readSessionState(sessionId, env) || {};
+  const next = { ...prev, ...patch, updatedAt: new Date().toISOString() };
+  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(next, null, 2) + '\n', { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+  fs.renameSync(tmp, file);
+  return next;
+}
+
+function readStore(cwd = process.cwd()) {
+  const storePath = path.join(cwd, STORE_FILE);
+  try {
+    const st = fs.lstatSync(storePath);
+    if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_STORE_BYTES) return null;
+    const parsed = JSON.parse(fs.readFileSync(storePath, 'utf8'));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeStore(cwd = process.cwd(), patch = {}) {
+  const storePath = path.join(cwd, STORE_FILE);
+  try {
+    const st = fs.lstatSync(storePath);
+    if (st.isSymbolicLink()) throw new Error(`Refused symlink store: ${storePath}`);
+  } catch (err) {
+    if (!err || err.code !== 'ENOENT') throw err;
+  }
+  const existing = readStore(cwd) || {
+    schemaVersion: 1,
+    persona: DEFAULT_PERSONA,
+    audience: 'executive',
+    privacyMode: 'auto',
+    audits: [],
+  };
+  const next = {
+    ...existing,
+    ...patch,
+    updatedAt: new Date().toISOString(),
+  };
+  const payload = JSON.stringify(next, null, 2) + '\n';
+  if (hasForbiddenSecretContent(payload)) {
+    throw new Error('Refused writing secret material to .pacemaker.json');
+  }
+  const tmp = `${storePath}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmp, payload, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+  fs.renameSync(tmp, storePath);
+  return next;
+}
+
+function hasForbiddenSecretContent(text) {
+  const s = String(text || '');
+  return FORBIDDEN_SECRET_PATTERNS.some((re) => re.test(s));
+}
+
+function hasForbiddenDescriptorContent(text) {
+  const s = String(text || '');
+  if (hasForbiddenSecretContent(s)) return true;
+  if (/file:\/\//i.test(s)) return true;
+  if (/\/Users\/[A-Za-z0-9._-]+\//.test(s) || /\/home\/[A-Za-z0-9._-]+\//.test(s)) return true;
+  if (/[A-Za-z]:\\Users\\/i.test(s)) return true;
+  return false;
+}
+
+function readInput(timeoutMs = 1000) {
+  return new Promise((resolve) => {
+    let raw = '';
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      try {
+        resolve(JSON.parse(raw.replace(/^\uFEFF/, '') || '{}'));
+      } catch {
+        resolve({});
+      }
+    };
+    if (process.stdin.isTTY) {
+      finish();
+      return;
+    }
+    process.stdin.setEncoding('utf8');
+    process.stdin.on('data', (chunk) => {
+      if (raw.length < MAX_STDIN_BYTES) raw += chunk.slice(0, MAX_STDIN_BYTES - raw.length);
+      if (raw.length >= MAX_STDIN_BYTES) finish();
+    });
+    process.stdin.on('end', finish);
+    process.stdin.on('error', finish);
+    setTimeout(finish, timeoutMs).unref();
+  });
+}
+
+function emitContext(hookEventName, additionalContext) {
+  if (!additionalContext) return;
+  const payload = {
+    hookSpecificOutput: {
+      hookEventName,
+      additionalContext,
+    },
+  };
+  process.stdout.write(JSON.stringify(payload));
+}
+
+function emitDeny(hookEventName, reason) {
+  const payload = {
+    hookSpecificOutput: {
+      hookEventName,
+      permissionDecision: 'deny',
+      permissionDecisionReason: reason,
+    },
+  };
+  process.stdout.write(JSON.stringify(payload));
+}
+
+function rules(level = 'full', persona = DEFAULT_PERSONA) {
+  const pName = personaLabel(persona);
+  const resolvedLevel = normalizeLevel(level) || 'full';
+  const lines = [
+    `[PACEMAKER ACTIVE · ${pName} · level=${resolvedLevel}]`,
+    'Gates: Reproducible-Telemetry · Inflection-Verified · Privacy-Closed.',
+    '1. Extract 4 transparent git layers (raw, deduped, solo+agent, owned vs. forks) via engine/analyze_velocity.py; deduplicate worktrees/clones by exact SHA; separate strict programming LOC from broad LOC.',
+    '2. Anchor every productivity multiplier to the developer 1.0x pre-AI baseline via engine/compute_metrics.py; report quality alongside velocity (tests, median diff, docs, deletions/refactors, reverts); never contaminate post-inflection windows with pre-break data.',
+    '3. Fail closed on private/unverified repos (--privacy auto|strict); alias private repos before serialization; verify zero personal paths, emails, secrets, or private names leak into reports or cards.',
+    '4. Emit canonical [PACEMAKER-AUDIT] envelopes with SHA-256 verification digests and keep .pacemaker.json as PaceMaker sole-owner store.',
+  ];
+  if (resolvedLevel === 'paranoid') {
+    lines.push('5. Paranoid mode: require pacemaker-auditor read-only red-team signoff and 2x DPR render overflow=0 verification before declaring report ready.');
+  }
+  return lines.join('\n');
+}
+
+function formatStoreDigest(cwd = process.cwd()) {
+  const store = readStore(cwd);
+  if (!store) return '';
+  const latest = Array.isArray(store.audits) && store.audits.length > 0 ? store.audits[store.audits.length - 1] : null;
+  const parts = [
+    `persona=${store.persona || DEFAULT_PERSONA}`,
+    `audience=${store.audience || 'executive'}`,
+    `privacy=${store.privacyMode || 'auto'}`,
+  ];
+  if (latest && latest.metricsSha256) {
+    parts.push(`lastAudit=${String(latest.metricsSha256).slice(0, 12)}`);
+  }
+  return `[PACEMAKER-STORE] ${parts.join(' · ')}`;
+}
+
+function detectInstalledPersona(personaId, handoffTag, env = process.env, homeOverride = null) {
+  const effectiveEnv = env && typeof env === 'object' ? env : process.env;
+  const home = homeOverride || effectiveEnv.HOME || effectiveEnv.USERPROFILE || os.homedir();
+  const crewConfigDir = (effectiveEnv.CREW_CONFIG_DIR && String(effectiveEnv.CREW_CONFIG_DIR).trim())
+    ? path.resolve(String(effectiveEnv.CREW_CONFIG_DIR).trim())
+    : path.join(home, '.config', 'crew');
+  const cursorDir = (effectiveEnv.CURSOR_CONFIG_DIR && String(effectiveEnv.CURSOR_CONFIG_DIR).trim())
+    ? path.resolve(String(effectiveEnv.CURSOR_CONFIG_DIR).trim())
+    : path.join(home, '.cursor');
+  const cursorCliDir = (effectiveEnv.CURSOR_CLI_CONFIG_DIR && String(effectiveEnv.CURSOR_CLI_CONFIG_DIR).trim())
+    ? path.resolve(String(effectiveEnv.CURSOR_CLI_CONFIG_DIR).trim())
+    : cursorDir;
+  const claudeDir = (effectiveEnv.CLAUDE_CONFIG_DIR && String(effectiveEnv.CLAUDE_CONFIG_DIR).trim())
+    ? path.resolve(String(effectiveEnv.CLAUDE_CONFIG_DIR).trim())
+    : path.join(home, '.claude');
+  const codexDir = (effectiveEnv.CODEX_HOME && String(effectiveEnv.CODEX_HOME).trim())
+    ? path.resolve(String(effectiveEnv.CODEX_HOME).trim())
+    : path.join(home, '.codex');
+
+  const candidates = [
+    { source: 'crew-registry', target: path.join(crewConfigDir, 'registry', 'personas', `${personaId}.json`) },
+    { source: 'claude-code', target: path.join(claudeDir, 'plugins', 'marketplaces', personaId) },
+    { source: 'claude-code-cache', target: path.join(claudeDir, 'plugins', 'cache', personaId) },
+    { source: 'openai-codex', target: path.join(codexDir, 'plugins', 'cache', personaId) },
+    { source: 'cursor', target: path.join(cursorDir, 'plugins', personaId) },
+    { source: 'cursor-skills', target: path.join(cursorDir, 'skills', personaId) },
+    { source: 'cursor-cli', target: path.join(cursorCliDir, 'plugins', personaId) },
+    { source: 'cursor-cli-skills', target: path.join(cursorCliDir, 'skills', personaId) },
+    { source: 'antigravity-cli', target: path.join(home, '.gemini', 'config', 'plugins', personaId) },
+    { source: 'gemini-cli', target: path.join(home, '.gemini', 'extensions', personaId) },
+    { source: 'grok-cli', target: path.join(home, '.grok', 'installed-plugins', `${personaId}-local`) },
+    { source: 'opencode', target: path.join(home, '.config', 'opencode', 'plugins', `${personaId}.mjs`) },
+    { source: 'pi', target: path.join(home, '.pi', 'agent', 'extensions', personaId) },
+    { source: 'omp', target: path.join(home, '.omp', 'agent', 'extensions', personaId) },
+  ];
+
+  const found = [];
+  for (const c of candidates) {
+    try {
+      if (fs.existsSync(c.target)) found.push(c);
+    } catch {
+      // ignore unreadable path
+    }
+  }
+
+  return {
+    installed: found.length > 0,
+    sources: [...new Set(found.map((f) => f.source))],
+    paths: found.map((f) => f.target),
+    handoffEnvelope: found.length > 0 ? handoffTag : null,
+  };
+}
+
+function detectHipster(env = process.env, homeOverride = null) {
+  return detectInstalledPersona('hipster', '[PACEMAKER->HIPSTER]', env, homeOverride);
+}
+
+function detectNeckBeard(env = process.env, homeOverride = null) {
+  return detectInstalledPersona('neckbeard', '[PACEMAKER->NECKBEARD]', env, homeOverride);
+}
+
+module.exports = {
+  PLUGIN_ID,
+  STORE_FILE,
+  LEVELS,
+  DEFAULT_LEVEL,
+  DEFAULT_PERSONA,
+  PERSONA_NAMES,
+  normalizeLevel,
+  normalizePersona,
+  personaLabel,
+  defaultLevel,
+  defaultPersona,
+  stateDir,
+  readSessionState,
+  writeSessionState,
+  readStore,
+  writeStore,
+  hasForbiddenSecretContent,
+  hasForbiddenDescriptorContent,
+  readInput,
+  emitContext,
+  emitDeny,
+  rules,
+  formatStoreDigest,
+  detectHipster,
+  detectNeckBeard,
+};

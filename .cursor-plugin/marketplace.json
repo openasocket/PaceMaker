@@ -1,0 +1,17 @@
+{
+  "name": "pacemaker",
+  "owner": {
+    "name": "pacemaker contributors"
+  },
+  "metadata": {
+    "description": "Reproducible git velocity auditing, tool/harness inflection analysis, executive/technical interactive reports, 10-chapter Year-in-Review Wrapped decks, and 2x DPR LinkedIn visual stat cards.",
+    "version": "0.1.0"
+  },
+  "plugins": [
+    {
+      "name": "pacemaker",
+      "source": "./",
+      "description": "Reproducible git velocity auditing, tool/harness inflection analysis, executive/technical interactive reports, 10-chapter Year-in-Review Wrapped decks, and 2x DPR LinkedIn visual stat cards."
+    }
+  ]
+}

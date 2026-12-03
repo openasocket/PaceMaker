@@ -1,0 +1,299 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>__WRAPPED_TITLE__</title>
+  <meta name="color-scheme" content="__INITIAL_THEME__">
+  __THEME_CSS__
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #08090b;
+      --surface: #12151a;
+      --ink: #f4f0e6;
+      --ink-secondary: #b5afa4;
+      --ink-muted: #948e84;
+      --line: rgba(244, 240, 230, 0.14);
+      --line-strong: rgba(244, 240, 230, 0.24);
+      --accent: #d99b4e;
+      --accent-bright: #e8b36b;
+      --copper: #df8358;
+      --teal: #5eb2ab;
+      --font-display: 'Newsreader', 'Iowan Old Style', Georgia, serif;
+      --font-sans: 'Plus Jakarta Sans', 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+      --font-mono: 'JetBrains Mono', ui-monospace, Menlo, monospace;
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      height: 100%;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: var(--font-sans);
+      overflow: hidden;
+    }
+
+    a { color: inherit; text-decoration: none; }
+    button { font: inherit; color: inherit; }
+
+    .stage {
+      position: relative;
+      inline-size: 100%;
+      block-size: 100dvh;
+      display: grid;
+      grid-template-rows: auto 1fr auto;
+      isolation: isolate;
+      overflow: hidden;
+    }
+
+    .bg-layer {
+      position: absolute;
+      inset: 0;
+      z-index: 0;
+      background: radial-gradient(circle at 78% 22%, rgba(217, 155, 78, 0.14), transparent 55%), #08090b;
+    }
+
+    .bg-photo {
+      position: absolute;
+      inset: 0;
+      inline-size: 100%;
+      block-size: 100%;
+      object-fit: cover;
+      opacity: 0.36;
+    }
+
+    .bg-scrim {
+      position: absolute;
+      inset: 0;
+      z-index: 1;
+      background:
+        linear-gradient(180deg, rgba(8, 9, 11, 0.88) 0%, rgba(8, 9, 11, 0.45) 40%, rgba(8, 9, 11, 0.90) 100%),
+        linear-gradient(90deg, rgba(8, 9, 11, 0.88) 0%, rgba(8, 9, 11, 0.36) 60%, rgba(8, 9, 11, 0.72) 100%);
+    }
+
+    .top-chrome, .bottom-chrome {
+      position: relative;
+      z-index: 20;
+      padding: 14px clamp(16px, 3vw, 36px);
+    }
+
+    .progress-segments {
+      display: grid;
+      grid-template-columns: repeat(10, minmax(0, 1fr));
+      gap: 6px;
+      margin-block-end: 10px;
+    }
+
+    .seg-bar {
+      block-size: 18px;
+      padding-block: 7px;
+      padding-inline: 0;
+      border: 0;
+      background: rgba(244, 240, 230, 0.2);
+      background-clip: content-box;
+      cursor: pointer;
+    }
+
+    .seg-bar.is-done, .seg-bar.is-active {
+      background: var(--accent);
+      background-clip: content-box;
+    }
+
+    .chrome-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .ctrl-btn {
+      display: inline-flex;
+      align-items: center;
+      min-block-size: 36px;
+      padding: 0 13px;
+      border-radius: 4px;
+      border: 1px solid var(--line-strong);
+      background: rgba(18, 21, 26, 0.78);
+      font-size: 0.82rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    .slide-viewport {
+      position: relative;
+      z-index: 10;
+      display: grid;
+      place-items: center;
+      padding: clamp(16px, 3vw, 40px);
+      overflow-y: auto;
+    }
+
+    .slide-card {
+      inline-size: min(1020px, 100%);
+      display: grid;
+      grid-template-columns: minmax(0, 1.1fr) minmax(0, 0.9fr);
+      gap: 36px;
+      align-items: center;
+    }
+
+    .slide-eyebrow {
+      font-family: var(--font-mono);
+      font-size: 0.8rem;
+      letter-spacing: 0.11em;
+      text-transform: uppercase;
+      color: var(--accent);
+      margin: 0 0 12px;
+    }
+
+    .slide-title {
+      font-family: var(--font-display);
+      font-weight: 500;
+      font-size: clamp(2.1rem, 4.4vw, 3.6rem);
+      line-height: 1.05;
+      margin: 0 0 16px;
+    }
+
+    .slide-body {
+      font-size: 1.04rem;
+      color: var(--ink-secondary);
+      line-height: 1.6;
+      margin: 0;
+    }
+
+    .stat-panel {
+      background: rgba(18, 21, 26, 0.86);
+      border: 1px solid var(--line-strong);
+      border-radius: 8px;
+      padding: 28px;
+      text-align: center;
+    }
+
+    .stat-big {
+      font-family: var(--font-mono);
+      font-size: clamp(2.2rem, 4vw, 3.4rem);
+      font-weight: 700;
+      color: var(--accent);
+      margin: 0 0 8px;
+    }
+
+    .stat-caption {
+      font-family: var(--font-mono);
+      font-size: 0.78rem;
+      color: var(--ink-muted);
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+    }
+
+    @media (max-width: 780px) {
+      .slide-card { grid-template-columns: minmax(0, 1fr); }
+    }
+  </style>
+</head>
+<body>
+  <div class="stage">
+    <div class="bg-layer" aria-hidden="true">__WRAPPED_BG__</div>
+    <div class="bg-scrim" aria-hidden="true"></div>
+
+    <header class="top-chrome">
+      <div class="progress-segments" id="progress-segments"></div>
+      <div class="chrome-row">
+        <div style="font-family:var(--font-mono);font-size:0.78rem;letter-spacing:0.08em;text-transform:uppercase;color:var(--ink-secondary)">
+          PaceMaker · Year in Review
+        </div>
+        <div style="display:flex;gap:8px;align-items:center">
+          <span id="slide-counter" style="font-family:var(--font-mono);font-size:0.8rem;color:var(--ink-muted)">01 / 10</span>
+          <button id="play-pause-btn" class="ctrl-btn" type="button">Pause</button>
+          <a class="ctrl-btn" href="index.html">Full Report</a>
+        </div>
+      </div>
+    </header>
+
+    <main class="slide-viewport">
+      <article class="slide-card" id="slide-card"></article>
+    </main>
+
+    <footer class="bottom-chrome">
+      <div class="chrome-row">
+        <button id="prev-btn" class="ctrl-btn" type="button">Previous</button>
+        __BRANDING_WRAPPED__
+        <button id="next-btn" class="ctrl-btn" type="button">Next</button>
+      </div>
+    </footer>
+  </div>
+
+  <script type="application/json" id="telemetry-data">__TELEMETRY_JSON__</script>
+  <script>
+    (() => {
+      'use strict';
+      const DATA = JSON.parse(document.getElementById('telemetry-data').textContent || '{}');
+      const chapters = DATA.wrapped_chapters || [];
+      const segsEl = document.getElementById('progress-segments');
+      const cardEl = document.getElementById('slide-card');
+      const counterEl = document.getElementById('slide-counter');
+      const pauseBtn = document.getElementById('play-pause-btn');
+
+      let idx = 0;
+      let playing = false;
+      let timer = null;
+
+      const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+      function render() {
+        const ch = chapters[idx] || { chapter: 1, eyebrow: '', title: '', stat: '', body: '' };
+        counterEl.textContent = `${String(idx + 1).padStart(2, '0')} / ${String(chapters.length).padStart(2, '0')}`;
+        segsEl.innerHTML = chapters
+          .map((_, i) => `<button class="seg-bar${i < idx ? ' is-done' : ''}${i === idx ? ' is-active' : ''}" type="button" data-idx="${i}" aria-label="Chapter ${i + 1}"></button>`)
+          .join('');
+        segsEl.querySelectorAll('.seg-bar').forEach((b) => {
+          b.addEventListener('click', () => {
+            idx = Number(b.dataset.idx);
+            render();
+          });
+        });
+
+        cardEl.className = `slide-card${ch.id === 'receipt' ? ' slide-card--receipt' : ''}`;
+        cardEl.innerHTML = `
+          <div>
+            <p class="slide-eyebrow">${esc(ch.eyebrow)}</p>
+            <h1 class="slide-title">${esc(ch.title)}</h1>
+            <p class="slide-body">${esc(ch.body)}</p>
+          </div>
+          <div class="stat-panel">
+            <p class="stat-big">${esc(ch.stat)}</p>
+            <div class="stat-caption">${esc(ch.id === 'receipt' ? 'SHA-256 Telemetry Receipt' : 'Verified PaceMaker Metric')}</div>
+          </div>
+        `;
+      }
+
+      document.getElementById('prev-btn').addEventListener('click', () => {
+        idx = (idx - 1 + chapters.length) % Math.max(1, chapters.length);
+        render();
+      });
+      document.getElementById('next-btn').addEventListener('click', () => {
+        idx = (idx + 1) % Math.max(1, chapters.length);
+        render();
+      });
+      pauseBtn.addEventListener('click', () => {
+        playing = !playing;
+        pauseBtn.textContent = playing ? 'Pause' : 'Play';
+        if (timer) { clearInterval(timer); timer = null; }
+        if (playing) {
+          timer = setInterval(() => {
+            idx = (idx + 1) % Math.max(1, chapters.length);
+            render();
+          }, 5000);
+        }
+      });
+      pauseBtn.textContent = 'Play';
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'ArrowRight') document.getElementById('next-btn').click();
+        if (e.key === 'ArrowLeft') document.getElementById('prev-btn').click();
+      });
+
+      render();
+    })();
+  </script>
+</body>
+</html>

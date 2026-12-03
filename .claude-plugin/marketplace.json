@@ -1,0 +1,16 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "pacemaker",
+  "description": "Reproducible git velocity auditing, tool/harness inflection analysis, executive/technical interactive reports, 10-chapter Year-in-Review Wrapped decks, and 2x DPR LinkedIn visual stat cards.",
+  "owner": {
+    "name": "pacemaker contributors"
+  },
+  "plugins": [
+    {
+      "name": "pacemaker",
+      "description": "Reproducible git velocity auditing, tool/harness inflection analysis, executive/technical interactive reports, 10-chapter Year-in-Review Wrapped decks, and 2x DPR LinkedIn visual stat cards.",
+      "source": "./",
+      "category": "productivity"
+    }
+  ]
+}

@@ -1,0 +1,7 @@
+{
+  "name": "pacemaker",
+  "version": "0.1.0",
+  "description": "Reproducible git velocity auditing, tool/harness inflection analysis, executive/technical interactive reports, 10-chapter Year-in-Review Wrapped decks, and 2x DPR LinkedIn visual stat cards.",
+  "skills": "./skills",
+  "agents": "./agents"
+}

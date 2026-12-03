@@ -1,0 +1,1905 @@
+#!/usr/bin/env python3
+"""
+PaceMaker — Portable, Deterministic 4-Layer Git Velocity Telemetry Analyzer.
+
+Scans any local directory of git repositories (up to depth 4, including linked worktrees,
+duplicate clones, and upstream forks), deduplicates commits by exact SHA, separates 4
+transparency layers, filters lockfiles/binaries/minified/vendored/oversized dumps, separates
+strict programming-language LOC from broad LOC, detects AI Co-Authored-By trailers and
+orchestration/harness markers, enforces a fail-closed privacy leak gate, and emits canonical
+SHA-256 verification digests.
+
+Usage:
+  python3 engine/analyze_velocity.py --root <workspace-dir> --out <output-dir> \
+    [--authors "Name,email@example.com"] [--privacy auto|strict|open] \
+    [--cutoff 2026-12-31T23:59:59Z] [--verify]
+  python3 engine/analyze_velocity.py --self-test
+"""
+
+from __future__ import annotations
+
+import argparse
+import collections
+import concurrent.futures
+import datetime
+import hashlib
+import json
+import os
+import pathlib
+import re
+import statistics
+import subprocess
+import sys
+import tempfile
+from typing import Any
+
+SCHEMA_VERSION = "1.0.0"
+MAX_SCAN_DEPTH = 4
+GIT_TIMEOUT_SECONDS = 180
+MAX_WORKERS = min(8, max(2, (os.cpu_count() or 4)))
+
+SKIP_DIRS = frozenset({
+    ".git",
+    "node_modules",
+    ".venv",
+    "venv",
+    "target",
+    "dist",
+    "build",
+    "__pycache__",
+    ".next",
+    ".nuxt",
+    ".svelte-kit",
+    "coverage",
+    ".tox",
+    ".mypy_cache",
+    ".pytest_cache",
+})
+
+LOCKFILE_NAMES = frozenset({
+    "package-lock.json",
+    "cargo.lock",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "uv.lock",
+    "poetry.lock",
+    "composer.lock",
+    "gemfile.lock",
+    "flake.lock",
+    "bun.lock",
+    "bun.lockb",
+    "podfile.lock",
+    "go.sum",
+    "pipfile.lock",
+    "shrinkwrap.yaml",
+    "npm-shrinkwrap.json",
+    "mix.lock",
+    "pubspec.lock",
+    "pdm.lock",
+    "gradle.lockfile",
+})
+
+VENDORED_PATH_SEGMENTS = frozenset({
+    "node_modules",
+    "dist",
+    "build",
+    "vendor",
+    "target",
+    "__pycache__",
+    ".next",
+    "coverage",
+    "out",
+    ".nuxt",
+    ".svelte-kit",
+    "third_party",
+    "vendored",
+    ".ai-audit",
+})
+
+PROGRAMMING_LANGUAGES = frozenset({
+    "Rust",
+    "TypeScript",
+    "JavaScript",
+    "Python",
+    "Go",
+    "C/C++",
+    "Swift",
+    "Kotlin",
+    "Java",
+    "Ruby",
+    "PHP",
+    "Shell",
+    "SQL",
+    "CSS",
+    "Vue",
+    "Svelte",
+    "Astro",
+    "Zig",
+    "Lua",
+    "Solidity",
+    "Protobuf",
+    "GraphQL",
+    "Docker",
+    "Terraform",
+    "Nix",
+    "Makefile",
+    "CMake",
+})
+
+DATA_DUMP_EXTENSIONS = frozenset({
+    ".json",
+    ".jsonl",
+    ".ndjson",
+    ".csv",
+    ".tsv",
+    ".sql",
+    ".xml",
+    ".txt",
+    ".log",
+    ".har",
+    ".svg",
+})
+DATA_DUMP_LINE_THRESHOLD = 5000
+
+MINIFIED_SUFFIXES = (
+    ".min.js",
+    ".min.mjs",
+    ".min.cjs",
+    ".min.css",
+    ".bundle.js",
+    ".bundle.css",
+    ".map",
+)
+
+EXT_TO_LANGUAGE = {
+    ".rs": "Rust",
+    ".py": "Python",
+    ".pyi": "Python",
+    ".ts": "TypeScript",
+    ".tsx": "TypeScript",
+    ".mts": "TypeScript",
+    ".cts": "TypeScript",
+    ".js": "JavaScript",
+    ".jsx": "JavaScript",
+    ".mjs": "JavaScript",
+    ".cjs": "JavaScript",
+    ".kt": "Kotlin",
+    ".kts": "Kotlin",
+    ".go": "Go",
+    ".c": "C/C++",
+    ".h": "C/C++",
+    ".cc": "C/C++",
+    ".cpp": "C/C++",
+    ".hpp": "C/C++",
+    ".swift": "Swift",
+    ".java": "Java",
+    ".rb": "Ruby",
+    ".php": "PHP",
+    ".sh": "Shell",
+    ".bash": "Shell",
+    ".zsh": "Shell",
+    ".fish": "Shell",
+    ".ps1": "Shell",
+    ".html": "HTML",
+    ".htm": "HTML",
+    ".css": "CSS",
+    ".scss": "CSS",
+    ".sass": "CSS",
+    ".less": "CSS",
+    ".md": "Markdown",
+    ".mdx": "Markdown",
+    ".rst": "Docs",
+    ".toml": "TOML",
+    ".yaml": "YAML",
+    ".yml": "YAML",
+    ".json": "JSON",
+    ".jsonc": "JSON",
+    ".sql": "SQL",
+    ".dockerfile": "Docker",
+    ".tf": "Terraform",
+    ".nix": "Nix",
+    ".lua": "Lua",
+    ".zig": "Zig",
+    ".sol": "Solidity",
+    ".proto": "Protobuf",
+    ".graphql": "GraphQL",
+    ".gql": "GraphQL",
+    ".vue": "Vue",
+    ".svelte": "Svelte",
+    ".astro": "Astro",
+    ".xml": "XML",
+    ".ini": "Config",
+    ".cfg": "Config",
+    ".conf": "Config",
+}
+
+DOC_EXTENSIONS = frozenset({".md", ".mdx", ".rst", ".adoc", ".txt"})
+
+CO_AUTHOR_RE = re.compile(r"(?im)^Co-Authored-By:\s*(.+?)\s*$")
+AI_TRAILER_HINT_RE = re.compile(
+    r"(?:claude|anthropic|openai|codex|copilot|cursor|gemini|grok|antigravity|windsurf|aider|devin|bot|agent|ai)",
+    re.I,
+)
+ORCHESTRATION_SUBJECT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("maestro", re.compile(r"\bMAESTRO:|Auto-Run\b", re.I)),
+    ("crew", re.compile(r"\bCrew\b|\[CREW-|\bflashmob\b", re.I)),
+    ("cursor", re.compile(r"\bcursor(?:-cli|-agent)?\b", re.I)),
+    ("claude", re.compile(r"\bclaude(?:-code)?\b", re.I)),
+    ("codex", re.compile(r"\bcodex\b", re.I)),
+    ("harness", re.compile(r"\bharness\b|\borchestrat(?:or|ion)\b|\bplaybook\b", re.I)),
+)
+ORCHESTRATION_PATH_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("maestro_playbooks", re.compile(r"(?:^|/)\.maestro/playbooks/", re.I)),
+    ("cursor_config", re.compile(r"(?:^|/)(?:\.cursor(?:-plugin)?/|\.cursorrules$)", re.I)),
+    ("claude_config", re.compile(r"(?:^|/)(?:CLAUDE\.md$|\.claude(?:-plugin)?/)", re.I)),
+    ("crew_config", re.compile(r"(?:^|/)(?:\.crew/|crew-persona\.json$|AGENTS\.md$)", re.I)),
+    ("codex_config", re.compile(r"(?:^|/)\.codex(?:-plugin)?/", re.I)),
+    ("harness_skills", re.compile(r"(?:^|/)skills/[^/]+/SKILL\.md$", re.I)),
+)
+AGENT_AUTHOR_HINT_RE = re.compile(
+    r"(?:claude|codex|cursor|copilot|gemini|grok|antigravity|maestro|vibes|agent|auto-run|pipeline-bot)",
+    re.I,
+)
+EXTERNAL_BOT_RE = re.compile(r"(?:dependabot|renovate|github-actions|snyk-bot|codecov|greenkeeper)", re.I)
+REVERT_RE = re.compile(r"^\s*revert\b", re.I)
+TEST_PATH_RE = re.compile(
+    r"(?:^|/)(?:tests?|__tests__|spec|specs)/|(?:_test\.|\.test\.|\.spec\.|test_[^/]+\.(?:py|js|ts|rs|go|rb)$)",
+    re.I,
+)
+DECISION_TOKEN_RE = re.compile(r"\b(?:if|elif|for|while|match|switch|case|catch)\b|&&|\|\|")
+FUNC_DEF_RE = re.compile(
+    r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:def|fn|func|function)\s+[A-Za-z_][A-Za-z0-9_]*|^\s*(?:const|let|var)\s+[A-Za-z_][A-Za-z0-9_]*\s*=\s*(?:async\s+)?\([^)]*\)\s*=>"
+)
+SYSTEMS_OPS_RE = re.compile(
+    r"\b(?:async|await|Mutex|RwLock|Semaphore|ThreadPool|spawn|spawnSync|execFile|execFileSync|subprocess|lstat|lstatSync|realpath|realpathSync|symlink|is_symlink|atomic|writeFileAtomic|tokio::|Arc<)\b"
+)
+SHELL_FALSE_RE = re.compile(r"\bshell\s*[:=]\s*(?:false|False)\b")
+SHELL_TRUE_RE = re.compile(r"\bshell\s*[:=]\s*(?:true|True)\b")
+UNSAFE_UNWRAP_RE = re.compile(r"\bunsafe\s*\{|\.unwrap\s*\(")
+CI_CONTRACT_PATH_RE = re.compile(r"(?:^|/)(?:\.github/workflows/|SPEC\.md$|AGENTS\.md$|SECURITY\.md$|CONTRACT\.md$)", re.I)
+RUST_CFG_TEST_RE = re.compile(r"^\s*#\[\s*cfg\s*\(\s*test\s*\)\s*\]")
+RENAME_BRACE_RE = re.compile(r"\{[^{}]*?\s=>\s([^{}]*?)\}")
+RENAME_ARROW_RE = re.compile(r"^.+?\s=>\s(.+)$")
+WEEKDAY_NAMES = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+
+
+def git_env() -> dict[str, str]:
+    env = os.environ.copy()
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["LC_ALL"] = "C"
+    return env
+
+
+def run_git(repo_path: pathlib.Path, args: list[str], timeout: int = GIT_TIMEOUT_SECONDS) -> subprocess.CompletedProcess[str]:
+    cmd = ["git", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "-C", str(repo_path)] + args
+    return subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        errors="replace",
+        timeout=timeout,
+        env=git_env(),
+        check=False,
+    )
+
+
+def canonical_sha256(obj: Any) -> str:
+    payload = json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def detect_default_authors(root_dir: pathlib.Path) -> list[str]:
+    """Read local git user.name and user.email when --authors is omitted."""
+    tokens: list[str] = []
+    for key in ("user.name", "user.email"):
+        proc = subprocess.run(
+            ["git", "config", "--get", key],
+            cwd=str(root_dir),
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=10,
+            env=git_env(),
+            check=False,
+        )
+        val = proc.stdout.strip()
+        if val and val.lower() not in [t.lower() for t in tokens]:
+            tokens.append(val)
+    return tokens
+
+
+def parse_author_tokens(raw_authors: str | None, root_dir: pathlib.Path) -> list[str]:
+    if raw_authors and raw_authors.strip():
+        return [tok.strip().lower() for tok in raw_authors.split(",") if tok.strip()]
+    detected = detect_default_authors(root_dir)
+    return [tok.lower() for tok in detected if tok.strip()]
+
+
+def detect_github_owner_hint(author_tokens: list[str]) -> set[str]:
+    """Infer GitHub owner handles from noreply emails or explicit tokens."""
+    owners: set[str] = set()
+    for tok in author_tokens:
+        m = re.match(r"^(?:\d+\+)?([a-z0-9-]+)@users\.noreply\.github\.com$", tok)
+        if m:
+            owners.add(m.group(1).lower())
+        elif "@" in tok:
+            local = tok.split("@", 1)[0].strip().lower()
+            if re.match(r"^[a-z0-9][a-z0-9-]{1,38}$", local):
+                owners.add(local)
+    return owners
+
+
+def probe_gh_visibility(privacy_mode: str) -> dict[str, Any]:
+    """Probe GitHub visibility via gh CLI when in auto mode; fail closed cleanly if unavailable."""
+    if privacy_mode != "auto":
+        return {
+            "attempted": False,
+            "available": False,
+            "repo_map": {},
+            "reason": f"skipped gh probe in --privacy {privacy_mode} mode",
+        }
+    try:
+        proc = subprocess.run(
+            ["gh", "repo", "list", "--limit", "200", "--json", "name,nameWithOwner,isPrivate,visibility"],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=10,
+            check=False,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return {
+            "attempted": True,
+            "available": False,
+            "repo_map": {},
+            "reason": "gh CLI unavailable; applied fail-closed conservative local classification",
+        }
+
+    if proc.returncode != 0:
+        return {
+            "attempted": True,
+            "available": False,
+            "repo_map": {},
+            "reason": "gh CLI unauthenticated or offline; applied fail-closed conservative local classification",
+        }
+
+    try:
+        rows = json.loads(proc.stdout)
+        repo_map: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            nwo = str(row.get("nameWithOwner", "")).lower()
+            if nwo:
+                repo_map[nwo] = {
+                    "isPrivate": bool(row.get("isPrivate", True)),
+                    "visibility": str(row.get("visibility", "PRIVATE")).upper(),
+                }
+        return {
+            "attempted": True,
+            "available": True,
+            "repo_map": repo_map,
+            "reason": f"verified {len(repo_map)} GitHub repositories via gh CLI",
+        }
+    except Exception:
+        return {
+            "attempted": True,
+            "available": False,
+            "repo_map": {},
+            "reason": "failed to parse gh output; applied fail-closed conservative local classification",
+        }
+
+
+def is_within_root(path: pathlib.Path, resolved_root: pathlib.Path) -> bool:
+    try:
+        real = pathlib.Path(os.path.realpath(path))
+        return real.is_relative_to(resolved_root)
+    except Exception:
+        return False
+
+
+def discover_git_checkouts(root_dir: pathlib.Path) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+    resolved_root = root_dir.resolve()
+    checkouts: list[dict[str, Any]] = []
+    skipped: list[dict[str, str]] = []
+
+    for dirpath, dirnames, filenames in os.walk(resolved_root, followlinks=False):
+        cur = pathlib.Path(dirpath)
+        rel = cur.relative_to(resolved_root)
+        depth = len(rel.parts)
+
+        if depth > MAX_SCAN_DEPTH:
+            dirnames[:] = []
+            continue
+
+        if not is_within_root(cur, resolved_root):
+            skipped.append({"path": str(rel), "reason": "symlink_escape_outside_root"})
+            dirnames[:] = []
+            continue
+
+        has_git_dir = ".git" in dirnames
+        has_git_file = ".git" in filenames
+        if has_git_dir or has_git_file:
+            git_entry = cur / ".git"
+            if not is_within_root(git_entry, resolved_root):
+                skipped.append({"path": str(rel), "reason": "git_symlink_escape_outside_root"})
+            else:
+                checkouts.append({
+                    "abs_path": cur,
+                    "rel_path": "." if str(rel) == "." else str(rel),
+                    "depth": depth,
+                    "git_kind": "worktree_file" if has_git_file else "git_dir",
+                })
+
+        next_dirs = []
+        for d in sorted(dirnames):
+            if d in SKIP_DIRS:
+                continue
+            cand = cur / d
+            if cand.is_symlink() and not is_within_root(cand, resolved_root):
+                skipped.append({"path": str(rel / d), "reason": "symlink_escape_outside_root"})
+                continue
+            next_dirs.append(d)
+        dirnames[:] = next_dirs
+
+    checkouts.sort(key=lambda r: r["rel_path"])
+    return checkouts, skipped
+
+
+def parse_github_nwo(url: str) -> str | None:
+    m = re.search(r"github\.com[:/]([^/\s]+/[^/\s]+?)(?:\.git)?$", url.strip(), re.I)
+    return m.group(1) if m else None
+
+
+def normalize_numstat_path(raw_path: str) -> str:
+    p = raw_path.strip()
+    if " => " in p:
+        if "{" in p and "}" in p:
+            p = RENAME_BRACE_RE.sub(r"\1", p)
+        else:
+            m = RENAME_ARROW_RE.match(p)
+            if m:
+                p = m.group(1)
+    return p.strip()
+
+
+def classify_file_path(file_path: str, line_delta: int = 0) -> dict[str, Any]:
+    norm = normalize_numstat_path(file_path).replace("\\", "/")
+    parts = [seg for seg in norm.split("/") if seg]
+    lower_parts = [seg.lower() for seg in parts]
+    base = parts[-1] if parts else norm
+    lower_base = base.lower()
+    ext = pathlib.Path(lower_base).suffix
+
+    is_lockfile = lower_base in LOCKFILE_NAMES
+    is_minified = any(lower_base.endswith(suf) for suf in MINIFIED_SUFFIXES)
+    is_vendored = any(seg in VENDORED_PATH_SEGMENTS for seg in lower_parts[:-1])
+    is_data_dump = ext in DATA_DUMP_EXTENSIONS and line_delta > DATA_DUMP_LINE_THRESHOLD
+
+    if lower_base == "dockerfile" or lower_base.startswith("dockerfile."):
+        lang = "Docker"
+    elif lower_base == "makefile" or lower_base.endswith(".mk"):
+        lang = "Makefile"
+    elif lower_base == "cmakelists.txt":
+        lang = "CMake"
+    else:
+        lang = EXT_TO_LANGUAGE.get(ext, "Other")
+
+    is_doc = ext in DOC_EXTENSIONS or lower_base in ("readme", "changelog", "license")
+    is_test = bool(TEST_PATH_RE.search(norm))
+    is_excluded = is_lockfile or is_minified or is_vendored or is_data_dump
+    is_code = not is_excluded
+    is_programming = is_code and lang in PROGRAMMING_LANGUAGES
+
+    return {
+        "path": norm,
+        "language": lang,
+        "is_code": is_code,
+        "is_programming": is_programming,
+        "is_doc": is_doc,
+        "is_test": is_test,
+        "is_excluded": is_excluded,
+        "is_data_dump": is_data_dump,
+    }
+
+
+def detect_orchestration_markers(subject: str, body: str, paths: list[str]) -> list[str]:
+    markers: set[str] = set()
+    combined = f"{subject}\n{body}"
+    for tag, pat in ORCHESTRATION_SUBJECT_PATTERNS:
+        if pat.search(combined):
+            markers.add(tag)
+    for p in paths:
+        for tag, pat in ORCHESTRATION_PATH_PATTERNS:
+            if pat.search(p):
+                markers.add(tag)
+    return sorted(markers)
+
+
+def inspect_repo_metadata(
+    entry: dict[str, Any],
+    resolved_root: pathlib.Path,
+    gh_info: dict[str, Any],
+    owner_hints: set[str],
+    privacy_mode: str,
+) -> dict[str, Any]:
+    repo_path: pathlib.Path = entry["abs_path"]
+    rel_path: str = entry["rel_path"]
+    leaf_name = resolved_root.name if rel_path == "." else pathlib.Path(rel_path).name
+
+    common_res = run_git(repo_path, ["rev-parse", "--path-format=absolute", "--git-common-dir"], timeout=15)
+    if common_res.returncode == 0 and common_res.stdout.strip():
+        common_dir = os.path.realpath(common_res.stdout.strip())
+    else:
+        common_dir = os.path.realpath(repo_path / ".git")
+    common_dir_hash = hashlib.sha256(common_dir.encode("utf-8")).hexdigest()[:12]
+
+    rem_res = run_git(repo_path, ["remote", "-v"], timeout=15)
+    remotes: dict[str, str] = {}
+    if rem_res.returncode == 0:
+        for line in rem_res.stdout.splitlines():
+            toks = line.split()
+            if len(toks) >= 2 and toks[0] not in remotes:
+                remotes[toks[0]] = toks[1]
+
+    origin_url = remotes.get("origin", "")
+    upstream_url = remotes.get("upstream", "")
+    origin_nwo = parse_github_nwo(origin_url) if origin_url else None
+    upstream_nwo = parse_github_nwo(upstream_url) if upstream_url else None
+
+    is_worktree = entry["git_kind"] == "worktree_file"
+    canonical_repo = leaf_name
+    if is_worktree:
+        cpath = pathlib.Path(common_dir)
+        if cpath.name == ".git":
+            try:
+                crel = cpath.parent.relative_to(resolved_root)
+                canonical_repo = resolved_root.name if str(crel) == "." else str(crel)
+            except ValueError:
+                canonical_repo = cpath.parent.name
+    elif rel_path != ".":
+        canonical_repo = rel_path
+
+    has_license = any((repo_path / fn).is_file() for fn in ("LICENSE", "LICENSE.md", "LICENSE.txt"))
+
+    origin_owner = origin_nwo.split("/")[0].lower() if origin_nwo and "/" in origin_nwo else None
+    is_upstream_fork = bool(upstream_nwo) or (
+        bool(origin_owner) and bool(owner_hints) and origin_owner not in owner_hints
+    )
+
+    # Determine visibility (fail-closed!)
+    if is_upstream_fork:
+        visibility = "upstream_oss"
+        visibility_reason = f"upstream_fork:{upstream_nwo or origin_nwo or 'third_party'}"
+        is_owned_repo = False
+    else:
+        is_owned_repo = True
+        if privacy_mode == "strict":
+            visibility = "private_or_unverified"
+            visibility_reason = "strict_privacy_mode"
+        elif privacy_mode == "open":
+            visibility = "public_open_mode"
+            visibility_reason = "open_privacy_mode"
+        else:
+            gh_map = gh_info.get("repo_map", {})
+            if gh_info.get("available") and origin_nwo and origin_nwo.lower() in gh_map:
+                if not gh_map[origin_nwo.lower()]["isPrivate"]:
+                    visibility = "public_verified"
+                    visibility_reason = f"gh_verified_public:{origin_nwo}"
+                else:
+                    visibility = "private_or_unverified"
+                    visibility_reason = f"gh_verified_private:{origin_nwo}"
+            elif origin_nwo and has_license:
+                visibility = "public_local_evidence"
+                visibility_reason = f"remote_with_license:{origin_nwo}"
+            else:
+                visibility = "private_or_unverified"
+                visibility_reason = "unverified_fail_closed"
+
+    base_name = pathlib.Path(canonical_repo).name
+    return {
+        "repo_name": leaf_name,
+        "canonical_repo": canonical_repo,
+        "base_name": base_name,
+        "rel_path": rel_path,
+        "abs_path": str(repo_path),
+        "common_dir_hash": common_dir_hash,
+        "is_worktree": is_worktree,
+        "origin_nwo": origin_nwo,
+        "upstream_nwo": upstream_nwo,
+        "has_license": has_license,
+        "is_owned_repo": is_owned_repo,
+        "visibility": visibility,
+        "visibility_reason": visibility_reason,
+    }
+
+
+def strip_rust_inline_tests(text: str) -> str:
+    """Exclude inline #[cfg(test)] modules from production code-level complexity metrics."""
+    lines = text.splitlines()
+    out: list[str] = []
+    skipping = False
+    brace_depth = 0
+    saw_open = False
+    for line in lines:
+        if not skipping and RUST_CFG_TEST_RE.match(line):
+            skipping = True
+            brace_depth = 0
+            saw_open = False
+            continue
+        if skipping:
+            opens = line.count("{")
+            closes = line.count("}")
+            if opens > 0:
+                saw_open = True
+            brace_depth += opens - closes
+            if saw_open and brace_depth <= 0:
+                skipping = False
+            continue
+        out.append(line)
+    return "\n".join(out)
+
+
+def ingest_existing_trust_artifacts(repo_path: pathlib.Path) -> dict[str, Any]:
+    """Read-only ingestion of existing .neckbeard.json or rustygraphify-out/graph.json artifacts (never mutates)."""
+    result: dict[str, Any] = {
+        "neckbeard_ledger_ingested": False,
+        "neckbeard_trust_boundaries": 0,
+        "neckbeard_invariants": 0,
+        "graph_artifact_ingested": False,
+        "graph_nodes": 0,
+        "graph_edges": 0,
+    }
+    nb_path = repo_path / ".neckbeard.json"
+    if nb_path.is_file() and not nb_path.is_symlink():
+        try:
+            nb = json.loads(nb_path.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(nb, dict):
+                result["neckbeard_ledger_ingested"] = True
+                tb = nb.get("trustBoundaries") or nb.get("trust_boundaries") or nb.get("boundaries") or []
+                inv = nb.get("invariants") or nb.get("checks") or nb.get("rules") or []
+                result["neckbeard_trust_boundaries"] = len(tb) if isinstance(tb, list) else (int(tb) if isinstance(tb, int) else 0)
+                result["neckbeard_invariants"] = len(inv) if isinstance(inv, list) else (int(inv) if isinstance(inv, int) else 0)
+        except Exception:
+            pass
+
+    g_path = repo_path / "rustygraphify-out" / "graph.json"
+    if g_path.is_file() and not g_path.is_symlink():
+        try:
+            g = json.loads(g_path.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(g, dict):
+                result["graph_artifact_ingested"] = True
+                nodes = g.get("nodes") or []
+                edges = g.get("edges") or g.get("links") or []
+                result["graph_nodes"] = len(nodes) if isinstance(nodes, list) else int(g.get("node_count", 0))
+                result["graph_edges"] = len(edges) if isinstance(edges, list) else int(g.get("edge_count", 0))
+        except Exception:
+            pass
+
+    return result
+
+
+def analyze_production_file_complexity(text: str, lang: str) -> dict[str, int]:
+    """Compute lightweight deterministic structural complexity & trust-boundary proxy metrics on a single production file."""
+    body = strip_rust_inline_tests(text) if lang == "Rust" else text
+    lines = body.splitlines()
+    non_empty = 0
+    decisions = 0
+    functions = 0
+    deep_nested = 0
+    systems_ops = 0
+    shell_false = 0
+    shell_true = 0
+    unsafe_unwrap = 0
+
+    for line in lines:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        non_empty += 1
+        leading_spaces = len(line) - len(line.lstrip(" "))
+        leading_tabs = len(line) - len(line.lstrip("\t"))
+        if leading_spaces >= 16 or leading_tabs >= 4:
+            deep_nested += 1
+        if FUNC_DEF_RE.search(line):
+            functions += 1
+        decisions += len(DECISION_TOKEN_RE.findall(stripped))
+        systems_ops += len(SYSTEMS_OPS_RE.findall(stripped))
+        shell_false += len(SHELL_FALSE_RE.findall(stripped))
+        shell_true += len(SHELL_TRUE_RE.findall(stripped))
+        unsafe_unwrap += len(UNSAFE_UNWRAP_RE.findall(stripped))
+
+    return {
+        "prod_lines": non_empty,
+        "decisions": decisions,
+        "functions": functions,
+        "deep_nested_lines": deep_nested,
+        "systems_ops": systems_ops,
+        "shell_false_guards": shell_false,
+        "shell_true_calls": shell_true,
+        "unsafe_or_unwrap_hits": unsafe_unwrap,
+    }
+
+
+def snapshot_live_head(repo_path: pathlib.Path) -> dict[str, Any]:
+    """Snapshot tracked files at HEAD to compute surviving live programming LOC, broad LOC, and code complexity."""
+    ls_res = run_git(repo_path, ["ls-files", "-z"], timeout=30)
+    empty_cx = {
+        "prod_files_analyzed": 0,
+        "prod_non_empty_lines": 0,
+        "decisions": 0,
+        "functions": 0,
+        "deep_nested_lines": 0,
+        "systems_ops": 0,
+        "shell_false_guards": 0,
+        "shell_true_calls": 0,
+        "unsafe_or_unwrap_hits": 0,
+        "ci_or_contract_files": 0,
+    }
+    trust_artifacts = ingest_existing_trust_artifacts(repo_path)
+    if ls_res.returncode != 0 or not ls_res.stdout:
+        return {
+            "tracked_files": 0,
+            "binary_files": 0,
+            "programming_code_lines": 0,
+            "code_lines": 0,
+            "total_lines": 0,
+            "by_language": {},
+            "code_complexity": empty_cx,
+            "trust_artifacts": trust_artifacts,
+        }
+
+    tracked_files = 0
+    binary_files = 0
+    programming_code_lines = 0
+    code_lines = 0
+    total_lines = 0
+    by_lang: dict[str, dict[str, int]] = {}
+    cx = dict(empty_cx)
+
+    for rel in ls_res.stdout.split("\x00"):
+        if not rel:
+            continue
+        fp = repo_path / rel
+        if not fp.is_file() or fp.is_symlink():
+            continue
+        tracked_files += 1
+        try:
+            raw = fp.read_bytes()
+        except OSError:
+            continue
+        if b"\x00" in raw[:4096]:
+            binary_files += 1
+            continue
+        line_count = raw.count(b"\n") + (1 if raw and not raw.endswith(b"\n") else 0)
+        total_lines += line_count
+        info = classify_file_path(rel, line_count)
+        if CI_CONTRACT_PATH_RE.search(rel):
+            cx["ci_or_contract_files"] += 1
+        if info["is_code"]:
+            code_lines += line_count
+            lang = info["language"]
+            bucket = by_lang.setdefault(lang, {"files": 0, "code_lines": 0, "programming": int(info["is_programming"])})
+            bucket["files"] += 1
+            bucket["code_lines"] += line_count
+            if info["is_programming"]:
+                programming_code_lines += line_count
+                if not info["is_test"] and len(raw) <= 512_000:
+                    fcx = analyze_production_file_complexity(raw.decode("utf-8", errors="replace"), lang)
+                    cx["prod_files_analyzed"] += 1
+                    cx["prod_non_empty_lines"] += fcx["prod_lines"]
+                    cx["decisions"] += fcx["decisions"]
+                    cx["functions"] += fcx["functions"]
+                    cx["deep_nested_lines"] += fcx["deep_nested_lines"]
+                    cx["systems_ops"] += fcx["systems_ops"]
+                    cx["shell_false_guards"] += fcx["shell_false_guards"]
+                    cx["shell_true_calls"] += fcx["shell_true_calls"]
+                    cx["unsafe_or_unwrap_hits"] += fcx["unsafe_or_unwrap_hits"]
+
+    return {
+        "tracked_files": tracked_files,
+        "binary_files": binary_files,
+        "programming_code_lines": programming_code_lines,
+        "code_lines": code_lines,
+        "total_lines": total_lines,
+        "by_language": by_lang,
+        "code_complexity": cx,
+        "trust_artifacts": trust_artifacts,
+    }
+
+
+def parse_repo_commits(
+    meta: dict[str, Any],
+    cutoff_iso: str | None,
+) -> dict[str, Any]:
+    repo_path = pathlib.Path(meta["abs_path"])
+    # Check if repo has any commits
+    head_check = run_git(repo_path, ["rev-parse", "--verify", "HEAD"], timeout=15)
+    if head_check.returncode != 0:
+        return {"meta": meta, "commits": [], "live": snapshot_live_head(repo_path), "empty": True}
+
+    fmt = "%x1e%H%x1f%P%x1f%an%x1f%ae%x1f%aI%x1f%s%x1f%b%x1d"
+    cmd = ["log", "--all", f"--format={fmt}", "--numstat"]
+    if cutoff_iso:
+        cmd.append(f"--before={cutoff_iso}")
+
+    res = run_git(repo_path, cmd, timeout=GIT_TIMEOUT_SECONDS)
+    if res.returncode != 0:
+        return {"meta": meta, "commits": [], "live": snapshot_live_head(repo_path), "empty": True}
+
+    commits: list[dict[str, Any]] = []
+    records = res.stdout.split("\x1e")
+    for rec in records:
+        if not rec.strip():
+            continue
+        if "\x1d" not in rec:
+            continue
+        header_part, numstat_part = rec.split("\x1d", 1)
+        fields = header_part.split("\x1f")
+        if len(fields) < 7:
+            continue
+        sha, parents_str, author_name, author_email, author_iso, subject, body = fields[:7]
+        sha = sha.strip()
+        if not sha:
+            continue
+        parents = [p for p in parents_str.strip().split() if p]
+        is_merge = len(parents) > 1
+
+        # Parse local date & hour from author ISO string (e.g., 2026-03-14T15:22:01-05:00)
+        date_str = author_iso[:10]
+        month_str = author_iso[:7]
+        hour_int = 0
+        weekday_int = 0
+        try:
+            dt = datetime.datetime.fromisoformat(author_iso.replace("Z", "+00:00"))
+            hour_int = dt.hour
+            weekday_int = dt.weekday()
+            date_str = dt.strftime("%Y-%m-%d")
+            month_str = dt.strftime("%Y-%m")
+        except Exception:
+            pass
+
+        co_authors = [m.group(1).strip() for m in CO_AUTHOR_RE.finditer(body)]
+        has_ai_co_author = any(AI_TRAILER_HINT_RE.search(ca) for ca in co_authors)
+
+        prog_ins = 0
+        prog_del = 0
+        code_ins = 0
+        code_del = 0
+        tot_ins = 0
+        tot_del = 0
+        excluded_ins = 0
+        excluded_del = 0
+        data_dumps = 0
+        files_touched = 0
+        test_files_touched = 0
+        doc_files_touched = 0
+        prod_source_files_touched = 0
+        touched_dirs: set[str] = set()
+        touched_paths: list[str] = []
+        lang_ins: dict[str, int] = collections.defaultdict(int)
+
+        for line in numstat_part.splitlines():
+            if not line.strip():
+                continue
+            parts = line.split("\t")
+            if len(parts) < 3:
+                continue
+            raw_ins, raw_del, raw_path = parts[0], parts[1], "\t".join(parts[2:])
+            files_touched += 1
+            norm_path = normalize_numstat_path(raw_path)
+            touched_paths.append(norm_path)
+            parent_dir = str(pathlib.PurePosixPath(norm_path).parent)
+            touched_dirs.add(parent_dir)
+            if raw_ins == "-" or raw_del == "-":
+                # binary file
+                continue
+            try:
+                ins_n = int(raw_ins)
+                del_n = int(raw_del)
+            except ValueError:
+                continue
+            tot_ins += ins_n
+            tot_del += del_n
+            finfo = classify_file_path(norm_path, ins_n + del_n)
+            if finfo["is_test"]:
+                test_files_touched += 1
+            if finfo["is_doc"]:
+                doc_files_touched += 1
+            if finfo["is_data_dump"]:
+                data_dumps += 1
+            if finfo["is_excluded"]:
+                excluded_ins += ins_n
+                excluded_del += del_n
+            else:
+                code_ins += ins_n
+                code_del += del_n
+                if finfo["is_programming"]:
+                    prog_ins += ins_n
+                    prog_del += del_n
+                    lang_ins[finfo["language"]] += ins_n
+                    if not finfo["is_test"]:
+                        prod_source_files_touched += 1
+
+        orch_markers = detect_orchestration_markers(subject, body, touched_paths)
+
+        commits.append({
+            "sha": sha,
+            "is_merge": is_merge,
+            "author_name": author_name.strip(),
+            "author_email": author_email.strip().lower(),
+            "author_iso": author_iso.strip(),
+            "date": date_str,
+            "month": month_str,
+            "hour": hour_int,
+            "weekday": weekday_int,
+            "is_revert": bool(REVERT_RE.search(subject)),
+            "has_ai_co_author": has_ai_co_author,
+            "orchestration_markers": orch_markers,
+            "prog_ins": prog_ins,
+            "prog_del": prog_del,
+            "code_ins": code_ins,
+            "code_del": code_del,
+            "tot_ins": tot_ins,
+            "tot_del": tot_del,
+            "excluded_ins": excluded_ins,
+            "excluded_del": excluded_del,
+            "data_dumps": data_dumps,
+            "files_touched": files_touched,
+            "test_files_touched": test_files_touched,
+            "doc_files_touched": doc_files_touched,
+            "prod_source_files_touched": prod_source_files_touched,
+            "distinct_dirs": len(touched_dirs),
+            "is_vertical_slice": (prod_source_files_touched > 0 and test_files_touched > 0),
+            "lang_ins": dict(lang_ins),
+        })
+
+    live = snapshot_live_head(repo_path) if not meta["is_worktree"] else None
+    return {"meta": meta, "commits": commits, "live": live, "empty": len(commits) == 0}
+
+
+def classify_commit_author(
+    commit: dict[str, Any],
+    author_tokens: list[str],
+    is_owned_repo: bool,
+) -> str:
+    """Return 'solo_human', 'owned_agent', or 'third_party'."""
+    aname = commit["author_name"].lower()
+    aemail = commit["author_email"].lower()
+
+    if EXTERNAL_BOT_RE.search(aname) or EXTERNAL_BOT_RE.search(aemail):
+        return "third_party"
+
+    for tok in author_tokens:
+        if tok and (tok == aname or tok == aemail or tok in aemail or tok in aname):
+            return "solo_human"
+
+    if is_owned_repo and (AGENT_AUTHOR_HINT_RE.search(aname) or AGENT_AUTHOR_HINT_RE.search(aemail)):
+        return "owned_agent"
+
+    return "third_party"
+
+
+def assign_public_display_names(
+    repo_results: list[dict[str, Any]],
+) -> tuple[dict[str, str], list[str]]:
+    """Assign deterministic leak-free public display names for private/unverified repos."""
+    canonical_map: dict[str, dict[str, Any]] = {}
+    for res in repo_results:
+        meta = res["meta"]
+        ckey = meta["canonical_repo"]
+        if ckey not in canonical_map or (canonical_map[ckey]["meta"]["is_worktree"] and not meta["is_worktree"]):
+            canonical_map[ckey] = res
+
+    display_names: dict[str, str] = {}
+    private_real_names: list[str] = []
+    private_idx = 0
+
+    for ckey in sorted(canonical_map.keys()):
+        res = canonical_map[ckey]
+        meta = res["meta"]
+        if meta["visibility"] in ("public_verified", "public_local_evidence", "public_open_mode", "upstream_oss"):
+            display_names[ckey] = meta["base_name"]
+        else:
+            private_idx += 1
+            live = res.get("live") or {}
+            by_lang = live.get("by_language") or {}
+            prog_langs = [
+                (lang, info["code_lines"])
+                for lang, info in by_lang.items()
+                if info.get("programming")
+            ]
+            prog_langs.sort(key=lambda kv: (-kv[1], kv[0]))
+            primary_lang = prog_langs[0][0] if prog_langs else "Code"
+            display_names[ckey] = f"Private Project {private_idx:02d} ({primary_lang})"
+            if meta["base_name"] and len(meta["base_name"]) >= 3:
+                private_real_names.append(meta["base_name"])
+            if meta["repo_name"] and len(meta["repo_name"]) >= 3 and meta["repo_name"] not in private_real_names:
+                private_real_names.append(meta["repo_name"])
+
+    return display_names, sorted(set(private_real_names))
+
+
+SCHEMA_AND_TOOL_VOCAB = frozenset({
+    "crew", "maestro", "cursor", "claude", "codex", "copilot", "aider", "antigravity",
+    "gemini", "grok", "opencode", "vibes", "data", "core", "docs", "test", "tests",
+    "code", "repo", "repos", "app", "apps", "api", "cli", "web", "tool", "tools",
+    "agent", "agents", "work", "time", "line", "lines", "file", "files", "meta",
+    "auto", "open", "strict", "rust", "python", "node", "json", "html", "local",
+    "pass", "fail", "none", "true", "false", "solo", "fork", "forks", "owned",
+})
+
+
+def _iter_string_values(obj: Any) -> list[str]:
+    out: list[str] = []
+    if isinstance(obj, str):
+        out.append(obj)
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            out.extend(_iter_string_values(v))
+    elif isinstance(obj, list):
+        for item in obj:
+            out.extend(_iter_string_values(item))
+    return out
+
+
+def assert_zero_privacy_leaks(telemetry: dict[str, Any], private_real_names: list[str], root_dir: pathlib.Path) -> list[str]:
+    """Fail-closed leak check: verify zero private repo names or personal root paths appear in public telemetry."""
+    serialized = json.dumps(telemetry, ensure_ascii=False)
+    leaks: list[str] = []
+
+    root_str = str(root_dir.resolve())
+    if root_str in serialized:
+        leaks.append(f"workspace_root_path:{root_str}")
+
+    home_str = str(pathlib.Path.home())
+    if len(home_str) > 3 and home_str in serialized:
+        leaks.append("home_directory_path")
+
+    # 1. Exact check on every repository-identifying field (catches even short/generic private repo names like "Crew" or "api")
+    private_lower = {p.lower(): p for p in private_real_names if p}
+    repo_fields: list[str] = []
+    for r in telemetry.get("repos", []) or []:
+        if isinstance(r, dict) and r.get("display_name"):
+            repo_fields.append(str(r["display_name"]))
+    fork_names = (
+        telemetry.get("layers", {})
+        .get("solo_ownership_split", {})
+        .get("solo_in_upstream_oss_forks", {})
+        .get("fork_display_names", [])
+        or []
+    )
+    repo_fields.extend(str(x) for x in fork_names)
+    for ev in telemetry.get("commit_events", []) or []:
+        if isinstance(ev, dict) and ev.get("repo"):
+            repo_fields.append(str(ev["repo"]))
+    for val in repo_fields:
+        vl = val.strip().lower()
+        if vl in private_lower:
+            leaks.append(f"private_repo_field:{private_lower[vl]}")
+
+    # 2. Full string-value scan for distinctive private repo names (excludes JSON schema keys & fixed tool/domain vocab)
+    all_str_blob = "\n".join(_iter_string_values(telemetry))
+    for pname in private_real_names:
+        if not pname or pname.lower() in SCHEMA_AND_TOOL_VOCAB or len(pname) < 4:
+            continue
+        pat = re.compile(rf"(?<![A-Za-z0-9]){re.escape(pname)}(?![A-Za-z0-9])", re.I)
+        if pat.search(all_str_blob):
+            leaks.append(f"private_repo_name:{pname}")
+
+    return sorted(set(leaks))
+
+
+def analyze_workspace(
+    root_dir: pathlib.Path,
+    out_dir: pathlib.Path,
+    authors_arg: str | None = None,
+    privacy_mode: str = "auto",
+    cutoff_iso: str | None = None,
+    verify: bool = False,
+) -> dict[str, Any]:
+    resolved_root = root_dir.resolve()
+    if not resolved_root.is_dir():
+        raise FileNotFoundError(f"Workspace root does not exist or is not a directory: {resolved_root}")
+
+    author_tokens = parse_author_tokens(authors_arg, resolved_root)
+    if not author_tokens:
+        raise ValueError("Could not detect git user.name/user.email; supply --authors \"Name,email@example.com\"")
+    owner_hints = detect_github_owner_hint(author_tokens)
+    gh_info = probe_gh_visibility(privacy_mode)
+    snapshot_cutoff = cutoff_iso or datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    checkouts, skipped = discover_git_checkouts(resolved_root)
+    metas = [inspect_repo_metadata(entry, resolved_root, gh_info, owner_hints, privacy_mode) for entry in checkouts]
+
+    repo_results: list[dict[str, Any]] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
+        futures = [pool.submit(parse_repo_commits, m, cutoff_iso) for m in metas]
+        for fut in futures:
+            repo_results.append(fut.result())
+
+    repo_results.sort(key=lambda r: r["meta"]["rel_path"])
+    display_names, private_real_names = assign_public_display_names(repo_results)
+
+    # Layer 1: Raw all repos (every commit in every discovered checkout)
+    raw_commits = 0
+    raw_merges = 0
+    raw_code_ins = 0
+    raw_code_del = 0
+    raw_tot_ins = 0
+    raw_files = 0
+    unique_stores: set[str] = set()
+    worktree_count = 0
+    empty_count = 0
+
+    # Layer 2 & 3 deduped by SHA (prefer non-worktree owned repo on collision)
+    deduped_commits: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
+
+    for res in repo_results:
+        meta = res["meta"]
+        unique_stores.add(meta["common_dir_hash"])
+        if meta["is_worktree"]:
+            worktree_count += 1
+        if res["empty"]:
+            empty_count += 1
+
+        for c in res["commits"]:
+            raw_commits += 1
+            if c["is_merge"]:
+                raw_merges += 1
+            raw_code_ins += c["code_ins"]
+            raw_code_del += c["code_del"]
+            raw_tot_ins += c["tot_ins"]
+            raw_files += c["files_touched"]
+
+            sha = c["sha"]
+            if sha not in deduped_commits:
+                deduped_commits[sha] = (c, meta)
+            else:
+                _, prev_meta = deduped_commits[sha]
+                if (prev_meta["is_worktree"] and not meta["is_worktree"]) or (
+                    not prev_meta["is_owned_repo"] and meta["is_owned_repo"]
+                ):
+                    deduped_commits[sha] = (c, meta)
+
+    # Canonical repo inventory & live HEAD snapshot
+    canonical_repos: dict[str, dict[str, Any]] = {}
+    for res in repo_results:
+        meta = res["meta"]
+        ckey = meta["canonical_repo"]
+        if ckey not in canonical_repos or (canonical_repos[ckey]["meta"]["is_worktree"] and not meta["is_worktree"]):
+            canonical_repos[ckey] = res
+
+    vis_counts = collections.Counter(r["meta"]["visibility"] for r in canonical_repos.values())
+    owned_canonical_count = sum(1 for r in canonical_repos.values() if r["meta"]["is_owned_repo"])
+    upstream_canonical_count = len(canonical_repos) - owned_canonical_count
+
+    live_tracked = 0
+    live_binary = 0
+    live_prog_lines = 0
+    live_code_lines = 0
+    live_total_lines = 0
+    live_by_lang: dict[str, dict[str, int]] = {}
+    live_cx = {
+        "prod_files_analyzed": 0,
+        "prod_non_empty_lines": 0,
+        "decisions": 0,
+        "functions": 0,
+        "deep_nested_lines": 0,
+        "systems_ops": 0,
+        "shell_false_guards": 0,
+        "shell_true_calls": 0,
+        "unsafe_or_unwrap_hits": 0,
+        "ci_or_contract_files": 0,
+    }
+    trust_reuse = {
+        "neckbeard_ledgers_ingested": 0,
+        "neckbeard_trust_boundaries": 0,
+        "neckbeard_invariants": 0,
+        "graph_artifacts_ingested": 0,
+        "graph_nodes": 0,
+        "graph_edges": 0,
+    }
+    for r in canonical_repos.values():
+        if not r["meta"]["is_owned_repo"] or not r.get("live"):
+            continue
+        lv = r["live"]
+        live_tracked += lv["tracked_files"]
+        live_binary += lv["binary_files"]
+        live_prog_lines += lv["programming_code_lines"]
+        live_code_lines += lv["code_lines"]
+        live_total_lines += lv["total_lines"]
+        for k in live_cx:
+            live_cx[k] += int(lv.get("code_complexity", {}).get(k, 0))
+        ta = lv.get("trust_artifacts", {})
+        if ta.get("neckbeard_ledger_ingested"):
+            trust_reuse["neckbeard_ledgers_ingested"] += 1
+            trust_reuse["neckbeard_trust_boundaries"] += int(ta.get("neckbeard_trust_boundaries", 0))
+            trust_reuse["neckbeard_invariants"] += int(ta.get("neckbeard_invariants", 0))
+        if ta.get("graph_artifact_ingested"):
+            trust_reuse["graph_artifacts_ingested"] += 1
+            trust_reuse["graph_nodes"] += int(ta.get("graph_nodes", 0))
+            trust_reuse["graph_edges"] += int(ta.get("graph_edges", 0))
+        for lang, linfo in lv["by_language"].items():
+            b = live_by_lang.setdefault(lang, {"files": 0, "code_lines": 0, "programming": linfo["programming"]})
+            b["files"] += linfo["files"]
+            b["code_lines"] += linfo["code_lines"]
+
+    # Aggregate Layer 2, Layer 3, Layer 4, monthly/daily series, orchestration, quality, repos
+    l2_commits = 0
+    l2_merges = 0
+    l2_prog_ins = 0
+    l2_prog_del = 0
+    l2_code_ins = 0
+    l2_code_del = 0
+    l2_days: set[str] = set()
+
+    l3_commits = 0
+    l3_solo_human = 0
+    l3_owned_agent = 0
+    l3_merges = 0
+    l3_ai_co_authored = 0
+    l3_orch_commits = 0
+    l3_prog_ins = 0
+    l3_prog_del = 0
+    l3_code_ins = 0
+    l3_code_del = 0
+    l3_tot_ins = 0
+    l3_tot_del = 0
+    l3_excl_ins = 0
+    l3_excl_del = 0
+    l3_data_dumps = 0
+    l3_files = 0
+    l3_test_files = 0
+    l3_doc_files = 0
+    l3_test_commits = 0
+    l3_doc_commits = 0
+    l3_reverts = 0
+    l3_days: set[str] = set()
+    l3_active_repos: set[str] = set()
+    l3_diff_sizes: list[int] = []
+    l3_orch_counts: collections.Counter[str] = collections.Counter()
+    l3_hours: collections.Counter[int] = collections.Counter()
+    l3_weekdays: collections.Counter[int] = collections.Counter()
+
+    # Ownership split
+    owned_split = {
+        "commits": 0,
+        "solo_human_commits": 0,
+        "agent_authored_commits": 0,
+        "days": set(),
+        "prog_ins": 0,
+        "prog_del": 0,
+        "code_ins": 0,
+        "code_del": 0,
+        "files_touched": 0,
+        "test_files_touched": 0,
+        "doc_files_touched": 0,
+    }
+    fork_split = {
+        "commits": 0,
+        "solo_human_commits": 0,
+        "agent_authored_commits": 0,
+        "days": set(),
+        "fork_names": set(),
+        "prog_ins": 0,
+        "prog_del": 0,
+        "code_ins": 0,
+        "code_del": 0,
+        "files_touched": 0,
+        "test_files_touched": 0,
+        "doc_files_touched": 0,
+    }
+
+    daily_map: dict[str, dict[str, Any]] = {}
+    monthly_map: dict[str, dict[str, Any]] = {}
+    repo_summary_map: dict[str, dict[str, Any]] = {}
+    commit_events: list[dict[str, Any]] = []
+
+    for sha in sorted(deduped_commits.keys()):
+        c, meta = deduped_commits[sha]
+        l2_commits += 1
+        if c["is_merge"]:
+            l2_merges += 1
+        l2_prog_ins += c["prog_ins"]
+        l2_prog_del += c["prog_del"]
+        l2_code_ins += c["code_ins"]
+        l2_code_del += c["code_del"]
+        l2_days.add(c["date"])
+
+        role = classify_commit_author(c, author_tokens, meta["is_owned_repo"])
+        if role == "third_party":
+            continue
+
+        disp = display_names[meta["canonical_repo"]]
+        l3_commits += 1
+        if role == "solo_human":
+            l3_solo_human += 1
+        else:
+            l3_owned_agent += 1
+        if c["is_merge"]:
+            l3_merges += 1
+        if c["has_ai_co_author"]:
+            l3_ai_co_authored += 1
+        if c["orchestration_markers"]:
+            l3_orch_commits += 1
+            for mtag in c["orchestration_markers"]:
+                l3_orch_counts[mtag] += 1
+
+        l3_prog_ins += c["prog_ins"]
+        l3_prog_del += c["prog_del"]
+        l3_code_ins += c["code_ins"]
+        l3_code_del += c["code_del"]
+        l3_tot_ins += c["tot_ins"]
+        l3_tot_del += c["tot_del"]
+        l3_excl_ins += c["excluded_ins"]
+        l3_excl_del += c["excluded_del"]
+        l3_data_dumps += c["data_dumps"]
+        l3_files += c["files_touched"]
+        l3_test_files += c["test_files_touched"]
+        l3_doc_files += c["doc_files_touched"]
+        if c["test_files_touched"] > 0:
+            l3_test_commits += 1
+        if c["doc_files_touched"] > 0:
+            l3_doc_commits += 1
+        if c["is_revert"]:
+            l3_reverts += 1
+
+        diff_size = c["prog_ins"] + c["prog_del"]
+        l3_diff_sizes.append(diff_size)
+        l3_days.add(c["date"])
+        l3_active_repos.add(disp)
+        l3_hours[c["hour"]] += 1
+        l3_weekdays[c["weekday"]] += 1
+
+        target_split = owned_split if meta["is_owned_repo"] else fork_split
+        target_split["commits"] += 1
+        if role == "solo_human":
+            target_split["solo_human_commits"] += 1
+        else:
+            target_split["agent_authored_commits"] += 1
+        target_split["days"].add(c["date"])
+        target_split["prog_ins"] += c["prog_ins"]
+        target_split["prog_del"] += c["prog_del"]
+        target_split["code_ins"] += c["code_ins"]
+        target_split["code_del"] += c["code_del"]
+        target_split["files_touched"] += c["files_touched"]
+        target_split["test_files_touched"] += c["test_files_touched"]
+        target_split["doc_files_touched"] += c["doc_files_touched"]
+        if not meta["is_owned_repo"]:
+            fork_split["fork_names"].add(disp)
+
+        # Daily series
+        drow = daily_map.setdefault(c["date"], {
+            "date": c["date"],
+            "commits": 0,
+            "prog_ins": 0,
+            "prog_del": 0,
+            "code_ins": 0,
+            "ai_co_authored": 0,
+            "orch_commits": 0,
+            "test_commits": 0,
+            "doc_commits": 0,
+            "reverts": 0,
+            "repos": set(),
+            "diff_sizes": [],
+        })
+        drow["commits"] += 1
+        drow["prog_ins"] += c["prog_ins"]
+        drow["prog_del"] += c["prog_del"]
+        drow["code_ins"] += c["code_ins"]
+        drow["ai_co_authored"] += int(c["has_ai_co_author"])
+        drow["orch_commits"] += int(bool(c["orchestration_markers"]))
+        drow["test_commits"] += int(c["test_files_touched"] > 0)
+        drow["doc_commits"] += int(c["doc_files_touched"] > 0)
+        drow["reverts"] += int(c["is_revert"])
+        drow["repos"].add(disp)
+        drow["diff_sizes"].append(diff_size)
+
+        # Monthly series
+        mrow = monthly_map.setdefault(c["month"], {
+            "month": c["month"],
+            "commits": 0,
+            "active_days": set(),
+            "prog_ins": 0,
+            "prog_del": 0,
+            "code_ins": 0,
+            "ai_co_authored": 0,
+            "orch_commits": 0,
+            "test_commits": 0,
+            "doc_commits": 0,
+            "reverts": 0,
+            "repos": set(),
+        })
+        mrow["commits"] += 1
+        mrow["active_days"].add(c["date"])
+        mrow["prog_ins"] += c["prog_ins"]
+        mrow["prog_del"] += c["prog_del"]
+        mrow["code_ins"] += c["code_ins"]
+        mrow["ai_co_authored"] += int(c["has_ai_co_author"])
+        mrow["orch_commits"] += int(bool(c["orchestration_markers"]))
+        mrow["test_commits"] += int(c["test_files_touched"] > 0)
+        mrow["doc_commits"] += int(c["doc_files_touched"] > 0)
+        mrow["reverts"] += int(c["is_revert"])
+        mrow["repos"].add(disp)
+
+        # Repo summary (strictly keyed by public display_name!)
+        rrow = repo_summary_map.setdefault(disp, {
+            "display_name": disp,
+            "visibility": meta["visibility"],
+            "is_owned_repo": meta["is_owned_repo"],
+            "commits": 0,
+            "prog_ins": 0,
+            "prog_del": 0,
+            "code_ins": 0,
+            "ai_co_authored": 0,
+            "orch_commits": 0,
+            "test_commits": 0,
+            "first_date": c["date"],
+            "last_date": c["date"],
+            "is_harness_repo": False,
+        })
+        rrow["commits"] += 1
+        rrow["prog_ins"] += c["prog_ins"]
+        rrow["prog_del"] += c["prog_del"]
+        rrow["code_ins"] += c["code_ins"]
+        rrow["ai_co_authored"] += int(c["has_ai_co_author"])
+        rrow["orch_commits"] += int(bool(c["orchestration_markers"]))
+        rrow["test_commits"] += int(c["test_files_touched"] > 0)
+        if c["date"] < rrow["first_date"]:
+            rrow["first_date"] = c["date"]
+        if c["date"] > rrow["last_date"]:
+            rrow["last_date"] = c["date"]
+        if c["orchestration_markers"]:
+            rrow["is_harness_repo"] = True
+
+        # Compact sanitized per-commit event for exact inflection/window/complexity math
+        commit_events.append({
+            "date": c["date"],
+            "month": c["month"],
+            "repo": disp,
+            "is_owned": meta["is_owned_repo"],
+            "is_merge": c["is_merge"],
+            "has_ai": c["has_ai_co_author"],
+            "orch": c["orchestration_markers"],
+            "prog_ins": c["prog_ins"],
+            "prog_del": c["prog_del"],
+            "files_touched": c["files_touched"],
+            "distinct_dirs": c["distinct_dirs"],
+            "is_vertical_slice": c["is_vertical_slice"],
+            "touches_test": c["test_files_touched"] > 0,
+            "touches_doc": c["doc_files_touched"] > 0,
+            "is_revert": c["is_revert"],
+        })
+
+    commit_events.sort(key=lambda e: (e["date"], e["repo"]))
+    sorted_l3_days = sorted(l3_days)
+    date_start = sorted_l3_days[0] if sorted_l3_days else None
+    date_end = sorted_l3_days[-1] if sorted_l3_days else None
+    if date_start and date_end:
+        d0 = datetime.date.fromisoformat(date_start)
+        d1 = datetime.date.fromisoformat(date_end)
+        calendar_days = max(1, (d1 - d0).days + 1)
+    else:
+        calendar_days = 0
+
+    daily_series = []
+    for dkey in sorted(daily_map.keys()):
+        row = daily_map[dkey]
+        daily_series.append({
+            "date": row["date"],
+            "commits": row["commits"],
+            "programming_code_insertions": row["prog_ins"],
+            "programming_code_deletions": row["prog_del"],
+            "code_insertions": row["code_ins"],
+            "ai_co_authored": row["ai_co_authored"],
+            "orchestration_commits": row["orch_commits"],
+            "test_commits": row["test_commits"],
+            "doc_commits": row["doc_commits"],
+            "reverts": row["reverts"],
+            "active_repos_count": len(row["repos"]),
+            "median_diff_lines": round(statistics.median(row["diff_sizes"]), 1) if row["diff_sizes"] else 0.0,
+        })
+
+    monthly_series = []
+    for mkey in sorted(monthly_map.keys()):
+        row = monthly_map[mkey]
+        ad = len(row["active_days"])
+        monthly_series.append({
+            "month": row["month"],
+            "solo_commits": row["commits"],
+            "active_days": ad,
+            "commits_per_active_day": round(row["commits"] / ad, 2) if ad else 0.0,
+            "programming_code_insertions": row["prog_ins"],
+            "programming_code_deletions": row["prog_del"],
+            "code_insertions": row["code_ins"],
+            "ai_co_authored": row["ai_co_authored"],
+            "ai_co_authored_pct": round(100.0 * row["ai_co_authored"] / row["commits"], 2) if row["commits"] else 0.0,
+            "orchestration_commits": row["orch_commits"],
+            "test_commits": row["test_commits"],
+            "doc_commits": row["doc_commits"],
+            "reverts": row["reverts"],
+            "active_repos_count": len(row["repos"]),
+        })
+
+    repos_public = sorted(
+        repo_summary_map.values(),
+        key=lambda r: (-r["commits"], r["display_name"]),
+    )
+
+    by_language_sorted = [
+        {
+            "language": lang,
+            "files": info["files"],
+            "code_lines": info["code_lines"],
+            "is_programming": bool(info["programming"]),
+        }
+        for lang, info in sorted(live_by_lang.items(), key=lambda kv: (-kv[1]["code_lines"], kv[0]))
+    ]
+
+    telemetry: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "snapshot_cutoff_utc": snapshot_cutoff,
+        "privacy_policy": {
+            "mode": privacy_mode,
+            "gh_probe_available": bool(gh_info.get("available")),
+            "gh_probe_reason": gh_info.get("reason", ""),
+            "private_repos_redacted": len(private_real_names),
+        },
+        "workspace_inventory": {
+            "discovered_git_checkouts": len(checkouts),
+            "unique_git_object_stores": len(unique_stores),
+            "canonical_repos_total": len(canonical_repos),
+            "canonical_owned_repos": owned_canonical_count,
+            "canonical_upstream_oss_repos": upstream_canonical_count,
+            "worktree_checkouts": worktree_count,
+            "empty_checkouts": empty_count,
+            "skipped_paths_count": len(skipped),
+            "canonical_visibility_breakdown": dict(sorted(vis_counts.items())),
+        },
+        "layers": {
+            "raw_all_repos": {
+                "discovered_checkouts": len(checkouts),
+                "unique_git_stores": len(unique_stores),
+                "worktree_checkouts": worktree_count,
+                "commits": raw_commits,
+                "non_merge_commits": raw_commits - raw_merges,
+                "merge_commits": raw_merges,
+                "code_insertions": raw_code_ins,
+                "code_deletions": raw_code_del,
+                "total_insertions": raw_tot_ins,
+                "files_touched": raw_files,
+            },
+            "deduped_all_commits": {
+                "canonical_repos": len(canonical_repos),
+                "commits": l2_commits,
+                "non_merge_commits": l2_commits - l2_merges,
+                "merge_commits": l2_merges,
+                "active_days": len(l2_days),
+                "date_start": min(l2_days) if l2_days else None,
+                "date_end": max(l2_days) if l2_days else None,
+                "programming_code_insertions": l2_prog_ins,
+                "programming_code_deletions": l2_prog_del,
+                "programming_code_net_lines": l2_prog_ins - l2_prog_del,
+                "code_insertions": l2_code_ins,
+                "code_deletions": l2_code_del,
+                "code_net_lines": l2_code_ins - l2_code_del,
+            },
+            "solo_and_agent_deduped": {
+                "commits": l3_commits,
+                "solo_human_commits": l3_solo_human,
+                "agent_authored_commits": l3_owned_agent,
+                "non_merge_commits": l3_commits - l3_merges,
+                "merge_commits": l3_merges,
+                "co_authored_by_ai_commits": l3_ai_co_authored,
+                "co_authored_by_ai_pct": round(100.0 * l3_ai_co_authored / l3_commits, 2) if l3_commits else 0.0,
+                "orchestration_marked_commits": l3_orch_commits,
+                "orchestration_marker_counts": dict(sorted(l3_orch_counts.items())),
+                "active_days": len(l3_days),
+                "calendar_days": calendar_days,
+                "active_day_density_pct": round(100.0 * len(l3_days) / calendar_days, 2) if calendar_days else 0.0,
+                "date_start": date_start,
+                "date_end": date_end,
+                "active_repos_count": len(l3_active_repos),
+                "programming_code_insertions": l3_prog_ins,
+                "programming_code_deletions": l3_prog_del,
+                "programming_code_net_lines": l3_prog_ins - l3_prog_del,
+                "code_insertions": l3_code_ins,
+                "code_deletions": l3_code_del,
+                "code_net_lines": l3_code_ins - l3_code_del,
+                "total_insertions": l3_tot_ins,
+                "total_deletions": l3_tot_del,
+                "excluded_non_code_insertions": l3_excl_ins,
+                "excluded_non_code_deletions": l3_excl_del,
+                "excluded_large_data_dumps": l3_data_dumps,
+                "files_touched": l3_files,
+                "test_files_touched": l3_test_files,
+                "doc_files_touched": l3_doc_files,
+                "test_touching_commits": l3_test_commits,
+                "test_touching_pct": round(100.0 * l3_test_commits / l3_commits, 2) if l3_commits else 0.0,
+                "doc_touching_commits": l3_doc_commits,
+                "doc_touching_pct": round(100.0 * l3_doc_commits / l3_commits, 2) if l3_commits else 0.0,
+                "revert_commits": l3_reverts,
+                "revert_rate_pct": round(100.0 * l3_reverts / l3_commits, 2) if l3_commits else 0.0,
+                "median_diff_lines": round(statistics.median(l3_diff_sizes), 1) if l3_diff_sizes else 0.0,
+            },
+            "solo_ownership_split": {
+                "solo_in_owned_repos": {
+                    "commits": owned_split["commits"],
+                    "solo_human_commits": owned_split["solo_human_commits"],
+                    "agent_authored_commits": owned_split["agent_authored_commits"],
+                    "active_days": len(owned_split["days"]),
+                    "programming_code_insertions": owned_split["prog_ins"],
+                    "programming_code_deletions": owned_split["prog_del"],
+                    "programming_code_net_lines": owned_split["prog_ins"] - owned_split["prog_del"],
+                    "code_insertions": owned_split["code_ins"],
+                    "code_deletions": owned_split["code_del"],
+                    "files_touched": owned_split["files_touched"],
+                    "test_files_touched": owned_split["test_files_touched"],
+                    "doc_files_touched": owned_split["doc_files_touched"],
+                },
+                "solo_in_upstream_oss_forks": {
+                    "commits": fork_split["commits"],
+                    "solo_human_commits": fork_split["solo_human_commits"],
+                    "agent_authored_commits": fork_split["agent_authored_commits"],
+                    "active_days": len(fork_split["days"]),
+                    "fork_display_names": sorted(fork_split["fork_names"]),
+                    "programming_code_insertions": fork_split["prog_ins"],
+                    "programming_code_deletions": fork_split["prog_del"],
+                    "programming_code_net_lines": fork_split["prog_ins"] - fork_split["prog_del"],
+                    "code_insertions": fork_split["code_ins"],
+                    "code_deletions": fork_split["code_del"],
+                    "files_touched": fork_split["files_touched"],
+                    "test_files_touched": fork_split["test_files_touched"],
+                    "doc_files_touched": fork_split["doc_files_touched"],
+                },
+                "owned_live_codebase_snapshot": {
+                    "canonical_repos": owned_canonical_count,
+                    "tracked_files": live_tracked,
+                    "binary_files": live_binary,
+                    "programming_code_lines": live_prog_lines,
+                    "code_lines": live_code_lines,
+                    "total_lines": live_total_lines,
+                    "by_language": by_language_sorted,
+                    "code_complexity": {
+                        **live_cx,
+                        "decision_density_per_kloc": round(1000.0 * live_cx["decisions"] / max(1, live_cx["prod_non_empty_lines"]), 2),
+                        "avg_lines_per_function": round(live_cx["prod_non_empty_lines"] / max(1, live_cx["functions"]), 2) if live_cx["functions"] else 0.0,
+                        "deep_nesting_rate_pct": round(100.0 * live_cx["deep_nested_lines"] / max(1, live_cx["prod_non_empty_lines"]), 2),
+                        "systems_ops_per_kloc": round(1000.0 * live_cx["systems_ops"] / max(1, live_cx["prod_non_empty_lines"]), 2),
+                    },
+                    "trust_boundary_reuse": trust_reuse,
+                },
+            },
+        },
+        "chronotype": {
+            "by_hour": [{"hour": h, "commits": l3_hours.get(h, 0)} for h in range(24)],
+            "by_weekday": [{"weekday": WEEKDAY_NAMES[i], "commits": l3_weekdays.get(i, 0)} for i in range(7)],
+        },
+        "monthly_series": monthly_series,
+        "daily_series": daily_series,
+        "repos": repos_public,
+        "commit_events": commit_events,
+    }
+
+    # Fail-closed privacy leak gate before writing anything!
+    leaks = assert_zero_privacy_leaks(telemetry, private_real_names, resolved_root)
+    if leaks:
+        raise RuntimeError(f"Privacy-Closed Gate BLOCKED write due to detected leaks: {leaks}")
+
+    telemetry_sha = canonical_sha256(telemetry)
+    telemetry["verification"] = {
+        "telemetry_sha256": telemetry_sha,
+        "privacy_leak_check": "PASS",
+        "leaks_found": 0,
+    }
+
+    manifest_repos = []
+    for ckey in sorted(canonical_repos.keys()):
+        meta = canonical_repos[ckey]["meta"]
+        manifest_repos.append({
+            "canonical_repo": ckey,
+            "display_name": display_names[ckey],
+            "visibility": meta["visibility"],
+            "visibility_reason": meta["visibility_reason"],
+            "is_owned_repo": meta["is_owned_repo"],
+            "has_license": meta["has_license"],
+            "origin_nwo": meta["origin_nwo"],
+            "upstream_nwo": meta["upstream_nwo"],
+        })
+
+    manifest = {
+        "schema_version": SCHEMA_VERSION,
+        "snapshot_cutoff_utc": snapshot_cutoff,
+        "privacy_mode": privacy_mode,
+        "private_real_names_count": len(private_real_names),
+        "repos": manifest_repos,
+    }
+    manifest_sha = canonical_sha256(manifest)
+    manifest["verification"] = {
+        "manifest_sha256": manifest_sha,
+        "telemetry_sha256": telemetry_sha,
+    }
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    telemetry_path = out_dir / "raw_telemetry.json"
+    manifest_path = out_dir / "repo_manifest.json"
+    telemetry_path.write_text(json.dumps(telemetry, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    if verify:
+        loaded_t = json.loads(telemetry_path.read_text(encoding="utf-8"))
+        saved_t_sha = loaded_t.pop("verification")["telemetry_sha256"]
+        assert canonical_sha256(loaded_t) == saved_t_sha, "telemetry_sha256 verification failed"
+        loaded_m = json.loads(manifest_path.read_text(encoding="utf-8"))
+        saved_m_sha = loaded_m.pop("verification")["manifest_sha256"]
+        assert canonical_sha256(loaded_m) == saved_m_sha, "manifest_sha256 verification failed"
+
+    return {
+        "telemetry_path": str(telemetry_path),
+        "manifest_path": str(manifest_path),
+        "telemetry_sha256": telemetry_sha,
+        "manifest_sha256": manifest_sha,
+        "layers": telemetry["layers"],
+    }
+
+
+def _git_commit_synthetic(repo: pathlib.Path, rel_file: str, content: str, msg: str, date_iso: str, author_name: str, author_email: str) -> None:
+    target = repo / rel_file
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(content, encoding="utf-8")
+    run_git(repo, ["add", rel_file])
+    env = git_env()
+    env["GIT_AUTHOR_NAME"] = author_name
+    env["GIT_AUTHOR_EMAIL"] = author_email
+    env["GIT_COMMITTER_NAME"] = author_name
+    env["GIT_COMMITTER_EMAIL"] = author_email
+    env["GIT_AUTHOR_DATE"] = date_iso
+    env["GIT_COMMITTER_DATE"] = date_iso
+    proc = subprocess.run(
+        ["git", "-c", "commit.gpgsign=false", "-c", "tag.gpgSign=false", "-C", str(repo), "commit", "-m", msg],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"Synthetic git commit failed: {proc.stderr}")
+
+
+def run_self_test() -> None:
+    """Self-test 4-layer dedup, strict LOC filtering, AI/orchestration markers, privacy leak gate, and SHA-256 verification."""
+    with tempfile.TemporaryDirectory(prefix="pacemaker-audit-selftest-") as td:
+        root = pathlib.Path(td) / "workspace"
+        out = pathlib.Path(td) / "out"
+        root.mkdir(parents=True)
+
+        # 1. Private local-only repo (must be aliased and NEVER appear in raw_telemetry.json!)
+        priv_repo = root / "TopSecretStealthEngine"
+        priv_repo.mkdir()
+        run_git(priv_repo, ["init", "-b", "main"])
+        _git_commit_synthetic(
+            priv_repo, "src/core.py", "def run():\n    return 42\n",
+            "feat: initial baseline", "2026-01-10T10:00:00-05:00", "Alex Dev", "alex@example.com"
+        )
+        _git_commit_synthetic(
+            priv_repo, "package-lock.json", "{\n" + '  "a": 1,\n' * 120 + '  "z": 2\n}\n',
+            "chore: add lockfile", "2026-01-11T10:00:00-05:00", "Alex Dev", "alex@example.com"
+        )
+        _git_commit_synthetic(
+            priv_repo, "tests/test_core.py", "def test_run():\n    assert True\n",
+            "MAESTRO: add core tests\n\nCo-Authored-By: Claude <noreply@anthropic.com>",
+            "2026-03-15T14:00:00-05:00", "Alex Dev", "alex@example.com"
+        )
+        _git_commit_synthetic(
+            priv_repo, "README.md", "# Docs\n\nOverview\n",
+            "Revert \"temp experiment\"",
+            "2026-03-16T15:00:00-05:00", "Alex Dev", "alex@example.com"
+        )
+
+        # Create a linked worktree to test exact-SHA deduplication
+        wt_path = root / "TopSecretStealthEngine-wt"
+        run_git(priv_repo, ["worktree", "add", "-b", "wt-branch", str(wt_path)])
+
+        # 2. Public-evidence repo (github remote + MIT LICENSE)
+        pub_repo = root / "open-toolkit"
+        pub_repo.mkdir()
+        run_git(pub_repo, ["init", "-b", "main"])
+        run_git(pub_repo, ["remote", "add", "origin", "https://github.com/alex/open-toolkit.git"])
+        _git_commit_synthetic(
+            pub_repo, "LICENSE", "MIT License\n",
+            "chore: add MIT license", "2026-02-01T09:00:00-05:00", "Alex Dev", "alex@example.com"
+        )
+        _git_commit_synthetic(
+            pub_repo, "src/index.ts", "export const ok = true;\n",
+            "feat: add ts entrypoint", "2026-03-20T11:00:00-05:00", "Alex Dev", "alex@example.com"
+        )
+
+        res = analyze_workspace(
+            root_dir=root,
+            out_dir=out,
+            authors_arg="Alex Dev,alex@example.com",
+            privacy_mode="auto",
+            verify=True,
+        )
+
+        raw_text = (out / "raw_telemetry.json").read_text(encoding="utf-8")
+        assert "TopSecretStealthEngine" not in raw_text, "Private repo name leaked into raw_telemetry.json!"
+        assert "open-toolkit" in raw_text, "Verified public repo name should appear in raw_telemetry.json"
+
+        layers = res["layers"]
+        # Raw sees 4 commits in priv_repo + 4 in worktree + 2 in pub_repo = 10
+        assert layers["raw_all_repos"]["commits"] == 10, f"Expected 10 raw commits, got {layers['raw_all_repos']['commits']}"
+        # Deduped eliminates worktree double counting -> 6 unique commits
+        assert layers["deduped_all_commits"]["commits"] == 6, f"Expected 6 deduped commits, got {layers['deduped_all_commits']['commits']}"
+        assert layers["solo_and_agent_deduped"]["commits"] == 6
+        # Lockfile excluded from both programming_code_insertions and code_insertions
+        assert layers["solo_and_agent_deduped"]["programming_code_insertions"] == 5, (
+            f"Expected 5 strict programming lines, got {layers['solo_and_agent_deduped']['programming_code_insertions']}"
+        )
+        assert layers["solo_and_agent_deduped"]["co_authored_by_ai_commits"] == 1
+        assert layers["solo_and_agent_deduped"]["orchestration_marked_commits"] == 1
+        assert layers["solo_and_agent_deduped"]["test_touching_commits"] == 1
+        assert layers["solo_and_agent_deduped"]["revert_commits"] == 1
+        # Verify Rust inline #[cfg(test)] stripping & complexity metrics
+        rust_sample = (
+            "pub async fn fetch(ok: bool) -> i32 {\n"
+            "    if ok && true {\n"
+            "        return 1;\n"
+            "    }\n"
+            "    0\n"
+            "}\n"
+            "#[cfg(test)]\n"
+            "mod tests {\n"
+            "    fn huge_test() { if true { if true { } } }\n"
+            "}\n"
+        )
+        rcx = analyze_production_file_complexity(rust_sample, "Rust")
+        assert rcx["functions"] == 1, f"Inline #[cfg(test)] leaked into function count: {rcx}"
+        assert rcx["decisions"] == 2, f"Expected 2 decisions (if, &&), got {rcx}"
+        assert rcx["systems_ops"] >= 1, f"Expected async systems op, got {rcx}"
+
+        live_cx = layers["solo_ownership_split"]["owned_live_codebase_snapshot"]["code_complexity"]
+        assert live_cx["prod_files_analyzed"] >= 2
+        assert live_cx["functions"] >= 1
+        print("analyze_velocity.py --self-test PASS (4 layers, worktree dedup, strict LOC, complexity vector, privacy leak gate, SHA-256 verified)")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="PaceMaker portable 4-layer git velocity analyzer")
+    parser.add_argument("--root", type=pathlib.Path, help="Workspace root directory containing git repos")
+    parser.add_argument("--out", type=pathlib.Path, help="Output directory for raw_telemetry.json and repo_manifest.json")
+    parser.add_argument("--authors", type=str, default=None, help="Comma-separated author names/emails (default: auto-detect via git config)")
+    parser.add_argument("--privacy", choices=("auto", "strict", "open"), default="auto", help="Fail-closed privacy mode (default: auto)")
+    parser.add_argument("--cutoff", type=str, default=None, help="Optional ISO-8601 UTC cutoff timestamp")
+    parser.add_argument("--verify", action="store_true", help="Re-read and verify canonical SHA-256 digests after write")
+    parser.add_argument("--self-test", action="store_true", help="Run built-in deterministic self-test")
+    args = parser.parse_args()
+
+    if args.self_test:
+        run_self_test()
+        return 0
+
+    if not args.root or not args.out:
+        parser.error("--root and --out are required unless --self-test is specified")
+
+    result = analyze_workspace(
+        root_dir=args.root,
+        out_dir=args.out,
+        authors_arg=args.authors,
+        privacy_mode=args.privacy,
+        cutoff_iso=args.cutoff,
+        verify=args.verify,
+    )
+    print(json.dumps({
+        "status": "PASS",
+        "telemetry_path": result["telemetry_path"],
+        "manifest_path": result["manifest_path"],
+        "telemetry_sha256": result["telemetry_sha256"],
+        "manifest_sha256": result["manifest_sha256"],
+        "primary_commits": result["layers"]["solo_and_agent_deduped"]["commits"],
+        "strict_programming_live_loc": result["layers"]["solo_ownership_split"]["owned_live_codebase_snapshot"]["programming_code_lines"],
+    }, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
