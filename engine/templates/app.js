@@ -61,34 +61,49 @@
   const l4 = DATA.layers?.solo_ownership_split || {};
   const live = l4.owned_live_codebase_snapshot || {};
   const inf = DATA.inflection || {};
+  const conc = DATA.concurrency || {};
+  const radar = DATA.quality_radar || {};
+  const pulse = DATA.crew_pulse || {};
   const audience = DATA.meta?.audience || 'executive';
+  const scopeProfile = DATA.meta?.scope_profile || conc.scope_profile || (Number(l3.active_repos_count || 0) <= 1 ? 'single-repo' : 'multi-repo-portfolio');
+  const isBaselineOnly = inf.status === 'baseline_only';
+  const useSubsystems = conc.primary_mode === 'subsystems' || Number(l3.active_repos_count || 0) <= 2;
 
   // Hero text
   const eyebrow = document.getElementById('hero-eyebrow');
   const headline = document.getElementById('hero-headline');
   const lead = document.getElementById('hero-lead');
   if (eyebrow) {
-    eyebrow.textContent = `${audience === 'executive' ? 'Executive Briefing' : 'Technical Audit'} · ${DATA.meta?.date_range?.start || ''} to ${DATA.meta?.date_range?.end || ''}`;
+    eyebrow.textContent = `${audience === 'executive' ? 'Executive Briefing' : 'Technical Audit'} · ${scopeProfile} · ${DATA.meta?.date_range?.start || ''} to ${DATA.meta?.date_range?.end || ''}`;
   }
   if (headline) {
-    headline.innerHTML = `${Number(inf.headline_multiplier || 1).toFixed(1)}× <em>Sustained</em> Delivery Step-Change`;
+    headline.innerHTML = isBaselineOnly
+      ? `Delivery &amp; Quality <em>Health</em> Profile`
+      : `${Number(inf.headline_multiplier || 1).toFixed(1)}× <em>Sustained</em> Delivery Step-Change`;
   }
   if (lead) {
-    lead.textContent =
-      audience === 'executive'
-        ? `${fmtInt(l3.commits)} verified software updates across ${fmtInt(l3.active_repos_count)} parallel products, anchored to a 1.0× self-baseline with full quality guardrails and zero private repository leaks.`
-        : `${fmtInt(l3.commits)} SHA-deduplicated primary commits (+${fmtCompact(l3.programming_code_insertions)} strict programming LOC inserted, ${fmtCompact(live.programming_code_lines)} surviving live LOC) reconciled from ${fmtInt(l1.commits)} raw workspace commits.`;
+    if (audience === 'executive') {
+      lead.textContent = useSubsystems
+        ? `${fmtInt(l3.commits)} verified software updates across ${fmtInt(conc.total_active_subsystems || 1)} code subsystems, anchored to an honest 1.0× baseline with continuous Crew quality guardrails and zero private repository leaks.`
+        : `${fmtInt(l3.commits)} verified software updates across ${fmtInt(l3.active_repos_count)} parallel products, anchored to a 1.0× self-baseline with full quality guardrails and zero private repository leaks.`;
+    } else {
+      lead.textContent = `${fmtInt(l3.commits)} SHA-deduplicated primary commits (+${fmtCompact(l3.programming_code_insertions)} strict programming LOC inserted, ${fmtCompact(live.programming_code_lines)} surviving live LOC) reconciled from ${fmtInt(l1.commits)} raw workspace commits.`;
+    }
   }
 
   // Hero KPI strip
   const kpiGrid = document.getElementById('hero-kpi-grid');
   if (kpiGrid) {
     const kpis = [
-      { v: `${Number(inf.headline_multiplier || 1).toFixed(1)}×`, l: 'Post-Inflection Pace vs. 1.0× Baseline', accent: true },
+      isBaselineOnly
+        ? { v: `${Number(DATA.baseline?.rate_commits_per_active_day || 0).toFixed(1)}/day`, l: 'Baseline Delivery Pace (1.0×)', accent: true }
+        : { v: `${Number(inf.headline_multiplier || 1).toFixed(1)}×`, l: 'Post-Inflection Pace vs. 1.0× Baseline', accent: true },
       { v: fmtInt(l3.commits), l: audience === 'executive' ? 'Verified Software Updates' : 'Layer 3 Deduped Commits' },
       { v: fmtCompact(live.programming_code_lines), l: 'Strict Surviving Source LOC' },
-      { v: `${Number(inf.post_window?.test_touching_pct || 0).toFixed(1)}%`, l: 'Post-Inflection Test-Touching Rate' },
-      { v: `${fmtInt(DATA.concurrency?.peak_active_repos_month || 0)}`, l: 'Peak Parallel Repos / Month' },
+      { v: `${Number(inf.post_window?.test_touching_pct || 0).toFixed(1)}%`, l: isBaselineOnly ? 'Test-Touching Delivery Rate' : 'Post-Inflection Test-Touching Rate' },
+      useSubsystems
+        ? { v: `${fmtInt(conc.peak_active_subsystems_week || conc.total_active_subsystems || 0)}`, l: 'Peak Parallel Subsystems / Week' }
+        : { v: `${fmtInt(conc.peak_active_repos_month || 0)}`, l: 'Peak Parallel Repos / Month' },
     ];
     kpiGrid.innerHTML = kpis
       .map(
@@ -184,8 +199,16 @@
   renderLayers();
 
   // Inflection SVG Bar Chart
+  const infEyebrow = document.getElementById('inflection-eyebrow');
+  const infHeading = document.getElementById('inflection-heading');
   const infDesc = document.getElementById('inflection-desc');
-  if (infDesc) {
+  if (isBaselineOnly) {
+    if (infEyebrow) infEyebrow.textContent = 'Baseline Delivery & Cadence';
+    if (infHeading) infHeading.textContent = 'Honest 1.0× Baseline Delivery Profile';
+    if (infDesc) {
+      infDesc.textContent = `Current history (${fmtInt(l3.commits)} commits across ${fmtInt(l3.active_days)} active day(s)) establishes a clean 1.0× baseline (${Number(DATA.baseline?.rate_commits_per_active_day || 0).toFixed(1)}/day) rather than fabricating a synthetic step-change multiplier.`;
+    }
+  } else if (infDesc) {
     infDesc.textContent = `Detected changepoint: ${inf.date || 'N/A'} (${Number(DATA.baseline?.rate_commits_per_active_day || 0).toFixed(1)}/day baseline -> ${Number(inf.post_window?.commits_per_active_day || 0).toFixed(1)}/day post-inflection).`;
   }
 
@@ -243,19 +266,77 @@
       .join('');
   }
 
+  // Crew Ops Quality Radar Panel
+  const radarBadge = document.getElementById('radar-overall-badge');
+  const radarMeta = document.getElementById('radar-scope-meta');
+  const radarAlertsBox = document.getElementById('radar-alerts-box');
+  const radarGrid = document.getElementById('quality-radar-grid');
+  const statusClass = (st) => {
+    const s = String(st || '').toLowerCase();
+    if (s === 'alert' || s === 'speed_at_quality_cost') return 'status-pill--alert';
+    if (s === 'watch' || s === 'baseline_only' || s === 'neutral') return 'status-pill--watch';
+    return 'status-pill--healthy';
+  };
+  if (radarBadge) {
+    const overall = radar.overall_status || 'HEALTHY';
+    radarBadge.textContent = overall;
+    radarBadge.className = `status-pill ${statusClass(overall)}`;
+  }
+  if (radarMeta) {
+    radarMeta.textContent = `Scope: ${scopeProfile} · Mode: ${DATA.meta?.author_mode || 'solo'} · Alerts: ${radar.alerts_count ?? 0}`;
+  }
+  if (radarAlertsBox && Array.isArray(radar.alerts) && radar.alerts.length > 0) {
+    radarAlertsBox.hidden = false;
+    radarAlertsBox.innerHTML = `<strong class="mono" style="color:var(--copper)">Active Regression / Threshold Alerts (${radar.alerts.length})</strong><ul>${radar.alerts
+      .map((a) => `<li>${esc(a)}</li>`)
+      .join('')}</ul>`;
+  }
+  if (radarGrid && radar.signals) {
+    const order = [
+      'test_coverage_trend',
+      'diff_bloat_signal',
+      'vertical_slice_rate',
+      'revert_rate_signal',
+      'complexity_health',
+      'harness_roi_verdict',
+    ];
+    radarGrid.innerHTML = order
+      .map((key) => radar.signals[key])
+      .filter(Boolean)
+      .map(
+        (sig) => `
+        <article class="card">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-block-end:10px">
+            <p class="card-kicker" style="margin:0">${esc(sig.label)}</p>
+            <span class="status-pill ${statusClass(sig.status)}">${esc(sig.status)}</span>
+          </div>
+          <p class="card-sub">${esc(sig.summary)}</p>
+        </article>`
+      )
+      .join('');
+  }
+
   // Quality Table
+  if (isBaselineOnly) {
+    const cPre = document.getElementById('quality-col-pre');
+    const cPost = document.getElementById('quality-col-post');
+    const cDelta = document.getElementById('quality-col-delta');
+    if (cPre) cPre.textContent = 'Baseline Window';
+    if (cPost) cPost.textContent = 'Current Window';
+    if (cDelta) cDelta.textContent = 'Status';
+  }
   const qBody = document.getElementById('quality-table-body');
   if (qBody) {
     const pre = inf.pre_window || {};
     const post = inf.post_window || {};
     const d = inf.quality_delta || {};
     const rows = [
-      ['Commits / Active Day', `${Number(pre.commits_per_active_day || 0).toFixed(2)}`, `${Number(post.commits_per_active_day || 0).toFixed(2)}`, `${Number(inf.headline_multiplier || 1).toFixed(2)}×`],
-      ['Test-Touching Commits %', `${Number(pre.test_touching_pct || 0).toFixed(1)}%`, `${Number(post.test_touching_pct || 0).toFixed(1)}%`, `${Number(d.test_touching_pct_delta || 0) >= 0 ? '+' : ''}${Number(d.test_touching_pct_delta || 0).toFixed(1)} pp`],
-      ['Median Diff Size (LOC)', `${Number(pre.median_diff_lines || 0).toFixed(1)}`, `${Number(post.median_diff_lines || 0).toFixed(1)}`, `${Number(d.median_diff_lines_delta || 0) >= 0 ? '+' : ''}${Number(d.median_diff_lines_delta || 0).toFixed(1)}`],
-      ['Doc-Touching Commits %', `${Number(pre.doc_touching_pct || 0).toFixed(1)}%`, `${Number(post.doc_touching_pct || 0).toFixed(1)}%`, `${Number(d.doc_touching_pct_delta || 0) >= 0 ? '+' : ''}${Number(d.doc_touching_pct_delta || 0).toFixed(1)} pp`],
-      ['Deletion / Refactor Ratio', `${Number(pre.deletion_refactor_ratio || 0).toFixed(3)}`, `${Number(post.deletion_refactor_ratio || 0).toFixed(3)}`, `${Number(d.deletion_refactor_ratio_delta || 0) >= 0 ? '+' : ''}${Number(d.deletion_refactor_ratio_delta || 0).toFixed(3)}`],
-      ['Revert Rate %', `${Number(pre.revert_rate_pct || 0).toFixed(2)}%`, `${Number(post.revert_rate_pct || 0).toFixed(2)}%`, `${Number(d.revert_rate_pct_delta || 0) >= 0 ? '+' : ''}${Number(d.revert_rate_pct_delta || 0).toFixed(2)} pp`],
+      ['Commits / Active Day', `${Number(pre.commits_per_active_day || 0).toFixed(2)}`, `${Number(post.commits_per_active_day || 0).toFixed(2)}`, isBaselineOnly ? '1.0× baseline' : `${Number(inf.headline_multiplier || 1).toFixed(2)}×`],
+      ['Test-Touching Commits %', `${Number(pre.test_touching_pct || 0).toFixed(1)}%`, `${Number(post.test_touching_pct || 0).toFixed(1)}%`, isBaselineOnly ? (radar.signals?.test_coverage_trend?.status || 'baseline') : `${Number(d.test_touching_pct_delta || 0) >= 0 ? '+' : ''}${Number(d.test_touching_pct_delta || 0).toFixed(1)} pp`],
+      ['Median Diff Size (LOC)', `${Number(pre.median_diff_lines || 0).toFixed(1)}`, `${Number(post.median_diff_lines || 0).toFixed(1)}`, isBaselineOnly ? (radar.signals?.diff_bloat_signal?.status || 'baseline') : `${Number(d.median_diff_lines_delta || 0) >= 0 ? '+' : ''}${Number(d.median_diff_lines_delta || 0).toFixed(1)}`],
+      ['Doc-Touching Commits %', `${Number(pre.doc_touching_pct || 0).toFixed(1)}%`, `${Number(post.doc_touching_pct || 0).toFixed(1)}%`, isBaselineOnly ? 'baseline' : `${Number(d.doc_touching_pct_delta || 0) >= 0 ? '+' : ''}${Number(d.doc_touching_pct_delta || 0).toFixed(1)} pp`],
+      ['Deletion / Refactor Ratio', `${Number(pre.deletion_refactor_ratio || 0).toFixed(3)}`, `${Number(post.deletion_refactor_ratio || 0).toFixed(3)}`, isBaselineOnly ? 'baseline' : `${Number(d.deletion_refactor_ratio_delta || 0) >= 0 ? '+' : ''}${Number(d.deletion_refactor_ratio_delta || 0).toFixed(3)}`],
+      ['Revert Rate %', `${Number(pre.revert_rate_pct || 0).toFixed(2)}%`, `${Number(post.revert_rate_pct || 0).toFixed(2)}%`, isBaselineOnly ? (radar.signals?.revert_rate_signal?.status || 'baseline') : `${Number(d.revert_rate_pct_delta || 0) >= 0 ? '+' : ''}${Number(d.revert_rate_pct_delta || 0).toFixed(2)} pp`],
     ];
     qBody.innerHTML = rows
       .map((r) => `<tr><td>${esc(r[0])}</td><td class="mono">${esc(r[1])}</td><td class="mono">${esc(r[2])}</td><td class="mono" style="color:var(--accent)">${esc(r[3])}</td></tr>`)
@@ -277,7 +358,8 @@
   if (receipt) {
     const disclosures = (DATA.meta?.precision_disclosures || []).map((x, i) => `  ${i + 1}. ${x}`).join('\n');
     receipt.textContent = [
-      `[PACEMAKER-AUDIT gate=PASS audience=${audience} privacy=${DATA.meta?.privacy_policy?.mode || 'auto'}]`,
+      `[PACEMAKER-AUDIT gate=PASS scope=${scopeProfile} audience=${audience} privacy=${DATA.meta?.privacy_policy?.mode || 'auto'} health=${radar.overall_status || 'HEALTHY'}]`,
+      pulse.envelope || '',
       `Snapshot Cutoff UTC : ${DATA.meta?.snapshot_cutoff_utc || ''}`,
       `Telemetry SHA-256   : ${DATA.meta?.source_telemetry_sha256 || ''}`,
       `Manifest SHA-256    : ${DATA.meta?.source_manifest_sha256 || ''}`,
@@ -286,6 +368,6 @@
       '',
       'Precision Disclosures:',
       disclosures,
-    ].join('\n');
+    ].filter(Boolean).join('\n');
   }
 })();

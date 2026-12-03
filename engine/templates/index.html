@@ -68,8 +68,8 @@
       <div class="wrap">
         <div class="section-header">
           <div>
-            <p class="eyebrow">Tool &amp; Harness Inflection</p>
-            <h2>Velocity Anchored to Your 1.0× Baseline</h2>
+            <p class="eyebrow" id="inflection-eyebrow">Tool &amp; Harness Inflection</p>
+            <h2 id="inflection-heading">Velocity Anchored to Your 1.0× Baseline</h2>
           </div>
           <p class="section-desc" id="inflection-desc"></p>
         </div>
@@ -82,19 +82,28 @@
       <div class="wrap">
         <div class="section-header">
           <div>
-            <p class="eyebrow">Velocity With Rigor</p>
-            <h2>Before vs. After Tooling Quality Guardrails</h2>
+            <p class="eyebrow">Crew Ops · Quality &amp; Velocity Radar</p>
+            <h2 id="quality-heading">Delivery Health &amp; Quality Guardrails</h2>
           </div>
-          <p class="section-desc">Speed without discipline rots a codebase. PaceMaker pairs every step-change with test-touching %, median diff size, doc coverage, deletion/refactor ratio, and revert rate.</p>
+          <p class="section-desc">Speed without discipline rots a codebase. PaceMaker monitors test trends, diff bloat, vertical slices, revert spikes, and structural complexity regressions alongside velocity.</p>
         </div>
+        <div class="radar-header-bar">
+          <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+            <span class="mono" style="font-size:0.78rem;letter-spacing:0.08em;text-transform:uppercase;color:var(--ink-secondary)">Crew Quality Radar</span>
+            <span id="radar-overall-badge" class="status-pill status-pill--healthy">HEALTHY</span>
+          </div>
+          <span id="radar-scope-meta" class="mono" style="font-size:0.78rem;color:var(--ink-muted)"></span>
+        </div>
+        <div id="radar-alerts-box" class="radar-alerts-box" hidden></div>
+        <div class="metric-grid" id="quality-radar-grid" style="margin-block-end: 28px;"></div>
         <div class="table-scroll">
           <table>
             <thead>
               <tr>
                 <th>Quality Dimension</th>
-                <th>Pre-Inflection</th>
-                <th>Post-Inflection</th>
-                <th>Delta</th>
+                <th id="quality-col-pre">Pre-Inflection</th>
+                <th id="quality-col-post">Post-Inflection</th>
+                <th id="quality-col-delta">Delta</th>
               </tr>
             </thead>
             <tbody id="quality-table-body"></tbody>

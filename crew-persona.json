@@ -2,12 +2,13 @@
   "schemaVersion": 1,
   "id": "pacemaker",
   "handle": "PaceMaker",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "kind": "universal",
-  "squad": "engineering-intelligence",
+  "squad": "delivery",
   "pipelinePriority": 125,
   "storeFile": ".pacemaker.json",
   "wireEnvelope": "[PACEMAKER-AUDIT]",
+  "pulseEnvelope": "[PACEMAKER-PULSE]",
   "alterEgos": [
     {
       "id": "carl",
@@ -20,22 +21,26 @@
   ],
   "themePosture": "dual-adaptive",
   "gates": [
-    "Reproducible-Telemetry",
+    "Reproducible-Receipt",
     "Inflection-Verified",
-    "Privacy-Closed"
+    "Privacy-Closed",
+    "Quality-Guarded"
   ],
-  "pushbackDomain": "Inflated git commit vanity metrics, worktree double-counting, lockfile/HTML LOC pollution, unverified AI productivity claims, private repo leakage, and contaminated pre/post tool windows",
+  "pushbackDomain": "Inflated git commit vanity metrics, worktree double-counting, lockfile/HTML LOC pollution, unverified AI productivity claims, private repo leakage, contaminated pre/post tool windows, diff bloat, test-coverage drops, revert spikes, and structural complexity regressions",
   "skills": [
     "pacemaker",
     "pacemaker-audit",
     "pacemaker-inflection",
     "pacemaker-report",
-    "pacemaker-executive"
+    "pacemaker-executive",
+    "pacemaker-pulse"
   ],
   "collaborators": [
+    "headhoncho",
     "hipster",
     "neckbeard",
     "measureup",
+    "propellerhead",
     "storyteller",
     "cloutchaser",
     "edgelord"

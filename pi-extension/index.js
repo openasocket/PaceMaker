@@ -1,5 +1,5 @@
 // PaceMaker (Cadence Carl / Cadence Clara) native extension for Pi and Oh My Pi (omp).
-// Registers /pacemaker, /cadence, and /pacemaker-{audit,inflection,report,executive} commands,
+// Registers /pacemaker, /cadence, and /pacemaker-{audit,inflection,report,executive,pulse} commands,
 // renders a compact status strip, and injects rules on before_agent_start.
 
 import { createRequire } from 'node:module';
@@ -42,6 +42,7 @@ export default function registerPaceMakerPi(host) {
       return [
         ...LEVELS,
         'off',
+        'pulse',
         'status',
         'persona carl',
         'persona clara',
@@ -74,6 +75,7 @@ export default function registerPaceMakerPi(host) {
     'pacemaker-inflection',
     'pacemaker-report',
     'pacemaker-executive',
+    'pacemaker-pulse',
   ]) {
     host.registerCommand(skillCmd, {
       description: `Run /skill:${skillCmd}`,

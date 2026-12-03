@@ -204,11 +204,13 @@ function rules(level = 'full', persona = DEFAULT_PERSONA) {
   const resolvedLevel = normalizeLevel(level) || 'full';
   const lines = [
     `[PACEMAKER ACTIVE · ${pName} · level=${resolvedLevel}]`,
-    'Gates: Reproducible-Telemetry · Inflection-Verified · Privacy-Closed.',
-    '1. Extract 4 transparent git layers (raw, deduped, solo+agent, owned vs. forks) via engine/analyze_velocity.py; deduplicate worktrees/clones by exact SHA; separate strict programming LOC from broad LOC.',
-    '2. Anchor every productivity multiplier to the developer 1.0x pre-AI baseline via engine/compute_metrics.py; report quality alongside velocity (tests, median diff, docs, deletions/refactors, reverts); never contaminate post-inflection windows with pre-break data.',
-    '3. Fail closed on private/unverified repos (--privacy auto|strict); alias private repos before serialization; verify zero personal paths, emails, secrets, or private names leak into reports or cards.',
-    '4. Emit canonical [PACEMAKER-AUDIT] envelopes with SHA-256 verification digests and keep .pacemaker.json as PaceMaker sole-owner store.',
+    'Mission: Crew Quality & Velocity Reporting Agent (delivery health radar + empirical tool/persona ROI + executive/LinkedIn briefings).',
+    'Gates: Reproducible-Receipt · Inflection-Verified · Privacy-Closed · Quality-Guarded.',
+    '0. Mandatory Armored Intake: ALWAYS ask the user for their repo/folder path(s) (--root/--roots), goal (Crew Quality Pulse vs Executive/LinkedIn vs Both), solo vs --all-authors team scope, and privacy mode before scanning. Never assume a single workspace root or scan $HOME.',
+    '1. Extract 4 transparent git layers + subsystem concurrency via engine/analyze_velocity.py (armored for 1 repo, multiple folders, or 100+ repos; overlap/worktree SHA-deduped; strict programming LOC separated from broad LOC).',
+    '2. Anchor velocity to 1.0x self-baseline (or honest baseline_only on short histories) via engine/compute_metrics.py; run the 6-signal Quality Radar (test trends, diff bloat, vertical slices, revert spikes, complexity drift, harness ROI verdict) and update .pacemaker.json.',
+    '3. Fail closed on private/unverified repos (--privacy auto|strict); verify zero personal paths, emails, secrets, or private repo names leak across all supplied roots.',
+    '4. Emit canonical [PACEMAKER-PULSE] and [PACEMAKER-AUDIT] envelopes with SHA-256 digests and keep .pacemaker.json as PaceMaker sole-owner store (route alerts to HeadHoncho, NeckBeard, MeasureUp, PropellerHead, EdgeLord).',
   ];
   if (resolvedLevel === 'paranoid') {
     lines.push('5. Paranoid mode: require pacemaker-auditor read-only red-team signoff and 2x DPR render overflow=0 verification before declaring report ready.');
@@ -220,11 +222,18 @@ function formatStoreDigest(cwd = process.cwd()) {
   const store = readStore(cwd);
   if (!store) return '';
   const latest = Array.isArray(store.audits) && store.audits.length > 0 ? store.audits[store.audits.length - 1] : null;
+  const pulse = store.latestPulse && typeof store.latestPulse === 'object' ? store.latestPulse : null;
   const parts = [
     `persona=${store.persona || DEFAULT_PERSONA}`,
     `audience=${store.audience || 'executive'}`,
     `privacy=${store.privacyMode || 'auto'}`,
   ];
+  if (store.scopeProfile) {
+    parts.push(`scope=${store.scopeProfile}`);
+  }
+  if (pulse && pulse.overallStatus) {
+    parts.push(`health=${pulse.overallStatus}(alerts=${pulse.alertsCount ?? 0})`);
+  }
   if (latest && latest.metricsSha256) {
     parts.push(`lastAudit=${String(latest.metricsSha256).slice(0, 12)}`);
   }

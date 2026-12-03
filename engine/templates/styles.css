@@ -448,6 +448,66 @@ th {
   color: var(--ink-muted);
 }
 
+/* Crew Quality Radar Panel */
+.radar-header-bar {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding: 14px 18px;
+  margin-block-end: 16px;
+  background: var(--bg-card);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+}
+
+.status-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 10px;
+  border-radius: var(--radius-sm);
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  border: 1px solid transparent;
+}
+
+.status-pill--healthy {
+  background: color-mix(in srgb, var(--teal) 16%, var(--bg-card));
+  border-color: color-mix(in srgb, var(--teal) 45%, transparent);
+  color: var(--teal);
+}
+
+.status-pill--watch {
+  background: color-mix(in srgb, var(--accent) 16%, var(--bg-card));
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+  color: var(--accent);
+}
+
+.status-pill--alert {
+  background: color-mix(in srgb, var(--copper) 18%, var(--bg-card));
+  border-color: color-mix(in srgb, var(--copper) 50%, transparent);
+  color: var(--copper);
+}
+
+.radar-alerts-box {
+  margin-block-end: 18px;
+  padding: 14px 18px;
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--copper) 10%, var(--bg-card));
+  border: 1px solid color-mix(in srgb, var(--copper) 45%, transparent);
+  font-size: 0.88rem;
+  color: var(--ink);
+}
+
+.radar-alerts-box ul {
+  margin: 6px 0 0;
+  padding-inline-start: 18px;
+}
+
 @media (max-width: 960px) {
   .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .section-header, .metric-grid, .tab-panel-body { grid-template-columns: minmax(0, 1fr); }

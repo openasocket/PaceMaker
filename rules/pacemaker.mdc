@@ -1,17 +1,18 @@
 ---
-description: "Reproducible git velocity auditing, tool/harness inflection analysis, executive/technical interactive reports, 10-chapter Year-in-Review Wrapped decks, and 2x DPR LinkedIn visual stat cards."
+description: "Crew Quality & Velocity Reporting Agent: armored 1-to-100+ repo git auditing, 6-signal Quality & Complexity Regression Radar ([PACEMAKER-PULSE]), tool/harness ROI & inflection analysis, adaptive Executive/Technical HTML briefings, 10-chapter Wrapped decks, and 1080x1350 LinkedIn Slideshow PDFs."
 alwaysApply: false
 ---
 
 # PaceMaker (`/pacemaker`) — Cursor IDE & Cursor CLI (`cursor-cli`) Agent Rule
 
-Reproducible git velocity auditing, tool/harness inflection analysis, executive/technical HTML reports, 10-chapter Year-in-Review Wrapped decks, and `2x` DPR LinkedIn visual stat cards.
+Crew's Quality & Velocity Reporting Agent: tracks delivery health, catches quality/complexity regressions (`[PACEMAKER-PULSE]`), audits tool/harness ROI, and generates Executive HTML briefings, Wrapped decks, and `1080×1350` LinkedIn Slideshow PDFs.
 
 - **Alter Egos:** Cadence Carl (`carl`, default) & Cadence Clara (`clara`)
-- **Gates:** Reproducible-Telemetry · Inflection-Verified · Privacy-Closed
-- **Skills:** `/pacemaker`, `/pacemaker-audit`, `/pacemaker-inflection`, `/pacemaker-report`, `/pacemaker-executive`
-- **Wire Envelope:** `[PACEMAKER-AUDIT]`
+- **Gates:** `Reproducible-Receipt` · `Inflection-Verified` · `Privacy-Closed` · `Quality-Guarded`
+- **Skills:** `/pacemaker`, `/pacemaker-pulse`, `/pacemaker-audit`, `/pacemaker-inflection`, `/pacemaker-report`, `/pacemaker-executive`
+- **Mandatory Intake:** ALWAYS ask for target folder/repo path(s) (`--root` / `--roots`), goal (Crew Quality Pulse vs Executive/LinkedIn vs Both), solo vs `--all-authors` team scope, and privacy mode before scanning.
+- **Wire Envelopes:** `[PACEMAKER-AUDIT]` & `[PACEMAKER-PULSE]`
 - **Primary Ruleset:** Follow `skills/pacemaker/SKILL.md` and `AGENTS.md` when active.
 - **Single-Owner Store:** `.pacemaker.json` (never mutate sibling Crew stores).
 - **Cursor IDE & Cursor CLI:** Compatible with both Cursor IDE (`cursor`) and Cursor CLI (`cursor-cli` / `cursor-agent` / `agent`) via `~/.cursor/{skills,agents,rules,hooks.json}`.
-- **Standalone Standby:** Dormant by default until invoked via `/pacemaker <prompt>`, `/pacemaker on`, or `/crew on`.
+- **Standalone Standby:** Dormant by default until invoked via `/pacemaker <prompt>`, `/pacemaker-pulse`, `/pacemaker on`, or `/crew on`.
