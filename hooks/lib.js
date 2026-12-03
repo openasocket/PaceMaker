@@ -10,8 +10,12 @@ const path = require('node:path');
 const PLUGIN_ID = 'pacemaker';
 const STORE_FILE = '.pacemaker.json';
 const LEVELS = Object.freeze(['lite', 'full', 'paranoid']);
+const OUTPUT_STYLES = Object.freeze(['social', 'corporate', 'personal']);
+const WINDOW_PRESETS = Object.freeze(['all-time', 'annual', 'quarterly', 'monthly', 'sprint', 'custom']);
 const DEFAULT_LEVEL = 'off';
 const DEFAULT_PERSONA = 'carl';
+const DEFAULT_STYLE = 'social';
+const DEFAULT_WINDOW = 'all-time';
 const MAX_STDIN_BYTES = 2 * 1024 * 1024;
 const MAX_STORE_BYTES = 128 * 1024;
 
@@ -42,6 +46,18 @@ function normalizePersona(raw) {
   if (val === 'carl' || val === 'cadence-carl') return 'carl';
   if (val === 'clara' || val === 'cadence-clara') return 'clara';
   return null;
+}
+
+function normalizeStyle(raw) {
+  if (raw === undefined || raw === null) return null;
+  const val = String(raw).trim().toLowerCase();
+  return OUTPUT_STYLES.includes(val) ? val : null;
+}
+
+function normalizeWindow(raw) {
+  if (raw === undefined || raw === null) return null;
+  const val = String(raw).trim().toLowerCase();
+  return WINDOW_PRESETS.includes(val) ? val : null;
 }
 
 function personaLabel(personaId) {
@@ -117,6 +133,8 @@ function writeStore(cwd = process.cwd(), patch = {}) {
     schemaVersion: 1,
     persona: DEFAULT_PERSONA,
     audience: 'executive',
+    style: DEFAULT_STYLE,
+    window: DEFAULT_WINDOW,
     privacyMode: 'auto',
     audits: [],
   };
@@ -204,13 +222,17 @@ function rules(level = 'full', persona = DEFAULT_PERSONA) {
   const resolvedLevel = normalizeLevel(level) || 'full';
   const lines = [
     `[PACEMAKER ACTIVE · ${pName} · level=${resolvedLevel}]`,
-    'Mission: Crew Quality & Velocity Reporting Agent (delivery health radar + empirical tool/persona ROI + executive/LinkedIn briefings).',
+    'Mission: Crew Quality & Velocity Reporting Agent — armored 1-to-100+ repo telemetry across 6 review windows (all-time|annual|quarterly|monthly|sprint|custom) and 3 output styles (social|corporate|personal).',
     'Gates: Reproducible-Receipt · Inflection-Verified · Privacy-Closed · Quality-Guarded.',
-    '0. Mandatory Armored Intake: ALWAYS ask the user for their repo/folder path(s) (--root/--roots), goal (Crew Quality Pulse vs Executive/LinkedIn vs Both), solo vs --all-authors team scope, and privacy mode before scanning. Never assume a single workspace root or scan $HOME.',
-    '1. Extract 4 transparent git layers + subsystem concurrency via engine/analyze_velocity.py (armored for 1 repo, multiple folders, or 100+ repos; overlap/worktree SHA-deduped; strict programming LOC separated from broad LOC).',
-    '2. Anchor velocity to 1.0x self-baseline (or honest baseline_only on short histories) via engine/compute_metrics.py; run the 6-signal Quality Radar (test trends, diff bloat, vertical slices, revert spikes, complexity drift, harness ROI verdict) and update .pacemaker.json.',
-    '3. Fail closed on private/unverified repos (--privacy auto|strict); verify zero personal paths, emails, secrets, or private repo names leak across all supplied roots.',
-    '4. Emit canonical [PACEMAKER-PULSE] and [PACEMAKER-AUDIT] envelopes with SHA-256 digests and keep .pacemaker.json as PaceMaker sole-owner store (route alerts to HeadHoncho, NeckBeard, MeasureUp, PropellerHead, EdgeLord).',
+    '0. Mandatory Armored Intake (ALWAYS ask all 4 questions before scanning — never assume a single workspace root or scan $HOME):',
+    '   Q1 Repo/Folder Location(s): 1 repo, explicit repos, multiple folders, or full workspace (--root/--roots, --exclude).',
+    '   Q2 Review Timeline & Comparison Baseline: --window all-time|annual|quarterly|monthly|sprint|custom, --year, --quarter, --since/--until, automatic prior-period QoQ/YoY/SoS comparison vs explicit baseline.',
+    '   Q3 Output Style (--style social|corporate|personal): social (dark editorial, 1080x1350 LinkedIn Slideshow PDF, 1200x628 hero cards, Wrapped, hash-free strict privacy, Built with Crew · PaceMaker or + Maestro -> https://runmaestro.ai when Maestro detected); corporate (light boardroom, corporate-report.pdf, 16:9 1920x1080 corporate-deck.pdf, kpi_summary.csv, .pacemaker.json pulse, QoQ/YoY deltas, Risk & Technical Debt Register); personal (warm craft journal, wrapped.html, personal_retrospective.md, chronotype/burnout gauge, self-coaching tidy list, marked Local Personal Copy).',
+    '   Q4 Scope & Privacy: solo (--authors) vs team (--all-authors); confirm style-driven privacy default (social=strict fail-closed, corporate=internal or --privacy strict for external boards, personal=local full fidelity).',
+    '1. Extract 4 transparent git layers + subsystem concurrency + risk/debt probes via engine/analyze_velocity.py (overlap/worktree SHA-deduped; strict programming LOC separated from broad LOC).',
+    '2. Anchor velocity to 1.0x self-baseline (or honest baseline_only on short histories) and prior-period QoQ/YoY/SoS deltas via engine/compute_metrics.py; evaluate the 6-signal Quality Radar and update .pacemaker.json.',
+    '3. Fail closed on private/unverified repos in social/strict modes; assert zero personal paths, emails, secrets, or private repo names leak across all supplied roots.',
+    '4. Emit canonical [PACEMAKER-PULSE] and [PACEMAKER-AUDIT] envelopes with SHA-256 digests and keep .pacemaker.json as PaceMaker sole-owner store (compose with Hipster, NeckBeard, HeadHoncho, MeasureUp, PropellerHead, EdgeLord; credit Maestro -> https://runmaestro.ai when detected).',
   ];
   if (resolvedLevel === 'paranoid') {
     lines.push('5. Paranoid mode: require pacemaker-auditor read-only red-team signoff and 2x DPR render overflow=0 verification before declaring report ready.');
@@ -225,6 +247,8 @@ function formatStoreDigest(cwd = process.cwd()) {
   const pulse = store.latestPulse && typeof store.latestPulse === 'object' ? store.latestPulse : null;
   const parts = [
     `persona=${store.persona || DEFAULT_PERSONA}`,
+    `style=${store.style || DEFAULT_STYLE}`,
+    `window=${store.window || DEFAULT_WINDOW}`,
     `audience=${store.audience || 'executive'}`,
     `privacy=${store.privacyMode || 'auto'}`,
   ];
@@ -305,11 +329,17 @@ module.exports = {
   PLUGIN_ID,
   STORE_FILE,
   LEVELS,
+  OUTPUT_STYLES,
+  WINDOW_PRESETS,
   DEFAULT_LEVEL,
   DEFAULT_PERSONA,
+  DEFAULT_STYLE,
+  DEFAULT_WINDOW,
   PERSONA_NAMES,
   normalizeLevel,
   normalizePersona,
+  normalizeStyle,
+  normalizeWindow,
   personaLabel,
   defaultLevel,
   defaultPersona,

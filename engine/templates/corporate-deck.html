@@ -1,0 +1,787 @@
+<!doctype html>
+<html lang="en" data-theme="light" data-palette="__THEME_ID__" data-style="__STYLE__">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>__DECK_TITLE__</title>
+  <meta name="color-scheme" content="light">
+  <style>
+    @page {
+      size: 1920px 1080px;
+      margin: 0;
+    }
+
+    :root {
+      color-scheme: light;
+      --paper: #f8f4ec;
+      --paper-alt: #efe8da;
+      --card: #fffdf8;
+      --inset: #e8e0d0;
+      --ink: #161513;
+      --ink-secondary: #4e4a43;
+      --ink-muted: #58534a;
+      --line: rgba(22, 21, 19, 0.14);
+      --line-strong: rgba(22, 21, 19, 0.28);
+      --accent: #7c4314;
+      --accent-soft: rgba(124, 67, 20, 0.11);
+      --teal: #245952;
+      --teal-soft: rgba(36, 89, 82, 0.12);
+      --copper: #923f1c;
+      --copper-soft: rgba(146, 63, 28, 0.12);
+      --font-display: 'Newsreader', 'Iowan Old Style', 'Palatino Linotype', Georgia, serif;
+      --font-sans: 'Plus Jakarta Sans', 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+      --font-mono: 'JetBrains Mono', ui-monospace, Menlo, Consolas, monospace;
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      padding: 36px 28px 80px;
+      background: #e9e2d4;
+      color: var(--ink);
+      font-family: var(--font-sans);
+      -webkit-font-smoothing: antialiased;
+      -webkit-print-color-adjust: exact;
+      print-color-adjust: exact;
+    }
+
+    a { color: inherit; }
+
+    .deck-toolbar {
+      max-inline-size: 1920px;
+      margin: 0 auto 28px;
+      padding: 16px 22px;
+      background: var(--card);
+      border: 1px solid var(--line-strong);
+      border-radius: 8px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+
+    .toolbar-actions {
+      display: flex;
+      gap: 12px;
+      align-items: center;
+      flex-wrap: wrap;
+    }
+
+    .tool-btn {
+      display: inline-flex;
+      align-items: center;
+      min-block-size: 40px;
+      padding: 0 16px;
+      border-radius: 4px;
+      border: 1px solid var(--line-strong);
+      background: var(--paper);
+      color: var(--ink);
+      font-family: var(--font-mono);
+      font-size: 0.82rem;
+      font-weight: 600;
+      text-decoration: none;
+      cursor: pointer;
+    }
+
+    .tool-btn--primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fffdf8;
+    }
+
+    .deck-stack {
+      display: grid;
+      gap: 36px;
+      justify-items: center;
+    }
+
+    .slide-scroll {
+      max-inline-size: 100%;
+      overflow-x: auto;
+    }
+
+    .deck-slide {
+      width: 1920px;
+      height: 1080px;
+      position: relative;
+      overflow: hidden;
+      background: var(--paper);
+      color: var(--ink);
+      border: 1px solid var(--line-strong);
+      display: grid;
+      grid-template-rows: auto 1fr auto;
+      padding: 54px 72px 44px;
+      flex-shrink: 0;
+    }
+
+    .slide-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding-bottom: 18px;
+      border-bottom: 2px solid var(--line-strong);
+      font-family: var(--font-mono);
+      font-size: 16px;
+      letter-spacing: 0.09em;
+      text-transform: uppercase;
+      color: var(--accent);
+    }
+
+    .slide-folio {
+      color: var(--ink-muted);
+      font-weight: 600;
+    }
+
+    .slide-main {
+      padding-block: 30px 24px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 24px;
+      min-height: 0;
+    }
+
+    .slide-h1 {
+      font-family: var(--font-display);
+      font-weight: 500;
+      font-size: 58px;
+      line-height: 1.06;
+      letter-spacing: -0.02em;
+      margin: 0 0 10px;
+      color: var(--ink);
+    }
+
+    .slide-h1 em {
+      font-style: italic;
+      color: var(--accent);
+    }
+
+    .slide-lead {
+      font-size: 22px;
+      line-height: 1.45;
+      color: var(--ink-secondary);
+      margin: 0;
+      max-inline-size: 76ch;
+    }
+
+    .rag-pill {
+      display: inline-flex;
+      align-items: center;
+      padding: 6px 16px;
+      border-radius: 4px;
+      font-family: var(--font-mono);
+      font-size: 15px;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      border: 1.5px solid transparent;
+      white-space: nowrap;
+    }
+
+    .rag-pill--healthy {
+      background: var(--teal-soft);
+      border-color: var(--teal);
+      color: var(--teal);
+    }
+
+    .rag-pill--watch {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+
+    .rag-pill--alert {
+      background: var(--copper-soft);
+      border-color: var(--copper);
+      color: var(--copper);
+    }
+
+    .kpi-row-4 {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 22px;
+    }
+
+    .board-card {
+      background: var(--card);
+      border: 1px solid var(--line-strong);
+      border-radius: 8px;
+      padding: 26px 28px;
+    }
+
+    .board-kicker {
+      font-family: var(--font-mono);
+      font-size: 14px;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--accent);
+      margin: 0 0 10px;
+    }
+
+    .board-val {
+      font-family: var(--font-mono);
+      font-size: 46px;
+      font-weight: 700;
+      line-height: 1.08;
+      margin: 0 0 8px;
+      color: var(--ink);
+    }
+
+    .board-sub {
+      font-size: 17px;
+      line-height: 1.42;
+      color: var(--ink-secondary);
+      margin: 0;
+    }
+
+    .deck-table {
+      width: 100%;
+      border-collapse: collapse;
+      background: var(--card);
+      border: 1px solid var(--line-strong);
+      border-radius: 8px;
+      overflow: hidden;
+      font-size: 18px;
+    }
+
+    .deck-table th,
+    .deck-table td {
+      padding: 15px 18px;
+      text-align: left;
+      border-bottom: 1px solid var(--line);
+      vertical-align: middle;
+    }
+
+    .deck-table th {
+      font-family: var(--font-mono);
+      font-size: 14px;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--ink-muted);
+      background: var(--inset);
+    }
+
+    .deck-table tr:last-child td { border-bottom: none; }
+
+    .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+
+    .radar-grid-6 {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 20px;
+    }
+
+    .roi-split {
+      display: grid;
+      grid-template-columns: minmax(0, 0.92fr) minmax(0, 1.08fr);
+      gap: 28px;
+      align-items: stretch;
+    }
+
+    .roi-grid-2x2 {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 18px;
+    }
+
+    .era-bar-row {
+      display: grid;
+      grid-template-columns: 230px minmax(0, 1fr) 110px;
+      align-items: center;
+      gap: 16px;
+      font-size: 17px;
+    }
+
+    .era-track {
+      height: 18px;
+      background: var(--inset);
+      border-radius: 4px;
+      overflow: hidden;
+      border: 1px solid var(--line);
+    }
+
+    .era-fill {
+      height: 100%;
+      background: var(--accent);
+    }
+
+    .slide-footer {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding-top: 16px;
+      border-top: 1px solid var(--line-strong);
+      font-family: var(--font-mono);
+      font-size: 15px;
+      color: var(--ink-muted);
+    }
+
+    .deck-brand-link {
+      color: var(--accent);
+      text-decoration: underline;
+      text-underline-offset: 3px;
+      font-weight: 700;
+    }
+
+    /* Native 16:9 Boardroom PDF Print Mode (?mode=slideshow) */
+    html.slideshow-mode,
+    html.slideshow-mode body {
+      margin: 0;
+      padding: 0;
+      background: var(--paper);
+      width: 1920px;
+    }
+
+    html.slideshow-mode .deck-toolbar {
+      display: none !important;
+    }
+
+    html.slideshow-mode .deck-stack {
+      display: block;
+      gap: 0;
+    }
+
+    html.slideshow-mode .slide-scroll {
+      overflow: visible;
+      margin: 0;
+      padding: 0;
+      break-after: page;
+      page-break-after: always;
+    }
+
+    html.slideshow-mode .slide-scroll:last-child {
+      break-after: auto;
+      page-break-after: auto;
+    }
+
+    html.slideshow-mode .deck-slide {
+      border: none;
+    }
+
+    @media print {
+      body { margin: 0; padding: 0; background: var(--paper); }
+      .deck-toolbar { display: none !important; }
+      .deck-stack { display: block; }
+      .slide-scroll { overflow: visible; break-after: page; page-break-after: always; }
+      .slide-scroll:last-child { break-after: auto; page-break-after: auto; }
+      .deck-slide { border: none; }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        animation-duration: 0.01ms !important;
+        transition-duration: 0.01ms !important;
+      }
+    }
+  </style>
+  __THEME_CSS__
+</head>
+<body>
+  <header class="deck-toolbar">
+    <div>
+      <strong style="font-family:var(--font-display);font-size:1.35rem;font-weight:500">PaceMaker Corporate Boardroom Deck (16:9 · 1920×1080)</strong>
+      <div class="mono" style="font-size:0.8rem;color:var(--ink-muted);margin-top:4px">5 Executive Slides · @page 1920×1080 · Print-ready via ?mode=slideshow for corporate-deck.pdf</div>
+    </div>
+    <div class="toolbar-actions">
+      <a class="tool-btn" href="index.html">← Corporate QBR Report</a>
+      <a class="tool-btn" href="?mode=slideshow">Slideshow PDF View</a>
+      <button class="tool-btn tool-btn--primary" type="button" id="print-deck-btn">Print / Save 16:9 PDF</button>
+    </div>
+  </header>
+
+  <main class="deck-stack" id="deck-mount"></main>
+
+  <script type="application/json" id="telemetry-data">__TELEMETRY_JSON__</script>
+  <script>
+    (() => {
+      'use strict';
+
+      const params = new URLSearchParams(window.location.search);
+      if (params.get('mode') === 'slideshow') {
+        document.documentElement.classList.add('slideshow-mode');
+      }
+
+      const printBtn = document.getElementById('print-deck-btn');
+      if (printBtn) {
+        printBtn.addEventListener('click', () => window.print());
+      }
+
+      const DATA = JSON.parse(document.getElementById('telemetry-data').textContent || '{}');
+      const l3 = DATA.layers?.solo_and_agent_deduped || {};
+      const live = DATA.layers?.solo_ownership_split?.owned_live_codebase_snapshot || {};
+      const inf = DATA.inflection || {};
+      const post = inf.post_window || {};
+      const radar = DATA.quality_radar || {};
+      const pc = DATA.period_comparison || {};
+      const corp = DATA.corporate_kpi || {};
+      const roi = corp.tool_roi_summary || {};
+      const liveCx = DATA.complexity_vector?.code_structural_live || {};
+      const commitCx = DATA.complexity_vector?.commit_structural_post || DATA.complexity_vector?.commit_structural_overall || {};
+      const pulse = DATA.crew_pulse || {};
+
+      const windowLabel = DATA.meta?.window_label || corp.window_label || 'All-Time';
+      const dateRange = `${DATA.meta?.date_range?.start || ''} → ${DATA.meta?.date_range?.end || ''}`;
+      const showBranding = DATA.meta?.branding !== false;
+      const brandingLabel = DATA.meta?.branding_label || '';
+      const maestroUrl = DATA.meta?.maestro_url || null;
+
+      const esc = (s) =>
+        String(s ?? '')
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;');
+      const fmtInt = (n) => new Intl.NumberFormat('en-US').format(Math.round(Number(n) || 0));
+      const fmtCompact = (n) => {
+        const v = Math.abs(Number(n) || 0);
+        if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(2)}M`;
+        if (v >= 1_000) return `${(v / 1_000).toFixed(1)}k`;
+        return String(Math.round(v));
+      };
+
+      const ragClass = (st) => {
+        const s = String(st || '').toLowerCase();
+        if (s === 'alert' || s === 'high' || s === 'speed_at_quality_cost') return 'rag-pill--alert';
+        if (s === 'watch' || s === 'medium' || s === 'baseline_only' || s === 'neutral') return 'rag-pill--watch';
+        return 'rag-pill--healthy';
+      };
+
+      const maestroHost = maestroUrl
+        ? (() => { try { return new URL(maestroUrl).host; } catch { return ''; } })()
+        : '';
+
+      const footerBrand = showBranding && brandingLabel
+        ? (maestroUrl && maestroHost
+          ? `<span style="color:var(--accent);font-weight:700">${esc(brandingLabel)} · <a class="deck-brand-link" href="${esc(maestroUrl)}" target="_blank" rel="noopener noreferrer">${esc(maestroHost)}</a></span>`
+          : `<span style="color:var(--accent);font-weight:700">${esc(brandingLabel)}</span>`)
+        : '<span></span>';
+
+      const slideFooter = (leftNote) => `
+        <footer class="slide-footer">
+          <span>${esc(leftNote)}</span>
+          ${footerBrand}
+        </footer>
+      `;
+
+      const overallStatus = corp.overall_status || radar.overall_status || 'HEALTHY';
+      const paceRow = (corp.scorecard_rows || []).find((r) => r.id === 'delivery_pace') || {};
+      const scorecardRows = Array.isArray(corp.scorecard_rows) ? corp.scorecard_rows : [];
+      const radarOrder = [
+        'test_coverage_trend',
+        'diff_bloat_signal',
+        'vertical_slice_rate',
+        'revert_rate_signal',
+        'complexity_health',
+        'harness_roi_verdict',
+      ];
+      const radarSignals = radarOrder.map((k) => radar.signals?.[k]).filter(Boolean);
+      const register = Array.isArray(corp.risk_and_debt_register) ? corp.risk_and_debt_register : [];
+      const eras = Array.isArray(DATA.eras) ? DATA.eras : [];
+      const maxEraMult = Math.max(1, ...eras.map((e) => Number(e.multiplier_vs_baseline || 1)));
+      const handoffs = Array.isArray(pulse.recommended_handoffs) ? pulse.recommended_handoffs : [];
+
+      const mount = document.getElementById('deck-mount');
+      mount.innerHTML = `
+        <!-- SLIDE 1: EXECUTIVE SUMMARY & RAG STATUS -->
+        <div class="slide-scroll">
+          <section class="deck-slide export-plate" data-export-name="corporate-slide-01-summary" data-width="1920" data-height="1080">
+            <header class="slide-top">
+              <span>Corporate Engineering QBR · ${esc(windowLabel)}</span>
+              <span class="slide-folio">01 / 05 · Executive Summary</span>
+            </header>
+
+            <div class="slide-main">
+              <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:32px">
+                <div>
+                  <h1 class="slide-h1">${esc(windowLabel)} Engineering <em>Delivery &amp; Health</em></h1>
+                  <p class="slide-lead">${esc(roi.narrative || `Verified engineering delivery across ${fmtInt(l3.commits)} commits and ${fmtInt(l3.active_days)} active day(s) with deterministic quality guardrails.`)}</p>
+                </div>
+                <div style="text-align:right;flex-shrink:0">
+                  <div class="mono" style="font-size:13px;letter-spacing:0.08em;text-transform:uppercase;color:var(--ink-muted);margin-bottom:8px">Overall QBR RAG</div>
+                  <span class="rag-pill ${ragClass(overallStatus)}" style="font-size:20px;padding:10px 22px">${esc(overallStatus)}</span>
+                </div>
+              </div>
+
+              <div class="kpi-row-4">
+                <article class="board-card">
+                  <p class="board-kicker">Delivery Pace</p>
+                  <p class="board-val" style="color:var(--accent)">${esc(paceRow.current || `${Number(post.commits_per_active_day || 0).toFixed(1)}/day`)}</p>
+                  <p class="board-sub">${esc(paceRow.delta || '1.0× baseline')} · ${esc(corp.period_label || 'Period')}</p>
+                </article>
+                <article class="board-card">
+                  <p class="board-kicker">Verified Output</p>
+                  <p class="board-val">${esc(fmtInt(l3.commits))}</p>
+                  <p class="board-sub">${esc(fmtCompact(live.programming_code_lines))} surviving strict source LOC</p>
+                </article>
+                <article class="board-card">
+                  <p class="board-kicker">Test-Touching Share</p>
+                  <p class="board-val" style="color:var(--teal)">${Number(post.test_touching_pct || 0).toFixed(1)}%</p>
+                  <p class="board-sub">${Number(commitCx.vertical_slice_pct || 0).toFixed(1)}% vertical slices · ${Number(post.revert_rate_pct || 0).toFixed(2)}% reverts</p>
+                </article>
+                <article class="board-card">
+                  <p class="board-kicker">Quality &amp; Debt Alerts</p>
+                  <p class="board-val" style="color:${(radar.alerts_count || 0) > 0 ? 'var(--copper)' : 'var(--teal)'}">${esc(radar.alerts_count ?? 0)} Alerts</p>
+                  <p class="board-sub">${esc(register.length)} debt register item(s) · ${esc(DATA.meta?.scope_profile || 'portfolio')}</p>
+                </article>
+              </div>
+
+              <div class="board-card" style="background:var(--paper-alt);display:flex;justify-content:space-between;align-items:center;gap:24px">
+                <div>
+                  <p class="board-kicker" style="margin-bottom:6px">Governance &amp; Telemetry Integrity</p>
+                  <p class="board-sub" style="color:var(--ink);font-size:19px">4-layer SHA-deduplicated audit (${esc(dateRange)}) · Scope: ${esc(DATA.meta?.scope_profile || 'portfolio')} · Author mode: ${esc(DATA.meta?.author_mode || 'solo')} · ${esc(DATA.meta?.privacy_policy?.private_repos_redacted ?? 0)} private repo(s) redacted fail-closed.</p>
+                </div>
+                <span class="rag-pill ${ragClass(roi.verdict)}">${esc(roi.label || 'Verified')}</span>
+              </div>
+            </div>
+
+            ${slideFooter(`QBR Period: ${windowLabel} (${dateRange}) · Privacy-Closed Audit`)}
+          </section>
+        </div>
+
+        <!-- SLIDE 2: PERIOD-OVER-PERIOD KPI SCORECARD -->
+        <div class="slide-scroll">
+          <section class="deck-slide export-plate" data-export-name="corporate-slide-02-scorecard" data-width="1920" data-height="1080">
+            <header class="slide-top">
+              <span>Period-over-Period KPI Scorecard · ${esc(corp.period_label || pc.period_label || 'Comparison')}</span>
+              <span class="slide-folio">02 / 05 · KPI Scorecard</span>
+            </header>
+
+            <div class="slide-main">
+              <div style="display:flex;justify-content:space-between;align-items:flex-end;gap:24px">
+                <div>
+                  <h1 class="slide-h1">Engineering <em>KPI Scorecard</em> (${esc(windowLabel)})</h1>
+                  <p class="slide-lead">${pc.has_comparison
+                    ? `Apples-to-apples comparison: ${esc(pc.current_window?.since || '')}..${esc(pc.current_window?.until || '')} vs. prior ${esc(pc.prior_window?.since || '')}..${esc(pc.prior_window?.until || '')}.`
+                    : 'Anchored to deterministic self-baseline and live HEAD complexity guardrails.'}</p>
+                </div>
+                <span class="rag-pill ${ragClass(overallStatus)}">Overall: ${esc(overallStatus)}</span>
+              </div>
+
+              <table class="deck-table">
+                <thead>
+                  <tr>
+                    <th style="width:19%">KPI</th>
+                    <th style="width:15%">Current</th>
+                    <th style="width:14%">Prior</th>
+                    <th style="width:13%">Delta</th>
+                    <th style="width:10%">RAG</th>
+                    <th style="width:29%">Executive Interpretation</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${scorecardRows.map((r) => `
+                    <tr>
+                      <td><strong>${esc(r.kpi)}</strong></td>
+                      <td class="mono">${esc(r.current)}</td>
+                      <td class="mono" style="color:var(--ink-secondary)">${esc(r.prior)}</td>
+                      <td class="mono" style="color:var(--accent);font-weight:700">${esc(r.delta)}</td>
+                      <td><span class="rag-pill ${ragClass(r.status)}" style="font-size:13px;padding:4px 10px">${esc(r.status)}</span></td>
+                      <td style="font-size:16px;color:var(--ink-secondary)">${esc(r.interpretation)}</td>
+                    </tr>
+                  `).join('')}
+                </tbody>
+              </table>
+            </div>
+
+            ${slideFooter(`7 Core Engineering KPIs · Denominator-Honest ${corp.period_label || 'Baseline'} Comparison`)}
+          </section>
+        </div>
+
+        <!-- SLIDE 3: QUALITY & COMPLEXITY RADAR -->
+        <div class="slide-scroll">
+          <section class="deck-slide export-plate" data-export-name="corporate-slide-03-radar" data-width="1920" data-height="1080">
+            <header class="slide-top">
+              <span>Crew Ops · Quality &amp; Complexity Radar</span>
+              <span class="slide-folio">03 / 05 · Quality Guardrails</span>
+            </header>
+
+            <div class="slide-main">
+              <div style="display:flex;justify-content:space-between;align-items:flex-end;gap:24px">
+                <div>
+                  <h1 class="slide-h1">Quality &amp; <em>Complexity</em> Guardrails</h1>
+                  <p class="slide-lead">Six continuous telemetry signals detecting test regression, mega-diff bloat, vertical-slice erosion, rollback spikes, and structural nesting drift.</p>
+                </div>
+                <span class="rag-pill ${ragClass(radar.overall_status)}">Radar: ${esc(radar.overall_status || 'HEALTHY')} (${esc(radar.alerts_count ?? 0)} Alerts)</span>
+              </div>
+
+              <div class="radar-grid-6">
+                ${radarSignals.map((sig) => `
+                  <article class="board-card" style="display:flex;flex-direction:column;justify-content:space-between;gap:14px">
+                    <div style="display:flex;justify-content:space-between;align-items:center;gap:10px">
+                      <p class="board-kicker" style="margin:0">${esc(sig.label)}</p>
+                      <span class="rag-pill ${ragClass(sig.status)}" style="font-size:13px;padding:4px 10px">${esc(sig.status)}</span>
+                    </div>
+                    <p class="board-sub" style="font-size:18px;color:var(--ink)">${esc(sig.summary)}</p>
+                  </article>
+                `).join('')}
+              </div>
+
+              <div class="kpi-row-4">
+                <div class="board-card" style="padding:18px 22px;background:var(--paper-alt)">
+                  <p class="board-kicker" style="margin-bottom:4px">Avg Function Size</p>
+                  <div class="mono" style="font-size:28px;font-weight:700">${Number(liveCx.avg_lines_per_function || 0).toFixed(1)} LOC</div>
+                </div>
+                <div class="board-card" style="padding:18px 22px;background:var(--paper-alt)">
+                  <p class="board-kicker" style="margin-bottom:4px">Deep Nesting (&gt;=16sp)</p>
+                  <div class="mono" style="font-size:28px;font-weight:700">${Number(liveCx.deep_nesting_rate_pct || 0).toFixed(2)}%</div>
+                </div>
+                <div class="board-card" style="padding:18px 22px;background:var(--paper-alt)">
+                  <p class="board-kicker" style="margin-bottom:4px">Decision Density</p>
+                  <div class="mono" style="font-size:28px;font-weight:700">${Number(liveCx.decision_density_per_kloc || 0).toFixed(1)} / kLOC</div>
+                </div>
+                <div class="board-card" style="padding:18px 22px;background:var(--paper-alt)">
+                  <p class="board-kicker" style="margin-bottom:4px">Vertical Slice Rate</p>
+                  <div class="mono" style="font-size:28px;font-weight:700;color:var(--teal)">${Number(commitCx.vertical_slice_pct || 0).toFixed(1)}%</div>
+                </div>
+              </div>
+            </div>
+
+            ${slideFooter('Deterministic commit + live HEAD complexity scan · Zero manual self-reporting')}
+          </section>
+        </div>
+
+        <!-- SLIDE 4: AI TOOL & WORKFLOW ROI -->
+        <div class="slide-scroll">
+          <section class="deck-slide export-plate" data-export-name="corporate-slide-04-roi" data-width="1920" data-height="1080">
+            <header class="slide-top">
+              <span>AI Tool &amp; Workflow Leverage Assessment</span>
+              <span class="slide-folio">04 / 05 · Tool &amp; Workflow ROI</span>
+            </header>
+
+            <div class="slide-main">
+              <div style="display:flex;justify-content:space-between;align-items:flex-end;gap:24px">
+                <div>
+                  <h1 class="slide-h1">AI Tool &amp; <em>Workflow ROI</em> Verdict</h1>
+                  <p class="slide-lead">${esc(roi.narrative || 'Empirical assessment of automation velocity lift paired against verification and stability guardrails.')}</p>
+                </div>
+                <span class="rag-pill ${ragClass(roi.verdict)}" style="font-size:18px;padding:8px 18px">${esc(roi.label || roi.verdict || 'Recorded')}</span>
+              </div>
+
+              <div class="roi-split">
+                <div class="roi-grid-2x2">
+                  <article class="board-card">
+                    <p class="board-kicker">Velocity Multiplier</p>
+                    <p class="board-val" style="color:var(--accent)">${Number(roi.velocity_multiplier || 1).toFixed(2)}×</p>
+                    <p class="board-sub">Post-inflection active-day pace vs. 1.0× self-baseline</p>
+                  </article>
+                  <article class="board-card">
+                    <p class="board-kicker">Period Pace Ratio</p>
+                    <p class="board-val">${roi.period_pace_ratio != null ? `${Number(roi.period_pace_ratio).toFixed(2)}×` : 'N/A'}</p>
+                    <p class="board-sub">${esc(corp.period_label || 'Intra-Window')} active-day ratio</p>
+                  </article>
+                  <article class="board-card">
+                    <p class="board-kicker">AI Co-Authored (LB)</p>
+                    <p class="board-val" style="color:var(--teal)">${Number(roi.ai_co_authored_pct || 0).toFixed(1)}%</p>
+                    <p class="board-sub">Verified lower bound from explicit git trailers</p>
+                  </article>
+                  <article class="board-card">
+                    <p class="board-kicker">Orchestration / Flywheel</p>
+                    <p class="board-val">${Number(roi.orchestration_pct || 0).toFixed(1)}%</p>
+                    <p class="board-sub">Flywheel ratio: ${DATA.flywheel?.post_harness_commits > 0 ? `${Number(DATA.flywheel.downstream_per_harness_ratio || 0).toFixed(1)}:1` : 'N/A'}</p>
+                  </article>
+                </div>
+
+                <article class="board-card" style="display:flex;flex-direction:column;justify-content:space-between;gap:20px">
+                  <div>
+                    <p class="board-kicker">Era Velocity Trajectory (Anchored to 1.0×)</p>
+                    <div style="display:grid;gap:14px;margin-top:14px">
+                      ${(eras.length > 0 ? eras : [{ name: 'Baseline Engineering', multiplier_vs_baseline: 1.0 }]).slice(0, 5).map((era) => {
+                        const mult = Number(era.multiplier_vs_baseline || 1);
+                        const w = Math.max(6, Math.min(100, Math.round((mult / maxEraMult) * 100)));
+                        return `
+                          <div class="era-bar-row">
+                            <span style="font-weight:600">${esc(era.name)}</span>
+                            <div class="era-track"><div class="era-fill" style="width:${w}%"></div></div>
+                            <strong class="mono" style="text-align:right;color:var(--accent)">${mult.toFixed(2)}×</strong>
+                          </div>
+                        `;
+                      }).join('')}
+                    </div>
+                  </div>
+                  <div style="padding:18px 20px;border-radius:6px;background:${(roi.warning_flags || []).length > 0 ? 'var(--copper-soft)' : 'var(--teal-soft)'};border:1px solid ${(roi.warning_flags || []).length > 0 ? 'var(--copper)' : 'var(--teal)'}">
+                    <div class="mono" style="font-size:14px;font-weight:700;text-transform:uppercase;color:${(roi.warning_flags || []).length > 0 ? 'var(--copper)' : 'var(--teal)'}">
+                      ${(roi.warning_flags || []).length > 0 ? `Guardrail Warnings (${roi.warning_flags.length})` : 'Quality Guardrails Preserved'}
+                    </div>
+                    <p style="margin:6px 0 0;font-size:17px;color:var(--ink)">
+                      ${(roi.warning_flags || []).length > 0
+                        ? esc(roi.warning_flags.join(' '))
+                        : 'Velocity improvements landed without tripping test-coverage, diff-bloat, revert-rate, or structural complexity thresholds.'}
+                    </p>
+                  </div>
+                </article>
+              </div>
+            </div>
+
+            ${slideFooter('Empirical Tool ROI · Explicitly separates verified lower-bound AI share from seat counts')}
+          </section>
+        </div>
+
+        <!-- SLIDE 5: RISK & TECHNICAL DEBT REGISTER -->
+        <div class="slide-scroll">
+          <section class="deck-slide export-plate" data-export-name="corporate-slide-05-risk" data-width="1920" data-height="1080">
+            <header class="slide-top">
+              <span>Actionable Governance · Risk &amp; Technical Debt Register</span>
+              <span class="slide-folio">05 / 05 · Risk &amp; Next Actions</span>
+            </header>
+
+            <div class="slide-main">
+              <div style="display:flex;justify-content:space-between;align-items:flex-end;gap:24px">
+                <div>
+                  <h1 class="slide-h1">Risk &amp; <em>Technical Debt</em> Register</h1>
+                  <p class="slide-lead">Prioritized maintainability, CI automation, and quality guardrail findings surfaced directly from repository history and live HEAD code scans.</p>
+                </div>
+                <span class="rag-pill ${register.some((r) => r.severity === 'HIGH') ? 'rag-pill--alert' : (register.length > 0 ? 'rag-pill--watch' : 'rag-pill--healthy')}">${esc(register.length)} Active Item(s)</span>
+              </div>
+
+              ${register.length === 0
+                ? `<div class="board-card" style="background:var(--teal-soft);border-color:var(--teal);padding:36px">
+                     <p class="board-kicker" style="color:var(--teal)">Clean Bill of Health</p>
+                     <h2 style="margin:0 0 10px;font-family:var(--font-display);font-size:36px;font-weight:500">Zero Critical Debt or Quality Regressions Flagged</h2>
+                     <p class="board-sub" style="font-size:20px;color:var(--ink)">No oversized production modules (&gt;800 LOC), missing CI workflows, doc-to-code sprawl ratios, or radar alerts tripped during ${esc(windowLabel)}.</p>
+                   </div>`
+                : `<table class="deck-table">
+                     <thead>
+                       <tr>
+                         <th style="width:10%">Severity</th>
+                         <th style="width:18%">Category</th>
+                         <th style="width:20%">Target</th>
+                         <th style="width:26%">Finding</th>
+                         <th style="width:26%">Recommended Action</th>
+                       </tr>
+                     </thead>
+                     <tbody>
+                       ${register.slice(0, 6).map((item) => `
+                         <tr>
+                           <td><span class="rag-pill ${ragClass(item.severity)}" style="font-size:13px;padding:4px 10px">${esc(item.severity)}</span></td>
+                           <td style="font-weight:600;font-size:16px">${esc(item.category)}</td>
+                           <td class="mono" style="font-size:15px">${esc(item.target)}</td>
+                           <td style="font-size:16px;color:var(--ink-secondary)">${esc(item.finding)}</td>
+                           <td style="font-size:16px;color:var(--ink)">${esc(item.recommended_action)}</td>
+                         </tr>
+                       `).join('')}
+                     </tbody>
+                   </table>`}
+
+              <div class="board-card" style="background:var(--paper-alt);padding:20px 26px">
+                <p class="board-kicker" style="margin-bottom:8px">Recommended Next-Cycle Routing</p>
+                <div style="display:flex;flex-wrap:wrap;gap:14px">
+                  ${(handoffs.length > 0 ? handoffs.slice(0, 4) : [{ persona: 'Engineering Leadership', reason: 'Maintain current verification & vertical-slice cadence.' }]).map((h) => `
+                    <div style="flex:1 1 360px;background:var(--card);border:1px solid var(--line);border-radius:6px;padding:12px 16px">
+                      <div class="mono" style="font-size:13px;font-weight:700;color:var(--accent)">${esc(h.persona)}</div>
+                      <div style="font-size:15px;color:var(--ink-secondary);margin-top:4px">${esc(h.reason)}</div>
+                    </div>
+                  `).join('')}
+                </div>
+              </div>
+            </div>
+
+            ${slideFooter(`Action Register · ${windowLabel} · Reproducible Offline Boardroom Deck`)}
+          </section>
+        </div>
+      `;
+    })();
+  </script>
+</body>
+</html>

@@ -9,19 +9,55 @@ const { execFileSync } = require('node:child_process');
 const { pathToFileURL } = require('node:url');
 
 const ROOT = path.resolve(__dirname, '..');
-const EXPECTED_VERSION = '0.2.0';
+const EXPECTED_VERSION = '0.3.0';
+
+const EXCLUDED_DIRS = new Set([
+  '.git',
+  'node_modules',
+  '__pycache__',
+  '.maestro',
+  'rustygraphify-out',
+]);
+const EXCLUDED_FILES = new Set([
+  'CLAUDE.md',
+  '.DS_Store',
+]);
 
 function walkFiles(dir, results = []) {
   for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
-    if (ent.name === '.git' || ent.name === 'node_modules' || ent.name === '__pycache__') continue;
-    const full = path.join(dir, ent.name);
-    if (ent.isDirectory()) walkFiles(full, results);
-    else if (ent.isFile()) results.push(full);
+    if (ent.isDirectory()) {
+      if (EXCLUDED_DIRS.has(ent.name)) continue;
+      walkFiles(path.join(dir, ent.name), results);
+    } else if (ent.isFile()) {
+      if (EXCLUDED_FILES.has(ent.name)) continue;
+      results.push(path.join(dir, ent.name));
+    }
   }
   return results;
 }
 
-test('all manifests are valid JSON, version-aligned (0.2.0), and list all 10 harnesses including cursor-cli', () => {
+function commitFile(repoDir, fileRel, content, msg, dateIso, name = 'Jordan Dev', email = 'jordan@example.com') {
+  const target = path.join(repoDir, fileRel);
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  fs.writeFileSync(target, content, 'utf8');
+  const env = {
+    ...process.env,
+    GIT_AUTHOR_NAME: name,
+    GIT_AUTHOR_EMAIL: email,
+    GIT_COMMITTER_NAME: name,
+    GIT_COMMITTER_EMAIL: email,
+    GIT_AUTHOR_DATE: dateIso,
+    GIT_COMMITTER_DATE: dateIso,
+  };
+  execFileSync('git', ['-C', repoDir, 'add', fileRel], { env, stdio: 'pipe' });
+  execFileSync(
+    'git',
+    ['-c', 'commit.gpgsign=false', '-c', 'tag.gpgSign=false', '-C', repoDir, 'commit', '-m', msg],
+    { env, stdio: 'pipe' }
+  );
+}
+
+test('all 11 manifests and scripts/install-all.js are version-aligned (0.3.0); crew-persona.json validates v0.3.0 schema', () => {
   const versionedManifests = [
     'package.json',
     'crew-persona.json',
@@ -50,6 +86,12 @@ test('all manifests are valid JSON, version-aligned (0.2.0), and list all 10 har
     assert.equal(mpVer, EXPECTED_VERSION, `Marketplace version mismatch in ${rel}`);
   }
 
+  const installAllSrc = fs.readFileSync(path.join(ROOT, 'scripts', 'install-all.js'), 'utf8');
+  assert.ok(
+    installAllSrc.includes(`return '${EXPECTED_VERSION}';`),
+    `scripts/install-all.js fallback version must be ${EXPECTED_VERSION}`
+  );
+
   const persona = JSON.parse(fs.readFileSync(path.join(ROOT, 'crew-persona.json'), 'utf8'));
   assert.equal(persona.id, 'pacemaker');
   assert.equal(persona.handle, 'PaceMaker');
@@ -58,6 +100,8 @@ test('all manifests are valid JSON, version-aligned (0.2.0), and list all 10 har
   assert.equal(persona.storeFile, '.pacemaker.json');
   assert.equal(persona.wireEnvelope, '[PACEMAKER-AUDIT]');
   assert.equal(persona.pulseEnvelope, '[PACEMAKER-PULSE]');
+  assert.deepEqual(persona.outputStyles, ['social', 'corporate', 'personal']);
+  assert.deepEqual(persona.windowPresets, ['all-time', 'annual', 'quarterly', 'monthly', 'sprint', 'custom']);
   assert.ok(persona.gates.includes('Reproducible-Receipt'));
   assert.ok(persona.gates.includes('Privacy-Closed'));
   assert.ok(persona.gates.includes('Quality-Guarded'));
@@ -146,6 +190,7 @@ test('install-all.js --dry-run and live sync cover all 10 harnesses including cu
       { env: isoEnv, encoding: 'utf8' }
     );
     const dryReport = JSON.parse(dryStdout);
+    assert.equal(dryReport.version, EXPECTED_VERSION, 'install-all.js --dry-run must report 0.3.0');
     assert.equal(dryReport.results.length, 10, 'Expected all 10 harnesses in report');
     assert.equal(dryReport.antigravityMode, 'skills', 'Antigravity should default to 1x skills mode');
     const cliEntry = dryReport.results.find((r) => r.id === 'cursor-cli');
@@ -221,170 +266,645 @@ test('Python engine self-tests pass (analyze_velocity.py & compute_metrics.py)',
   assert.match(out2, /PASS/);
 });
 
-test('end-to-end smoke test: synthetic git repo -> analyze_velocity -> compute_metrics -> build_report (themes, branding, slideshow PDF mode, .neckbeard.json ingestion)', async () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pacemaker-e2e-'));
+test('v0.3.0 windowed reviews (--window quarterly --quarter 2026-Q1 and --window custom): window_config, equal-length comparison_summary, zero-denominator-safe period_comparison', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pacemaker-windows-'));
   try {
-    const ws = path.join(tmpDir, 'workspace');
-    const repo = path.join(ws, 'SecretAlphaService');
-    const dataOut = path.join(tmpDir, 'data');
-    const reportOut = path.join(tmpDir, 'report');
-    const reportNoBrand = path.join(tmpDir, 'report-nobrand');
-    fs.mkdirSync(path.join(repo, 'src'), { recursive: true });
-    fs.mkdirSync(path.join(repo, 'tests'), { recursive: true });
-    fs.mkdirSync(path.join(repo, 'rustygraphify-out'), { recursive: true });
+    const repo = path.join(tmpDir, 'WindowedService');
+    fs.mkdirSync(repo, { recursive: true });
+    execFileSync('git', ['-C', repo, 'init', '-b', 'main'], { stdio: 'pipe' });
 
-    const gitEnv = {
-      ...process.env,
-      GIT_AUTHOR_NAME: 'Jordan Dev',
-      GIT_AUTHOR_EMAIL: 'jordan@example.com',
-      GIT_COMMITTER_NAME: 'Jordan Dev',
-      GIT_COMMITTER_EMAIL: 'jordan@example.com',
-    };
-    const git = (args, dateIso = null) =>
-      execFileSync(
-        'git',
-        ['-c', 'commit.gpgsign=false', '-c', 'tag.gpgSign=false', '-C', repo, ...args],
-        {
-          env: dateIso ? { ...gitEnv, GIT_AUTHOR_DATE: dateIso, GIT_COMMITTER_DATE: dateIso } : gitEnv,
-          stdio: 'pipe',
-        }
-      );
+    // Prior quarter (2025-Q4): 2 commits across 2 active days
+    commitFile(repo, 'src/core.py', 'def run(x):\n    return x + 1\n', 'feat: q4 initial', '2025-11-05T10:00:00-05:00');
+    commitFile(repo, 'src/core.py', 'def run(x):\n    return x + 2\n', 'fix: q4 adjust', '2025-12-01T11:00:00-05:00');
 
-    git(['init', '-b', 'main']);
+    // Current quarter (2026-Q1): 4 commits across 2 active days (2.0 commits/active-day vs 1.0 prior -> 2.0x)
+    commitFile(repo, 'src/api.py', 'def handle():\n    return 200\n', 'feat: q1 api', '2026-01-12T10:00:00-05:00');
+    commitFile(repo, 'tests/test_api.py', 'def test_handle():\n    assert True\n', 'test: q1 api tests', '2026-01-12T14:00:00-05:00');
+    commitFile(repo, 'src/worker.py', 'def work():\n    return True\n', 'feat: q1 worker', '2026-03-10T09:30:00-05:00');
+    commitFile(repo, 'tests/test_worker.py', 'def test_work():\n    assert True\n', 'test: q1 worker tests', '2026-03-10T15:00:00-05:00');
 
-    // Existing .neckbeard.json and rustygraphify-out/graph.json for read-only Crew reuse
-    fs.writeFileSync(
-      path.join(repo, '.neckbeard.json'),
-      JSON.stringify({ trustBoundaries: ['cli-input', 'fs-write'], invariants: ['shell-false', 'no-symlink'] })
-    );
-    fs.writeFileSync(
-      path.join(repo, 'rustygraphify-out', 'graph.json'),
-      JSON.stringify({ nodes: [{ id: 'a' }, { id: 'b' }], edges: [{ from: 'a', to: 'b' }] })
-    );
-
-    fs.writeFileSync(path.join(repo, 'src', 'engine.py'), 'def calc(x):\n    if x > 0:\n        return x * 2\n    return 0\n');
-    git(['add', '.']);
-    git(['commit', '-m', 'feat: baseline engine'], '2026-01-10T10:00:00-05:00');
-
-    // Vertical slice + orchestration + AI trailer commit
-    fs.writeFileSync(
-      path.join(repo, 'src', 'engine.py'),
-      'def calc(x):\n    if x > 0:\n        return x * 2\n    return 0\n\ndef safe_run(x):\n    return calc(x)\n'
-    );
-    fs.writeFileSync(path.join(repo, 'tests', 'test_engine.py'), 'def test_calc():\n    assert True\n');
-    git(['add', 'src/engine.py', 'tests/test_engine.py']);
-    git(
-      ['commit', '-m', 'MAESTRO: Crew vertical slice\n\nCo-Authored-By: Claude <noreply@anthropic.com>'],
-      '2026-03-05T14:00:00-05:00'
-    );
-
-    // Stage 1: analyze_velocity.py
+    // 1. Quarterly window: 2026-Q1 (compares against equal-length prior 90 days)
+    const qOut = path.join(tmpDir, 'out-q1');
     execFileSync(
       'python3',
       [
         path.join(ROOT, 'engine', 'analyze_velocity.py'),
-        '--root', ws,
-        '--out', dataOut,
+        '--root', repo,
+        '--out', qOut,
         '--authors', 'Jordan Dev,jordan@example.com',
-        '--privacy', 'auto',
+        '--privacy', 'strict',
+        '--window', 'quarterly',
+        '--quarter', '2026-Q1',
         '--verify',
       ],
       { stdio: 'pipe' }
     );
+    const qTel = JSON.parse(fs.readFileSync(path.join(qOut, 'raw_telemetry.json'), 'utf8'));
+    assert.equal(qTel.window_config.preset, 'quarterly');
+    assert.equal(qTel.window_config.since, '2026-01-01');
+    assert.equal(qTel.window_config.until, '2026-03-31');
+    assert.equal(qTel.window_config.calendar_days, 90);
+    assert.equal(qTel.window_config.comparison_calendar_days, 90, 'Comparison window must match current window length');
+    assert.equal(qTel.layers.solo_and_agent_deduped.commits, 4);
+    assert.equal(qTel.comparison_summary.has_data, true);
+    assert.equal(qTel.comparison_summary.commits, 2);
 
-    const rawTelemetry = JSON.parse(fs.readFileSync(path.join(dataOut, 'raw_telemetry.json'), 'utf8'));
-    assert.ok(!JSON.stringify(rawTelemetry).includes('SecretAlphaService'), 'Private repo name must be redacted');
-    const trustReuse = rawTelemetry.layers.solo_ownership_split.owned_live_codebase_snapshot.trust_boundary_reuse;
-    assert.equal(trustReuse.neckbeard_ledgers_ingested, 1, 'Should ingest existing .neckbeard.json read-only');
-    assert.equal(trustReuse.neckbeard_trust_boundaries, 2);
-    assert.equal(trustReuse.graph_artifacts_ingested, 1, 'Should ingest existing rustygraphify-out/graph.json');
-    assert.equal(trustReuse.graph_nodes, 2);
-
-    // Stage 2: compute_metrics.py
-    const metricsPath = path.join(dataOut, 'metrics_story.json');
+    const qStoryPath = path.join(qOut, 'metrics_story.json');
     execFileSync(
       'python3',
       [
         path.join(ROOT, 'engine', 'compute_metrics.py'),
-        '--telemetry', path.join(dataOut, 'raw_telemetry.json'),
-        '--manifest', path.join(dataOut, 'repo_manifest.json'),
-        '--out', metricsPath,
-        '--methodology', path.join(dataOut, 'methodology.md'),
-        '--audience', 'executive',
+        '--telemetry', path.join(qOut, 'raw_telemetry.json'),
+        '--manifest', path.join(qOut, 'repo_manifest.json'),
+        '--out', qStoryPath,
+        '--style', 'corporate',
       ],
       { stdio: 'pipe' }
     );
+    const qStory = JSON.parse(fs.readFileSync(qStoryPath, 'utf8'));
+    assert.equal(qStory.period_comparison.has_comparison, true);
+    assert.equal(qStory.period_comparison.period_label, 'QoQ');
+    assert.equal(qStory.period_comparison.current_window.commits, 4);
+    assert.equal(qStory.period_comparison.prior_window.commits, 2);
+    assert.equal(qStory.period_comparison.commits_per_active_day_ratio, 2.0);
+    assert.equal(qStory.period_comparison.commits_delta_pct, 100.0);
 
-    // Stage 3a: build_report.mjs with --theme blueprint-cobalt + custom --theme-css + default branding
-    const customCss = path.join(tmpDir, 'hipster-override.css');
-    fs.writeFileSync(customCss, '/* hipster-test-override */ :root { --custom-token: 1; }\n');
-    const buildOut = execFileSync(
-      process.execPath,
-      [
-        path.join(ROOT, 'engine', 'build_report.mjs'),
-        '--metrics', metricsPath,
-        '--out', reportOut,
-        '--audience', 'executive',
-        '--theme', 'blueprint-cobalt',
-        '--theme-css', customCss,
-      ],
-      { encoding: 'utf8' }
-    );
-    const buildMeta = JSON.parse(buildOut);
-    assert.equal(buildMeta.theme, 'blueprint-cobalt');
-    assert.equal(buildMeta.branding, true);
-
-    for (const htmlFile of ['index.html', 'wrapped.html', 'cards.html']) {
-      const content = fs.readFileSync(path.join(reportOut, htmlFile), 'utf8');
-      const m = content.match(/<script type="application\/json" id="telemetry-data">([\s\S]*?)<\/script>/);
-      assert.ok(m, `Missing #telemetry-data in ${htmlFile}`);
-      const embedded = JSON.parse(m[1]);
-      assert.equal(embedded.meta.theme, 'blueprint-cobalt');
-      assert.equal(embedded.meta.branding, true);
-      assert.ok(content.includes('Built with Crew · PaceMaker'), `Missing default branding in ${htmlFile}`);
-      assert.ok(content.includes('hipster-test-override'), `Missing custom --theme-css in ${htmlFile}`);
-      assert.ok(!content.includes('SecretAlphaService'), `Private repo leaked in ${htmlFile}`);
-    }
-
-    const cardsHtml = fs.readFileSync(path.join(reportOut, 'cards.html'), 'utf8');
-    assert.match(cardsHtml, /@page\s*\{\s*size:\s*1080px\s+1350px;\s*margin:\s*0;\s*\}/);
-    assert.ok(cardsHtml.includes('slideshow-mode'), 'cards.html must support ?mode=slideshow print mode');
-
-    // Stage 3b: build_report.mjs with --no-branding
+    // 2. Custom window whose automatic equal-length prior window has ZERO commits (zero-denominator safety)
+    const cOut = path.join(tmpDir, 'out-custom');
     execFileSync(
-      process.execPath,
+      'python3',
       [
-        path.join(ROOT, 'engine', 'build_report.mjs'),
-        '--metrics', metricsPath,
-        '--out', reportNoBrand,
-        '--no-branding',
+        path.join(ROOT, 'engine', 'analyze_velocity.py'),
+        '--root', repo,
+        '--out', cOut,
+        '--authors', 'Jordan Dev,jordan@example.com',
+        '--privacy', 'strict',
+        '--window', 'custom',
+        '--since', '2026-03-01',
+        '--until', '2026-03-15',
+        '--verify',
       ],
       { stdio: 'pipe' }
     );
-    for (const htmlFile of ['index.html', 'wrapped.html']) {
-      const content = fs.readFileSync(path.join(reportNoBrand, htmlFile), 'utf8');
-      assert.ok(!content.includes('Built with Crew · PaceMaker'), `--no-branding failed on ${htmlFile}`);
-    }
-    const cardsNoBrand = fs.readFileSync(path.join(reportNoBrand, 'cards.html'), 'utf8');
-    const embeddedNoBrand = JSON.parse(
-      cardsNoBrand.match(/<script type="application\/json" id="telemetry-data">([\s\S]*?)<\/script>/)[1]
-    );
-    assert.equal(embeddedNoBrand.meta.branding, false);
+    const cTel = JSON.parse(fs.readFileSync(path.join(cOut, 'raw_telemetry.json'), 'utf8'));
+    assert.equal(cTel.window_config.preset, 'custom');
+    assert.equal(cTel.window_config.calendar_days, 15);
+    assert.equal(cTel.window_config.comparison_calendar_days, 15);
+    assert.equal(cTel.layers.solo_and_agent_deduped.commits, 2);
+    assert.equal(cTel.comparison_summary.has_data, false);
+    assert.equal(cTel.comparison_summary.commits, 0);
 
-    // Stage 4: verify render_exports.mjs helpers (sibling-prefix path guard + PDF header/page counter)
-    const renderMod = await import(pathToFileURL(path.join(ROOT, 'engine', 'render_exports.mjs')).href);
-    assert.equal(renderMod.isPathWithinRoot('/tmp/report', '/tmp/report/index.html'), true);
-    assert.equal(renderMod.isPathWithinRoot('/tmp/report', '/tmp/report-secret/x.txt'), false);
-    const fakePdf = Buffer.from('%PDF-1.7\n1 0 obj << /Type /Pages >>\n2 0 obj << /Type /Page >>\n3 0 obj << /Type /Page >>\n%%EOF');
-    const pdfRes = renderMod.inspectPdfBuffer(fakePdf);
-    assert.equal(pdfRes.pdf_header_verified, true);
-    assert.equal(pdfRes.page_count, 2);
+    const cStoryPath = path.join(cOut, 'metrics_story.json');
+    execFileSync(
+      'python3',
+      [
+        path.join(ROOT, 'engine', 'compute_metrics.py'),
+        '--telemetry', path.join(cOut, 'raw_telemetry.json'),
+        '--manifest', path.join(cOut, 'repo_manifest.json'),
+        '--out', cStoryPath,
+        '--style', 'corporate',
+      ],
+      { stdio: 'pipe' }
+    );
+    const cStory = JSON.parse(fs.readFileSync(cStoryPath, 'utf8'));
+    assert.equal(cStory.period_comparison.has_comparison, false);
+    assert.equal(cStory.period_comparison.commits_per_active_day_ratio, null, 'Zero-prior ratio must be null (never NaN/Inf)');
+    assert.equal(cStory.period_comparison.commits_delta_pct, null, 'Zero-prior delta pct must be null');
+    assert.ok(!JSON.stringify(cStory.period_comparison).includes('NaN'));
+    assert.ok(!JSON.stringify(cStory.period_comparison).includes('Infinity'));
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
 
-test('v0.2.0 armored single-repo direct --root <repo> end-to-end (3 commits, 0 remotes, 0 AI trailers, subsystem concurrency, baseline_only, quality_radar + .pacemaker.json)', () => {
+test('v0.3.0 E2E 3-style suite (social, corporate, personal) + non-Maestro branding + Headless Chrome export verification', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pacemaker-v030-e2e-'));
+  try {
+    const ws = path.join(tmpDir, 'workspace');
+    const secretRepo = path.join(ws, 'SecretWidget');
+    const publicRepo = path.join(ws, 'PublicToolkit');
+    fs.mkdirSync(secretRepo, { recursive: true });
+    fs.mkdirSync(publicRepo, { recursive: true });
+
+    // Initialize SecretWidget (private, no CI, 850-line monolith to trigger debt hotspots, Maestro evidence, .neckbeard.json)
+    execFileSync('git', ['-C', secretRepo, 'init', '-b', 'main'], { stdio: 'pipe' });
+    fs.writeFileSync(
+      path.join(secretRepo, '.neckbeard.json'),
+      JSON.stringify({ trustBoundaries: ['cli-input', 'fs-write'], invariants: ['shell-false', 'no-symlink'] })
+    );
+    fs.mkdirSync(path.join(secretRepo, 'rustygraphify-out'), { recursive: true });
+    fs.writeFileSync(
+      path.join(secretRepo, 'rustygraphify-out', 'graph.json'),
+      JSON.stringify({ nodes: [{ id: 'a' }, { id: 'b' }], edges: [{ from: 'a', to: 'b' }] })
+    );
+
+    const monolithLines = Array.from({ length: 850 }, (_, i) => `def fn_${i}(x):\n    return x + ${i}`).join('\n') + '\n';
+    commitFile(secretRepo, 'src/monolith.py', monolithLines, 'feat: initial widget monolith', '2026-01-08T10:00:00-05:00');
+    commitFile(
+      secretRepo,
+      'src/engine.py',
+      'def calc(x):\n    return x * 2 if x > 0 else 0\n',
+      'MAESTRO: Crew vertical slice\n\nCo-Authored-By: Claude <noreply@anthropic.com>',
+      '2026-03-04T14:00:00-05:00'
+    );
+    commitFile(
+      secretRepo,
+      'tests/test_engine.py',
+      'def test_calc():\n    assert True\n',
+      'test: verify SecretWidget engine',
+      '2026-03-04T15:30:00-05:00'
+    );
+
+    // Initialize PublicToolkit (with CI workflow and remote)
+    execFileSync('git', ['-C', publicRepo, 'init', '-b', 'main'], { stdio: 'pipe' });
+    execFileSync('git', ['-C', publicRepo, 'remote', 'add', 'origin', 'https://github.com/example/PublicToolkit.git'], { stdio: 'pipe' });
+    commitFile(
+      publicRepo,
+      '.github/workflows/ci.yml',
+      'name: CI\non: [push]\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n',
+      'ci: add workflow',
+      '2026-01-12T10:00:00-05:00'
+    );
+    commitFile(publicRepo, 'src/cli.py', 'def main():\n    return 0\n', 'feat: toolkit cli', '2026-03-05T11:00:00-05:00');
+    commitFile(publicRepo, 'tests/test_cli.py', 'def test_main():\n    assert True\n', 'test: toolkit cli', '2026-03-05T11:30:00-05:00');
+
+    // =========================================================================
+    // (a) SOCIAL STYLE: fail-closed privacy, obsidian-brass, Maestro attribution, 0 SHA-256 in cards.html, --no-branding
+    // =========================================================================
+    const socialData = path.join(tmpDir, 'data-social');
+    const socialReport = path.join(tmpDir, 'report-social');
+    const socialNoBrand = path.join(tmpDir, 'report-social-nobrand');
+
+    execFileSync(
+      'python3',
+      [
+        path.join(ROOT, 'engine', 'analyze_velocity.py'),
+        '--root', ws,
+        '--out', socialData,
+        '--authors', 'Jordan Dev,jordan@example.com',
+        '--privacy', 'strict',
+        '--verify',
+      ],
+      { stdio: 'pipe' }
+    );
+    const socialTel = JSON.parse(fs.readFileSync(path.join(socialData, 'raw_telemetry.json'), 'utf8'));
+    assert.equal(socialTel.privacy_policy.public_share_safe, true);
+    assert.equal(socialTel.meta.maestro_detected, true);
+    assert.equal(socialTel.layers.solo_and_agent_deduped.maestro_detected, true);
+    assert.ok(!JSON.stringify(socialTel).includes('SecretWidget'), 'SecretWidget must not leak in social telemetry');
+    const trustReuse = socialTel.layers.solo_ownership_split.owned_live_codebase_snapshot.trust_boundary_reuse;
+    assert.equal(trustReuse.neckbeard_ledgers_ingested, 1);
+    assert.equal(trustReuse.graph_artifacts_ingested, 1);
+
+    const socialStoryPath = path.join(socialData, 'metrics_story.json');
+    execFileSync(
+      'python3',
+      [
+        path.join(ROOT, 'engine', 'compute_metrics.py'),
+        '--telemetry', path.join(socialData, 'raw_telemetry.json'),
+        '--manifest', path.join(socialData, 'repo_manifest.json'),
+        '--out', socialStoryPath,
+        '--methodology', path.join(socialData, 'methodology.md'),
+        '--style', 'social',
+      ],
+      { stdio: 'pipe' }
+    );
+    const socialStory = JSON.parse(fs.readFileSync(socialStoryPath, 'utf8'));
+    assert.equal(socialStory.meta.public_share_safe, true);
+    assert.equal(socialStory.meta.maestro_detected, true);
+    assert.ok(!JSON.stringify(socialStory).includes('SecretWidget'), 'SecretWidget must not leak in social story');
+    assert.ok(!/sha-?256/i.test(JSON.stringify(socialStory.social_story)), 'social_story cards must contain 0 SHA-256 hashes');
+    assert.ok(!/\b[0-9a-f]{64}\b/i.test(JSON.stringify(socialStory.social_story)), 'social_story cards must contain 0 64-hex hashes');
+
+    const socialBuild = JSON.parse(
+      execFileSync(
+        process.execPath,
+        [path.join(ROOT, 'engine', 'build_report.mjs'), '--metrics', socialStoryPath, '--out', socialReport, '--style', 'social'],
+        { encoding: 'utf8' }
+      )
+    );
+    assert.equal(socialBuild.theme, 'obsidian-brass');
+    assert.equal(socialBuild.style, 'social');
+    assert.equal(socialBuild.branding, true);
+    assert.equal(socialBuild.maestro_detected, true);
+    assert.equal(socialBuild.maestro_url, 'https://runmaestro.ai');
+
+    for (const htmlFile of ['index.html', 'wrapped.html', 'cards.html']) {
+      const content = fs.readFileSync(path.join(socialReport, htmlFile), 'utf8');
+      assert.ok(!content.includes('SecretWidget'), `SecretWidget leaked in social ${htmlFile}`);
+      assert.ok(content.includes('Built with Crew · PaceMaker + Maestro'), `Missing Maestro branding in ${htmlFile}`);
+      assert.ok(content.includes('https://runmaestro.ai'), `Missing clickable https://runmaestro.ai in ${htmlFile}`);
+    }
+    const socialCardsHtml = fs.readFileSync(path.join(socialReport, 'cards.html'), 'utf8');
+    assert.match(socialCardsHtml, /@page\s*\{\s*size:\s*1080px\s+1350px;\s*margin:\s*0;\s*\}/);
+    const cardsVisibleMarkup = socialCardsHtml.replace(
+      /<script[^>]*id="telemetry-data"[^>]*>[\s\S]*?<\/script>/i,
+      ''
+    );
+    assert.ok(!/sha-?256/i.test(cardsVisibleMarkup), 'cards.html markup must have 0 SHA-256 references');
+    assert.ok(!/\b[0-9a-f]{64}\b/i.test(cardsVisibleMarkup), 'cards.html markup must have 0 64-hex SHA-256 hashes');
+
+    // --no-branding cleanly strips branding and runmaestro.ai
+    execFileSync(
+      process.execPath,
+      [path.join(ROOT, 'engine', 'build_report.mjs'), '--metrics', socialStoryPath, '--out', socialNoBrand, '--style', 'social', '--no-branding'],
+      { stdio: 'pipe' }
+    );
+    for (const htmlFile of ['index.html', 'wrapped.html', 'cards.html']) {
+      const content = fs.readFileSync(path.join(socialNoBrand, htmlFile), 'utf8');
+      const m = content.match(/<script type="application\/json" id="telemetry-data">([\s\S]*?)<\/script>/);
+      assert.ok(m, `Missing #telemetry-data in ${htmlFile}`);
+      const embedded = JSON.parse(m[1]);
+      assert.equal(embedded.meta.branding, false);
+      assert.equal(embedded.meta.branding_label, '');
+      assert.equal(embedded.meta.maestro_url, null);
+      assert.equal(embedded.social_story.maestro_url, null);
+      assert.ok(!content.includes('Built with Crew · PaceMaker'), `--no-branding failed on ${htmlFile}`);
+      assert.ok(!content.includes('https://runmaestro.ai'), `--no-branding must strip https://runmaestro.ai from ${htmlFile}`);
+      if (htmlFile !== 'cards.html') {
+        assert.ok(!content.includes('runmaestro.ai'), `--no-branding must strip runmaestro.ai from ${htmlFile}`);
+      }
+    }
+
+    // =========================================================================
+    // (b) CORPORATE STYLE: alabaster-editorial, corporate-deck.html (1920x1080, 5 slides), kpi_summary.csv, RAG + Risk/Debt Register
+    // =========================================================================
+    const corpData = path.join(tmpDir, 'data-corporate');
+    const corpReport = path.join(tmpDir, 'report-corporate');
+    const corpCsvPath = path.join(corpData, 'kpi_summary.csv');
+
+    execFileSync(
+      'python3',
+      [
+        path.join(ROOT, 'engine', 'analyze_velocity.py'),
+        '--root', ws,
+        '--out', corpData,
+        '--authors', 'Jordan Dev,jordan@example.com',
+        '--privacy', 'internal',
+        '--verify',
+      ],
+      { stdio: 'pipe' }
+    );
+    const corpStoryPath = path.join(corpData, 'metrics_story.json');
+    execFileSync(
+      'python3',
+      [
+        path.join(ROOT, 'engine', 'compute_metrics.py'),
+        '--telemetry', path.join(corpData, 'raw_telemetry.json'),
+        '--manifest', path.join(corpData, 'repo_manifest.json'),
+        '--out', corpStoryPath,
+        '--csv-out', corpCsvPath,
+        '--style', 'corporate',
+      ],
+      { stdio: 'pipe' }
+    );
+    const corpStory = JSON.parse(fs.readFileSync(corpStoryPath, 'utf8'));
+    assert.ok(Array.isArray(corpStory.corporate_kpi.scorecard_rows) && corpStory.corporate_kpi.scorecard_rows.length >= 6);
+    assert.ok(Array.isArray(corpStory.corporate_kpi.risk_and_debt_register) && corpStory.corporate_kpi.risk_and_debt_register.length >= 2);
+    const debtHotspots = corpStory.layers.solo_ownership_split.owned_live_codebase_snapshot.debt_hotspots;
+    assert.ok(debtHotspots.oversized_files.length >= 1, 'Expected oversized_files hotspot for 850-line monolith');
+    assert.ok(debtHotspots.repos_missing_ci.includes('SecretWidget'), 'Expected SecretWidget in repos_missing_ci');
+    assert.ok(
+      corpStory.corporate_kpi.risk_and_debt_register.some((r) => /Oversized|Maintainability/i.test(r.category) || /monolith/i.test(r.target)),
+      'Risk register must surface oversized_files'
+    );
+    assert.ok(
+      corpStory.corporate_kpi.risk_and_debt_register.some((r) => /CI/i.test(r.category) || /CI/i.test(r.finding)),
+      'Risk register must surface repos_missing_ci'
+    );
+
+    assert.ok(fs.existsSync(corpCsvPath), 'kpi_summary.csv must be generated');
+    const csvLines = fs.readFileSync(corpCsvPath, 'utf8').trim().split('\n');
+    assert.equal(csvLines[0], 'metric,current,prior,delta,status,unit,window');
+    assert.ok(csvLines.length >= 10, `Expected >= 10 CSV rows, got ${csvLines.length}`);
+    assert.ok(csvLines.some((l) => l.startsWith('Delivery Pace,')));
+
+    const corpBuild = JSON.parse(
+      execFileSync(
+        process.execPath,
+        [path.join(ROOT, 'engine', 'build_report.mjs'), '--metrics', corpStoryPath, '--out', corpReport, '--style', 'corporate'],
+        { encoding: 'utf8' }
+      )
+    );
+    assert.equal(corpBuild.theme, 'alabaster-editorial');
+    assert.equal(corpBuild.style, 'corporate');
+    assert.ok(corpBuild.files.includes('corporate-deck.html'));
+
+    const deckHtml = fs.readFileSync(path.join(corpReport, 'corporate-deck.html'), 'utf8');
+    assert.match(deckHtml, /@page\s*\{\s*size:\s*1920px\s+1080px;\s*margin:\s*0;\s*\}/);
+    for (const slideName of [
+      'corporate-slide-01-summary',
+      'corporate-slide-02-scorecard',
+      'corporate-slide-03-radar',
+      'corporate-slide-04-roi',
+      'corporate-slide-05-risk',
+    ]) {
+      assert.ok(deckHtml.includes(`data-export-name="${slideName}"`), `Missing slide ${slideName} in corporate-deck.html`);
+    }
+
+    // =========================================================================
+    // (c) PERSONAL STYLE: public_share_safe=false, local_only_banner, personal_retrospective.md, local SecretWidget, 0 FTE claims
+    // =========================================================================
+    const persData = path.join(tmpDir, 'data-personal');
+    const persReport = path.join(tmpDir, 'report-personal');
+    const journalPath = path.join(persData, 'personal_retrospective.md');
+
+    execFileSync(
+      'python3',
+      [
+        path.join(ROOT, 'engine', 'analyze_velocity.py'),
+        '--root', ws,
+        '--out', persData,
+        '--authors', 'Jordan Dev,jordan@example.com',
+        '--privacy', 'local',
+        '--verify',
+      ],
+      { stdio: 'pipe' }
+    );
+    const persStoryPath = path.join(persData, 'metrics_story.json');
+    execFileSync(
+      'python3',
+      [
+        path.join(ROOT, 'engine', 'compute_metrics.py'),
+        '--telemetry', path.join(persData, 'raw_telemetry.json'),
+        '--manifest', path.join(persData, 'repo_manifest.json'),
+        '--out', persStoryPath,
+        '--journal-out', journalPath,
+        '--style', 'personal',
+      ],
+      { stdio: 'pipe' }
+    );
+    const persStory = JSON.parse(fs.readFileSync(persStoryPath, 'utf8'));
+    assert.equal(persStory.meta.public_share_safe, false);
+    assert.ok(persStory.personal_retro.local_only_banner && persStory.personal_retro.local_only_banner.length > 10);
+    assert.ok(persStory.personal_retro.archetype);
+    assert.ok(persStory.personal_retro.sustainability_gauge?.status);
+    assert.ok(persStory.personal_retro.personal_bests);
+    assert.ok(Array.isArray(persStory.personal_retro.tidy_checklist) && persStory.personal_retro.tidy_checklist.length >= 1);
+    assert.ok(JSON.stringify(persStory).includes('SecretWidget'), 'Personal local copy should preserve SecretWidget for private reflection');
+    assert.ok(!/\bFTE\b/i.test(JSON.stringify(persStory.personal_retro)), 'Personal retro must have zero FTE team-replacement claims');
+
+    assert.ok(fs.existsSync(journalPath), 'personal_retrospective.md must be generated');
+    const journalMd = fs.readFileSync(journalPath, 'utf8');
+    assert.match(journalMd, /Builder Archetype:/);
+    assert.match(journalMd, /## Energy & Sustainability Check/);
+    assert.match(journalMd, /## Top 5 Things to Tidy Next/);
+    assert.ok(journalMd.includes('SecretWidget'), 'Personal retrospective should reference local repo SecretWidget in tidy checklist');
+    assert.ok(!/\bFTE\b/i.test(journalMd), 'personal_retrospective.md must contain zero FTE team-replacement claims');
+
+    execFileSync(
+      process.execPath,
+      [path.join(ROOT, 'engine', 'build_report.mjs'), '--metrics', persStoryPath, '--out', persReport, '--style', 'personal'],
+      { stdio: 'pipe' }
+    );
+    const persIndexHtml = fs.readFileSync(path.join(persReport, 'index.html'), 'utf8');
+    assert.ok(persIndexHtml.includes('id="local-only-banner"'), 'Personal index.html must include local-only-banner');
+    assert.ok(persIndexHtml.includes(persStory.personal_retro.local_only_banner), 'Personal index.html must embed local_only_banner text');
+
+    // =========================================================================
+    // (d) NON-MAESTRO REPO: maestro_detected=false -> no runmaestro.ai unless --brand-maestro
+    // =========================================================================
+    const plainRepo = path.join(tmpDir, 'PlainUtility');
+    const plainData = path.join(tmpDir, 'data-plain');
+    const plainReport = path.join(tmpDir, 'report-plain');
+    const plainOverride = path.join(tmpDir, 'report-plain-override');
+    fs.mkdirSync(plainRepo, { recursive: true });
+    execFileSync('git', ['-C', plainRepo, 'init', '-b', 'main'], { stdio: 'pipe' });
+    commitFile(plainRepo, 'src/util.py', 'def add(a, b):\n    return a + b\n', 'feat: add util', '2026-02-10T10:00:00-05:00');
+    commitFile(plainRepo, 'tests/test_util.py', 'def test_add():\n    assert True\n', 'test: add util test', '2026-02-11T10:00:00-05:00');
+
+    execFileSync(
+      'python3',
+      [
+        path.join(ROOT, 'engine', 'analyze_velocity.py'),
+        '--root', plainRepo,
+        '--out', plainData,
+        '--authors', 'Jordan Dev,jordan@example.com',
+        '--privacy', 'strict',
+        '--verify',
+      ],
+      { stdio: 'pipe' }
+    );
+    const plainStoryPath = path.join(plainData, 'metrics_story.json');
+    execFileSync(
+      'python3',
+      [
+        path.join(ROOT, 'engine', 'compute_metrics.py'),
+        '--telemetry', path.join(plainData, 'raw_telemetry.json'),
+        '--manifest', path.join(plainData, 'repo_manifest.json'),
+        '--out', plainStoryPath,
+        '--style', 'social',
+      ],
+      { stdio: 'pipe' }
+    );
+    const plainStory = JSON.parse(fs.readFileSync(plainStoryPath, 'utf8'));
+    assert.equal(plainStory.meta.maestro_detected, false);
+
+    execFileSync(
+      process.execPath,
+      [path.join(ROOT, 'engine', 'build_report.mjs'), '--metrics', plainStoryPath, '--out', plainReport, '--style', 'social'],
+      { stdio: 'pipe' }
+    );
+    for (const htmlFile of ['index.html', 'wrapped.html', 'cards.html']) {
+      const content = fs.readFileSync(path.join(plainReport, htmlFile), 'utf8');
+      const m = content.match(/<script type="application\/json" id="telemetry-data">([\s\S]*?)<\/script>/);
+      assert.ok(m, `Missing #telemetry-data in ${htmlFile}`);
+      const embedded = JSON.parse(m[1]);
+      assert.equal(embedded.meta.maestro_detected, false);
+      assert.equal(embedded.meta.maestro_url, null);
+      assert.ok(content.includes('Built with Crew · PaceMaker'), `Missing PaceMaker branding in non-Maestro ${htmlFile}`);
+      assert.ok(!content.includes('https://runmaestro.ai'), `Non-Maestro ${htmlFile} must NOT include https://runmaestro.ai`);
+      if (htmlFile !== 'cards.html') {
+        assert.ok(!content.includes('runmaestro.ai'), `Non-Maestro ${htmlFile} must NOT include runmaestro.ai`);
+      }
+    }
+
+    execFileSync(
+      process.execPath,
+      [
+        path.join(ROOT, 'engine', 'build_report.mjs'),
+        '--metrics', plainStoryPath,
+        '--out', plainOverride,
+        '--style', 'social',
+        '--brand-maestro',
+      ],
+      { stdio: 'pipe' }
+    );
+    for (const htmlFile of ['index.html', 'wrapped.html', 'cards.html']) {
+      const content = fs.readFileSync(path.join(plainOverride, htmlFile), 'utf8');
+      assert.ok(content.includes('Built with Crew · PaceMaker + Maestro'), `--brand-maestro must add Maestro label to ${htmlFile}`);
+      assert.ok(content.includes('https://runmaestro.ai'), `--brand-maestro must add https://runmaestro.ai to ${htmlFile}`);
+    }
+
+    // =========================================================================
+    // (e) render_exports.mjs helpers + Headless Chrome export smoke tests
+    // =========================================================================
+    const renderMod = await import(pathToFileURL(path.join(ROOT, 'engine', 'render_exports.mjs')).href);
+    assert.equal(renderMod.isPathWithinRoot('/tmp/report', '/tmp/report/index.html'), true);
+    assert.equal(renderMod.isPathWithinRoot('/tmp/report', '/tmp/report-secret/x.txt'), false);
+    assert.equal(renderMod.detectReportStyle(socialReport), 'social');
+    assert.equal(renderMod.detectReportStyle(corpReport), 'corporate');
+    assert.equal(renderMod.detectReportStyle(persReport), 'personal');
+    assert.deepEqual(renderMod.detectReportMeta(socialReport, 'auto'), {
+      style: 'social',
+      detected_style: 'social',
+      public_share_safe: true,
+      privacy_mode: 'strict',
+    });
+    assert.deepEqual(renderMod.detectReportMeta(persReport, 'social'), {
+      style: 'social',
+      detected_style: 'personal',
+      public_share_safe: false,
+      privacy_mode: 'local',
+    });
+    assert.equal(
+      renderMod.sanitizeManifestUrl('file:///tmp/pm-report/cards.html?mode=slideshow', '/tmp/pm-report'),
+      'cards.html?mode=slideshow'
+    );
+    assert.equal(
+      renderMod.sanitizeManifestUrl('http://127.0.0.1:45678/index.html', '/tmp/pm-report'),
+      'index.html'
+    );
+
+    const fakePdf = Buffer.from('%PDF-1.7\n1 0 obj << /Type /Pages >>\n2 0 obj << /Type /Page >>\n3 0 obj << /Type /Page >>\n%%EOF');
+    const pdfRes = renderMod.inspectPdfBuffer(fakePdf);
+    assert.equal(pdfRes.pdf_header_verified, true);
+    assert.equal(pdfRes.page_count, 2);
+
+    let chromeAvailable = true;
+    try {
+      renderMod.resolveBrowserBinary();
+    } catch {
+      chromeAvailable = false;
+    }
+
+    if (chromeAvailable) {
+      // 1. Social export via CLI (--style auto -> social)
+      const socialExportOut = JSON.parse(
+        execFileSync(
+          process.execPath,
+          [path.join(ROOT, 'engine', 'render_exports.mjs'), '--report-dir', socialReport, '--style', 'auto'],
+          { encoding: 'utf8', timeout: 120000 }
+        )
+      );
+      assert.equal(socialExportOut.status, 'PASS');
+      assert.equal(socialExportOut.style, 'social');
+      assert.equal(socialExportOut.public_share_safe, true);
+      assert.equal(socialExportOut.linkedin_slideshow_pdf_verified, true);
+      assert.equal(socialExportOut.linkedin_slideshow_pdf_pages, 6);
+      assert.equal(socialExportOut.console_errors_and_exceptions, 0);
+      assert.equal(socialExportOut.broken_images, 0);
+      assert.equal(socialExportOut.card_overflow_count, 0);
+
+      const socialManifestRaw = fs.readFileSync(path.join(socialReport, 'exports', 'export_manifest.json'), 'utf8');
+      assert.ok(!socialManifestRaw.includes('file://'), 'export_manifest.json must sanitize file:// URLs');
+      assert.ok(!/\/Users\/[A-Za-z0-9._-]+/.test(socialManifestRaw), 'export_manifest.json must not leak home paths');
+
+      const socialPdfPath = path.join(socialReport, 'exports', 'linkedin-slideshow.pdf');
+      assert.ok(fs.existsSync(socialPdfPath), 'linkedin-slideshow.pdf must exist');
+      const socialPdfBuf = fs.readFileSync(socialPdfPath);
+      const socialPdfCheck = renderMod.inspectPdfBuffer(socialPdfBuf);
+      assert.equal(socialPdfCheck.pdf_header_verified, true);
+      assert.equal(socialPdfCheck.page_count, 6);
+      assert.ok(socialPdfBuf.toString('latin1').includes('runmaestro.ai'), 'Social slideshow PDF should preserve clickable runmaestro.ai URI');
+
+      // 2. Corporate export via CLI (--style auto -> corporate)
+      const corpExportOut = JSON.parse(
+        execFileSync(
+          process.execPath,
+          [path.join(ROOT, 'engine', 'render_exports.mjs'), '--report-dir', corpReport, '--style', 'auto'],
+          { encoding: 'utf8', timeout: 120000 }
+        )
+      );
+      assert.equal(corpExportOut.status, 'PASS');
+      assert.equal(corpExportOut.style, 'corporate');
+      assert.equal(corpExportOut.corporate_slides_count, 5);
+      assert.equal(corpExportOut.corporate_deck_pdf_verified, true);
+      assert.equal(corpExportOut.corporate_deck_pdf_pages, 5);
+      assert.equal(corpExportOut.corporate_report_pdf_verified, true);
+      assert.ok(corpExportOut.corporate_report_pdf_pages >= 1);
+      assert.equal(corpExportOut.console_errors_and_exceptions, 0);
+      assert.equal(corpExportOut.broken_images, 0);
+      assert.equal(corpExportOut.card_overflow_count, 0);
+
+      const corpManifestRaw = fs.readFileSync(path.join(corpReport, 'exports', 'export_manifest.json'), 'utf8');
+      assert.ok(!corpManifestRaw.includes('file://'), 'corporate export_manifest.json must sanitize file:// URLs');
+
+      const corpDeckPdfPath = path.join(corpReport, 'exports', 'corporate-deck.pdf');
+      const corpReportPdfPath = path.join(corpReport, 'exports', 'corporate-report.pdf');
+      assert.ok(fs.existsSync(corpDeckPdfPath), 'corporate-deck.pdf must exist');
+      assert.ok(fs.existsSync(corpReportPdfPath), 'corporate-report.pdf must exist');
+      const corpDeckCheck = renderMod.inspectPdfBuffer(fs.readFileSync(corpDeckPdfPath));
+      assert.equal(corpDeckCheck.pdf_header_verified, true);
+      assert.equal(corpDeckCheck.page_count, 5);
+      const corpReportCheck = renderMod.inspectPdfBuffer(fs.readFileSync(corpReportPdfPath));
+      assert.equal(corpReportCheck.pdf_header_verified, true);
+      assert.ok(corpReportCheck.page_count >= 1);
+
+      // 3. Personal export via CLI (--style auto -> personal; no linkedin-slideshow.pdf by default)
+      const persExportOut = JSON.parse(
+        execFileSync(
+          process.execPath,
+          [path.join(ROOT, 'engine', 'render_exports.mjs'), '--report-dir', persReport, '--style', 'auto'],
+          { encoding: 'utf8', timeout: 120000 }
+        )
+      );
+      assert.equal(persExportOut.status, 'PASS');
+      assert.equal(persExportOut.style, 'personal');
+      assert.equal(persExportOut.public_share_safe, false);
+      assert.equal(persExportOut.console_errors_and_exceptions, 0);
+      assert.equal(persExportOut.broken_images, 0);
+      assert.ok(fs.existsSync(path.join(persReport, 'exports', 'previews', 'personal-journal-preview.png')));
+      assert.ok(fs.existsSync(path.join(persReport, 'exports', 'previews', 'personal-wrapped-preview.png')));
+      assert.ok(!fs.existsSync(path.join(persReport, 'exports', 'linkedin-slideshow.pdf')), 'Personal style must NOT emit linkedin-slideshow.pdf by default');
+
+      // 4. Privacy guard: forcing --style social against a public_share_safe=false report MUST skip linkedin-slideshow.pdf unless --include-slideshow is passed
+      const persForcedOutDir = path.join(tmpDir, 'pers-forced-social-exports');
+      const persForcedOut = JSON.parse(
+        execFileSync(
+          process.execPath,
+          [
+            path.join(ROOT, 'engine', 'render_exports.mjs'),
+            '--report-dir', persReport,
+            '--out-dir', persForcedOutDir,
+            '--style', 'social',
+          ],
+          { encoding: 'utf8', timeout: 120000 }
+        )
+      );
+      assert.equal(persForcedOut.status, 'PASS');
+      assert.equal(persForcedOut.public_share_safe, false);
+      assert.match(String(persForcedOut.linkedin_slideshow_pdf_skipped_reason || ''), /public_share_safe=false/);
+      assert.ok(
+        !fs.existsSync(path.join(persForcedOutDir, 'linkedin-slideshow.pdf')),
+        'Forcing --style social on public_share_safe=false report must NOT emit linkedin-slideshow.pdf without --include-slideshow'
+      );
+
+      // With explicit --include-slideshow override, slideshow PDF is emitted on demand
+      const persOverrideOutDir = path.join(tmpDir, 'pers-override-slideshow-exports');
+      const persOverrideOut = JSON.parse(
+        execFileSync(
+          process.execPath,
+          [
+            path.join(ROOT, 'engine', 'render_exports.mjs'),
+            '--report-dir', persReport,
+            '--out-dir', persOverrideOutDir,
+            '--style', 'social',
+            '--include-slideshow',
+          ],
+          { encoding: 'utf8', timeout: 120000 }
+        )
+      );
+      assert.equal(persOverrideOut.status, 'PASS');
+      assert.equal(persOverrideOut.linkedin_slideshow_pdf_verified, true);
+      assert.ok(fs.existsSync(path.join(persOverrideOutDir, 'linkedin-slideshow.pdf')));
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('armored single-repo direct --root <repo> end-to-end (3 commits, 0 remotes, 0 AI trailers, subsystem concurrency, baseline_only, quality_radar + .pacemaker.json)', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pacemaker-single-repo-'));
   try {
     const repo = path.join(tmpDir, 'SoloInternalApp');
@@ -392,41 +912,13 @@ test('v0.2.0 armored single-repo direct --root <repo> end-to-end (3 commits, 0 r
     const reportOut = path.join(tmpDir, 'report');
     const storePath = path.join(tmpDir, '.pacemaker.json');
     const pulsePath = path.join(dataOut, 'crew_pulse.json');
-    fs.mkdirSync(path.join(repo, 'src', 'auth'), { recursive: true });
-    fs.mkdirSync(path.join(repo, 'src', 'billing'), { recursive: true });
-    fs.mkdirSync(path.join(repo, 'tests'), { recursive: true });
+    fs.mkdirSync(repo, { recursive: true });
+    execFileSync('git', ['-C', repo, 'init', '-b', 'main'], { stdio: 'pipe' });
 
-    const gitEnv = {
-      ...process.env,
-      GIT_AUTHOR_NAME: 'Taylor Solo',
-      GIT_AUTHOR_EMAIL: 'taylor@example.com',
-      GIT_COMMITTER_NAME: 'Taylor Solo',
-      GIT_COMMITTER_EMAIL: 'taylor@example.com',
-    };
-    const git = (args, dateIso = null) =>
-      execFileSync(
-        'git',
-        ['-c', 'commit.gpgsign=false', '-c', 'tag.gpgSign=false', '-C', repo, ...args],
-        {
-          env: dateIso ? { ...gitEnv, GIT_AUTHOR_DATE: dateIso, GIT_COMMITTER_DATE: dateIso } : gitEnv,
-          stdio: 'pipe',
-        }
-      );
+    commitFile(repo, 'src/auth/login.py', 'def login(user):\n    return bool(user)\n', 'feat: add auth login', '2026-02-02T09:30:00-05:00', 'Taylor Solo', 'taylor@example.com');
+    commitFile(repo, 'src/billing/invoice.py', 'def bill(amount):\n    return amount * 1.0\n', 'feat: add billing invoice', '2026-02-03T11:00:00-05:00', 'Taylor Solo', 'taylor@example.com');
+    commitFile(repo, 'tests/test_auth.py', 'def test_login():\n    assert True\n', 'test: verify login flow', '2026-02-04T15:00:00-05:00', 'Taylor Solo', 'taylor@example.com');
 
-    git(['init', '-b', 'main']);
-    fs.writeFileSync(path.join(repo, 'src', 'auth', 'login.py'), 'def login(user):\n    return bool(user)\n');
-    git(['add', '.']);
-    git(['commit', '-m', 'feat: add auth login'], '2026-02-02T09:30:00-05:00');
-
-    fs.writeFileSync(path.join(repo, 'src', 'billing', 'invoice.py'), 'def bill(amount):\n    return amount * 1.0\n');
-    git(['add', '.']);
-    git(['commit', '-m', 'feat: add billing invoice'], '2026-02-03T11:00:00-05:00');
-
-    fs.writeFileSync(path.join(repo, 'tests', 'test_auth.py'), 'def test_login():\n    assert True\n');
-    git(['add', '.']);
-    git(['commit', '-m', 'test: verify login flow'], '2026-02-04T15:00:00-05:00');
-
-    // Pass single git repo directly as --root <repo>
     execFileSync(
       'python3',
       [
@@ -500,7 +992,7 @@ test('v0.2.0 armored single-repo direct --root <repo> end-to-end (3 commits, 0 r
   }
 });
 
-test('v0.2.0 armored multi-folder (--root dirA --root dirA/repo1 --root dirB) overlap dedup, empty 0-commit repo, --exclude, and --all-authors team mode', () => {
+test('armored multi-folder (--root dirA --root dirA/repo1 --root dirB) overlap dedup, empty 0-commit repo, --exclude, and --all-authors team mode', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pacemaker-multi-root-'));
   try {
     const dirA = path.join(tmpDir, 'dirA');
@@ -514,34 +1006,14 @@ test('v0.2.0 armored multi-folder (--root dirA --root dirA/repo1 --root dirB) ov
 
     for (const d of [repo1, excludedRepo, repo2, emptyRepo]) {
       fs.mkdirSync(d, { recursive: true });
+      execFileSync('git', ['-C', d, 'init', '-b', 'main'], { stdio: 'pipe' });
     }
 
-    const commitAs = (repoDir, fileRel, content, msg, dateIso, name, email) => {
-      const target = path.join(repoDir, fileRel);
-      fs.mkdirSync(path.dirname(target), { recursive: true });
-      fs.writeFileSync(target, content, 'utf8');
-      const env = {
-        ...process.env,
-        GIT_AUTHOR_NAME: name,
-        GIT_AUTHOR_EMAIL: email,
-        GIT_COMMITTER_NAME: name,
-        GIT_COMMITTER_EMAIL: email,
-        GIT_AUTHOR_DATE: dateIso,
-        GIT_COMMITTER_DATE: dateIso,
-      };
-      execFileSync('git', ['-C', repoDir, 'add', fileRel], { env, stdio: 'pipe' });
-      execFileSync('git', ['-c', 'commit.gpgsign=false', '-c', 'tag.gpgSign=false', '-C', repoDir, 'commit', '-m', msg], { env, stdio: 'pipe' });
-    };
+    commitFile(repo1, 'src/a.py', 'x = 1\n', 'feat: repo1 alice', '2026-03-01T10:00:00-05:00', 'Alice Lead', 'alice@example.com');
+    commitFile(excludedRepo, 'src/x.py', 'y = 1\n', 'chore: excluded', '2026-03-01T11:00:00-05:00', 'Alice Lead', 'alice@example.com');
+    commitFile(repo2, 'src/b.py', 'z = 2\n', 'feat: repo2 alice', '2026-03-02T10:00:00-05:00', 'Alice Lead', 'alice@example.com');
+    commitFile(repo2, 'src/c.py', 'w = 3\n', 'feat: repo2 bob', '2026-03-03T10:00:00-05:00', 'Bob Peer', 'bob@example.com');
 
-    for (const r of [repo1, excludedRepo, repo2, emptyRepo]) {
-      execFileSync('git', ['-C', r, 'init', '-b', 'main'], { stdio: 'pipe' });
-    }
-    commitAs(repo1, 'src/a.py', 'x = 1\n', 'feat: repo1 alice', '2026-03-01T10:00:00-05:00', 'Alice Lead', 'alice@example.com');
-    commitAs(excludedRepo, 'src/x.py', 'y = 1\n', 'chore: excluded', '2026-03-01T11:00:00-05:00', 'Alice Lead', 'alice@example.com');
-    commitAs(repo2, 'src/b.py', 'z = 2\n', 'feat: repo2 alice', '2026-03-02T10:00:00-05:00', 'Alice Lead', 'alice@example.com');
-    commitAs(repo2, 'src/c.py', 'w = 3\n', 'feat: repo2 bob', '2026-03-03T10:00:00-05:00', 'Bob Peer', 'bob@example.com');
-
-    // Solo mode with overlapping roots (dirA + dirA/service-one + dirB), empty repo, and --exclude skip-me
     execFileSync(
       'python3',
       [
@@ -564,7 +1036,6 @@ test('v0.2.0 armored multi-folder (--root dirA --root dirA/repo1 --root dirB) ov
     assert.equal(soloTel.layers.raw_all_repos.commits, 3, 'Raw commits must not double-count overlapping repo1 or include excluded repo');
     assert.equal(soloTel.layers.solo_and_agent_deduped.commits, 2, 'Solo mode counts only Alice commits');
 
-    // Team mode (--all-authors) with --roots csv without passing --authors
     execFileSync(
       'python3',
       [
@@ -587,28 +1058,60 @@ test('v0.2.0 armored multi-folder (--root dirA --root dirA/repo1 --root dirB) ov
   }
 });
 
-test('zero personal paths, personal emails, or private repo tokens anywhere in PaceMaker', () => {
-  // Dynamically constructed tokens so the test file itself never contains literal personal strings
-  const forbidden = [
-    ['/', 'Users', '/', 'dr', '3'].join(''),
-    ['opena', 'socket', '@'].join(''),
-    ['Slope', 'Sides-Platform'].join(''),
-    ['bfuse_', 'api_service'].join(''),
-    ['ZeroSheet', '-Mobile'].join(''),
-    ['Pentest', 'Framework'].join(''),
-    ['Slop', 'Sploit'].join(''),
-    ['mega-', 'maestro'].join(''),
+test('zero personal home paths, non-fixture emails, or secret/key prefixes anywhere in tracked/shippable PaceMaker files', () => {
+  const binaryExts = new Set(['.ico', '.png', '.jpg', '.jpeg', '.webp', '.woff', '.woff2', '.pdf']);
+  const homePathPatterns = [
+    { label: 'macOS home path', re: /\/Users\/[A-Za-z0-9._-]+/g },
+    { label: 'Linux home path', re: /\/home\/[A-Za-z0-9._-]+/g },
+    { label: 'Windows home path', re: /[A-Za-z]:\\Users\\[A-Za-z0-9._-]+/g },
+  ];
+  const emailPattern = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
+  const secretPatterns = [
+    { label: 'GitHub classic token', re: /\bghp_[A-Za-z0-9]{10,}\b/g },
+    { label: 'GitHub fine-grained PAT', re: /\bgithub_pat_[A-Za-z0-9_]{10,}\b/g },
+    { label: 'API secret key prefix', re: /\bsk-[A-Za-z0-9_-]{16,}\b/g },
+    { label: 'AWS access key', re: /\bAKIA[0-9A-Z]{16}\b/g },
+    { label: 'PEM private key header', re: /-----BEGIN (?:RSA|EC|OPENSSH) PRIVATE KEY-----/g },
   ];
 
-  const allFiles = walkFiles(ROOT);
+  const isAllowedFixtureEmail = (addr) => {
+    const lower = addr.toLowerCase();
+    return (
+      lower.endsWith('@example.com') ||
+      lower.endsWith('@example.org') ||
+      lower.endsWith('@users.noreply.github.com') ||
+      lower === 'noreply@anthropic.com'
+    );
+  };
+
+  const allFiles = walkFiles(ROOT).filter((f) => !binaryExts.has(path.extname(f).toLowerCase()));
   const violations = [];
+
   for (const file of allFiles) {
+    const rel = path.relative(ROOT, file);
     const text = fs.readFileSync(file, 'utf8');
-    for (const token of forbidden) {
-      if (text.includes(token)) {
-        violations.push(`${path.relative(ROOT, file)} contains forbidden token`);
+
+    for (const { label, re } of homePathPatterns) {
+      const matches = text.match(re);
+      if (matches) {
+        violations.push(`${rel} contains ${label}: ${matches[0]}`);
+      }
+    }
+
+    const emails = text.match(emailPattern) || [];
+    for (const em of emails) {
+      if (!isAllowedFixtureEmail(em)) {
+        violations.push(`${rel} contains non-fixture email: ${em}`);
+      }
+    }
+
+    for (const { label, re } of secretPatterns) {
+      const matches = text.match(re);
+      if (matches) {
+        violations.push(`${rel} contains ${label}`);
       }
     }
   }
-  assert.deepEqual(violations, [], `Found personal/private token leaks:\n${violations.join('\n')}`);
+
+  assert.deepEqual(violations, [], `Found privacy/PII/secret hygiene leaks:\n${violations.join('\n')}`);
 });

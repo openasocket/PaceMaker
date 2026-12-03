@@ -1,29 +1,38 @@
 ---
 name: pacemaker
-description: "Master PaceMaker workflow (Cadence Carl / Cadence Clara): Crew's Quality & Velocity Reporting Agent — armored single-repo to 100+ repo intake -> 4-layer git telemetry & subsystem concurrency -> Quality/Complexity Regression Radar ([PACEMAKER-PULSE]) + 1.0x baseline inflection -> Executive/Technical HTML briefing + 10-chapter Wrapped deck + native 1080x1350 LinkedIn Slideshow PDF + independent red-team verification."
+description: "Master PaceMaker workflow (Cadence Carl / Cadence Clara): Crew's Quality & Velocity Reporting Agent — 4-question Armored Intake (paths, review timeline window & baseline, output style social|corporate|personal, scope & privacy) -> 4-layer git telemetry & subsystem concurrency -> Quality/Complexity Regression Radar ([PACEMAKER-PULSE]) + QoQ/YoY/SoS & 1.0x baseline inflection -> style-matched HTML/PDF/CSV/Markdown briefings + independent red-team verification."
 ---
 
 # PaceMaker (`/pacemaker`) — Crew Quality & Velocity Reporting Workflow
 
 **Alter Egos:** Cadence Carl (`carl`, default) & Cadence Clara (`clara`) · **Wire Envelopes:** `[PACEMAKER-AUDIT]` & `[PACEMAKER-PULSE]` · **Store:** `.pacemaker.json`
 
-PaceMaker serves a **dual mission** inside the Crew ecosystem:
-1. **Core Crew Delivery-Health & Quality-Regression Radar**: Continuously tracks delivery health, catches diff bloat, test-rate drops, revert spikes, and structural complexity regressions across 1 repo, a few folders, or 100+ repos, and audits empirical tool/harness/persona ROI for `HeadHoncho`, `NeckBeard`, `MeasureUp`, `PropellerHead`, and `EdgeLord`.
-2. **Executive Showcase & Organic Crew Awareness**: Turns verified telemetry into offline-ready Executive HTML briefings, 10-chapter Spotify-Wrapped Year-in-Review decks, and hash-free `1080×1350` LinkedIn Slideshow PDFs (`Built with Crew · PaceMaker`).
+PaceMaker turns raw git history across **1 repo, explicit repos, multiple folders, or 100+ repos** into reproducible engineering evidence across **6 review windows** and **3 purpose-built output styles** (`social`, `corporate`, `personal`) — with zero vanity metrics and fail-closed privacy.
 
-## Step 0 — Mandatory Armored Intake (Ask Before Scanning!)
+## Step 0 — Mandatory Armored Intake (Ask All 4 Questions Before Scanning!)
 
-**NEVER assume a single workspace root or blindly scan `$HOME`.** Before executing any scan, ask the user:
+**NEVER assume a single workspace root or blindly scan `$HOME`.** Before executing any scan, ALWAYS ask the user these 4 questions:
 
-1. **Which folder(s) or repository path(s) do you want analyzed?**
-   - Accepts a **single git repository directly** (`--root /path/to/my-repo`), **multiple separate folders** (`--root <dirA> --root <dirB>` or `--roots <p1,p2>`), or a full multi-repo workspace (overlapping paths & linked worktrees are deduplicated automatically). Ask if any folder/repo names should be skipped (`--exclude <csv>`).
-2. **What is the goal?**
-   - **A:** Internal Crew Quality & Velocity Health Audit (`/pacemaker-pulse` -> `quality_radar` + `.pacemaker.json` + `[PACEMAKER-PULSE]`)
-   - **B:** Executive / LinkedIn Velocity Briefing + Slideshow PDF + 10-Chapter Wrapped (`/pacemaker-report` + `/pacemaker-executive`)
-   - **C:** Both (full Crew Quality Radar + Executive/LinkedIn showcase suite)
-3. **Scope & privacy:**
-   - **Solo (`--authors` / local `git config`)** vs. **Team / Repo-Wide (`--all-authors`)**
-   - **Privacy mode:** `auto` (fail-closed aliasing for private/unverified repos), `strict` (alias all owned repos), or `open` (explicitly public/internal workspace).
+1. **Q1 — Repo / Folder Location(s):**
+   - Which repo(s) or folder(s) should be analyzed? Accepts **1 single git repository** (`--root /path/to/repo`), **a few explicit repos**, **multiple separate folders** (`--root <dirA> --root <dirB>` or `--roots <p1,p2>`), or a **full workspace**. Overlapping paths and linked worktrees are deduplicated automatically. Confirm any folder/repo exclusions (`--exclude <csv>`).
+2. **Q2 — Review Timeline & Comparison Baseline:**
+   - What review window should be audited?
+     - `--window all-time | annual | quarterly | monthly | sprint | custom`
+     - Optional precision selectors (passed to `engine/analyze_velocity.py`): `--year <YYYY>`, `--quarter 2026-Q1` (shorthand `--quarter Q1 --year 2026` also accepted), or `--since <YYYY-MM-DD> --until <YYYY-MM-DD>`.
+   - Comparison baseline: automatic **prior-period comparison (QoQ / YoY / SoS)** vs. an explicit self-baseline (`1.0×` pre-AI / earliest baseline).
+3. **Q3 — Output Style (`--style social | corporate | personal`):**
+   - **`social`** *(LinkedIn / X / Executive awareness)*:
+     - Dark editorial magazine (`index.html`), native `1080×1350` `exports/linkedin-slideshow.pdf`, `1200×628` `2×` DPR hero cards, 10-chapter `wrapped.html`, ready-to-post social copy.
+     - Fail-closed strict privacy, hash-free slides, **`Built with Crew · PaceMaker`** attribution — or **`Built with Crew · PaceMaker + Maestro`** linking to `https://runmaestro.ai` when Maestro orchestration is detected (`--no-branding` removes footer attribution).
+   - **`corporate`** *(Internal KPI / QBR / Crew Ops)*:
+     - Light-first boardroom dashboard (`index.html`), print-ready `exports/corporate-report.pdf`, widescreen `16:9` (`1920×1080`) `exports/corporate-deck.pdf`, `exports/kpi_summary.csv`, `.pacemaker.json` pulse.
+     - QoQ/YoY deltas, Complexity & Quality Radar, Risk & Technical Debt Register (oversized files, missing CI repos), internal repo names (or `--privacy strict` for external boards).
+   - **`personal`** *(Private Builder Retrospective)*:
+     - Warm craft journal (`index.html`), Window Wrapped (`wrapped.html`), Obsidian/Notion-ready `personal_retrospective.md`.
+     - Chronotype & sustainability/burnout gauge, craft evolution vs. past-self, personal bests, private self-coaching tidy list, full local fidelity clearly marked *"Local Personal Copy — Switch to `--style social` Before Sharing"*.
+4. **Q4 — Scope & Privacy:**
+   - **Contributor scope:** Solo (`--authors` / local `git config`) vs. Team / Repo-Wide (`--all-authors`).
+   - **Privacy posture:** Default is driven by `--style` using valid `v0.3.0` modes (`auto | strict | internal | local`: `social` -> `strict` fail-closed; `corporate` -> `internal` for corporate/team internal repo names or `--privacy strict` for external boards; `personal` -> `local` for private local-only fidelity), explicitly confirmed with the user before scanning.
 
 ## 5-Stage End-to-End Pipeline
 
@@ -32,16 +41,19 @@ PaceMaker serves a **dual mission** inside the Crew ecosystem:
    python3 engine/analyze_velocity.py \
      --root <repo-or-folder-1> [--root <folder-2>] \
      --out <output-dir>/data \
+     [--window all-time|annual|quarterly|monthly|sprint|custom] \
+     [--year 2026] [--quarter 2026-Q1] \
+     [--since 2026-01-01 --until 2026-03-31] \
      [--authors "Name,email@example.com" | --all-authors] \
      [--exclude "sandbox,archive"] \
-     --privacy auto \
+     [--privacy auto|strict|internal|local] \
      --verify
    ```
-   - Handles single repos, multi-folder roots with overlap deduplication, empty repos (`0` commits), detached `HEAD`, shallow clones, zero remotes, non-ASCII filenames (`core.quotePath=false`), symlink escapes, and corrupted `.git` directories gracefully.
-   - Computes **Subsystem / Module Concurrency** (distinct top-level code directories e.g. `src/auth`, `crates/core`, `packages/api` active per week & per day) alongside repo concurrency.
-   - Reuses existing `.neckbeard.json` and `rustygraphify-out/graph.json` artifacts read-only.
+   *(Pass `--window`, `--year`, `--quarter`, `--since`, `--until` ONLY to `engine/analyze_velocity.py`; shorthand `--quarter Q1 --year 2026` is also accepted.)*
+   - Deduplicates overlapping roots, linked worktrees, and duplicate clones by canonical SHA; handles empty repos, shallow clones, detached `HEAD`, zero remotes, non-ASCII filenames (`core.quotePath=false`), symlink escapes, and corrupted `.git` checkouts gracefully.
+   - Computes **Subsystem / Module Concurrency** (`src/auth`, `crates/core`, `packages/api` active per week & per day), probes **Risk & Technical Debt** (oversized files, missing CI repos), detects **Maestro** orchestration signals, and reuses `.neckbeard.json` / `rustygraphify-out/graph.json` read-only.
 
-2. **Stage 2 — Detect Baseline, Inflections, Quality Radar & Crew Pulse (`/pacemaker-inflection` / `/pacemaker-pulse`)**:
+2. **Stage 2 — Compute Baseline, Window Deltas, Quality Radar & Crew Pulse (`/pacemaker-inflection` / `/pacemaker-pulse`)**:
    ```bash
    python3 engine/compute_metrics.py \
      --telemetry <output-dir>/data/raw_telemetry.json \
@@ -50,38 +62,47 @@ PaceMaker serves a **dual mission** inside the Crew ecosystem:
      --methodology <output-dir>/data/methodology.md \
      --pulse-out <output-dir>/data/crew_pulse.json \
      --store-out .pacemaker.json \
-     --audience executive
+     --style social|corporate|personal \
+     [--csv-out <output-dir>/exports/kpi_summary.csv] \
+     [--journal-out <output-dir>/personal_retrospective.md] \
+     --audience executive|technical
    ```
-   - Adapts cleanly for `single-repo`, `few-repos`, and `multi-repo-portfolio`, switching concurrency headlines to parallel subsystems/week for `<= 2` repos and setting honest `baseline_only` (`1.0×`) when history has `< 10` commits or `< 4` active days.
-   - Evaluates the 6-signal **Crew Quality Radar** (`test_coverage_trend`, `diff_bloat_signal`, `vertical_slice_rate`, `revert_rate_signal`, `complexity_health`, `harness_roi_verdict`), emits `[PACEMAKER-PULSE]`, and atomically updates `.pacemaker.json`.
+   - Adapts for `single-repo`, `few-repos`, and `multi-repo-portfolio`; sets honest `baseline_only` (`1.0×`) when history has `< 10` commits or `< 4` active days.
+   - Computes automatic prior-period **QoQ / YoY / SoS** comparisons (reading window bounds embedded in `raw_telemetry.json`) alongside the 6-signal **Crew Quality Radar**, Corporate Risk & Technical Debt Register (`--csv-out` writes `kpi_summary.csv`), and Personal chronotype / sustainability / craft-evolution retrospective (`--journal-out` writes `personal_retrospective.md`); emits `[PACEMAKER-PULSE]` and atomically updates `.pacemaker.json`.
 
-3. **Stage 3 — Hydrate Adaptive Interactive Report, Wrapped Deck & Card Plates (`/pacemaker-report`)**:
+3. **Stage 3 — Hydrate Style-Matched Report Suite (`/pacemaker-report`)**:
    ```bash
    node engine/build_report.mjs \
      --metrics <output-dir>/data/metrics_story.json \
      --out <output-dir> \
-     --audience executive \
-     --theme obsidian-brass
+     --style social|corporate|personal \
+     --audience executive|technical \
+     [--theme obsidian-brass|alabaster-editorial|blueprint-cobalt|forest-copper] \
+     [--theme-css <custom.css>] [--images-dir <studio-photos-dir>] \
+     [--no-branding]
    ```
-   - Renders the Crew Ops Quality Radar panel inside `index.html`, adapts single-repo / `baseline_only` copy cleanly across `index.html`, `wrapped.html`, and `cards.html`, supports 4 zero-purple themes + `--theme-css` + `--images-dir` + `--no-branding` (`Built with Crew · PaceMaker` default).
 
-4. **Stage 4 — Render `2x` DPR LinkedIn Cards, LinkedIn Slideshow PDF & Verification Previews**:
+4. **Stage 4 — Render Style-Matched Exports & Verification Previews**:
    ```bash
    node engine/render_exports.mjs \
      --report-dir <output-dir> \
-     --out-dir <output-dir>/exports
+     --out-dir <output-dir>/exports \
+     --style social|corporate|personal
    ```
-   - Exports `2x` DPR PNG cards and **`exports/linkedin-slideshow.pdf`** (`1080×1350`, verified `%PDF-` header & exact page count), asserting zero console errors, zero broken images, and zero card or `390px` mobile overflow.
+   - **`social`**: `2×` DPR `1200×628` hero cards + hash-free `1080×1350` `exports/linkedin-slideshow.pdf` + verification previews.
+   - **`corporate`**: print-ready `exports/corporate-report.pdf`, `16:9` (`1920×1080`) `exports/corporate-deck.pdf`, and verification previews (`kpi_summary.csv` is generated by `engine/compute_metrics.py --csv-out`).
+   - **`personal`**: verified warm craft journal (`index.html`), Window Wrapped (`wrapped.html`), and verification previews stamped with the local-only banner (`personal_retrospective.md` is generated by `engine/compute_metrics.py --journal-out`).
+   - Asserts zero console errors, zero broken images, zero card overflow, and zero `390px` mobile horizontal overflow.
 
-5. **Stage 5 — Crew Ecosystem Composition (`Hipster`, `NeckBeard`, `MeasureUp`, `PropellerHead`, `EdgeLord`, `HeadHoncho`) & Independent Verification**:
-   - **`[PACEMAKER->HIPSTER]`**: Auto-detect installed `Hipster` (`detectHipster()`) for custom art direction (`--theme-css` + `--images-dir`) with immutable `metrics_story.json`.
-   - **`[PACEMAKER->NECKBEARD]`**: Reuse `.neckbeard.json` / `rustygraphify-out/graph.json` read-only and escalate `complexity_health` decomposition alerts.
-   - Route `quality_radar` alerts to `MeasureUp` (tests/vertical slices), `PropellerHead` (diff bloat), `EdgeLord` (revert spikes), and `HeadHoncho` (delivery health).
-   - Run read-only `pacemaker-auditor` verification before publishing.
+5. **Stage 5 — Crew Composition & Independent Red-Team Verification**:
+   - **`[PACEMAKER->HIPSTER]`**: Auto-detect installed `Hipster` (`detectHipster()`) for visual theme/photography overhauls (`--theme-css` + `--images-dir`) while locking `metrics_story.json` immutable.
+   - **`[PACEMAKER->NECKBEARD]`**: Reuse `.neckbeard.json` / `rustygraphify-out/graph.json` read-only and escalate `complexity_health` decomposition targets.
+   - **Maestro Attribution**: Surface `Built with Crew · PaceMaker + Maestro` linking to `https://runmaestro.ai` when Maestro orchestration is detected in telemetry.
+   - Route `quality_radar` alerts to `MeasureUp`, `PropellerHead`, `EdgeLord`, and `HeadHoncho`; run read-only `pacemaker-auditor` verification before sharing.
 
 ## 4 Non-Negotiable Gates
 
-- **`Reproducible-Receipt`**: Every public number traces directly to `raw_telemetry.json` and `metrics_story.json` with matching canonical SHA-256 digests.
-- **`Inflection-Verified`**: Every multiplier anchors to `1.0x` self-baseline (or honest `baseline_only` on short histories) with strictly isolated pre/post windows.
-- **`Privacy-Closed`**: Private/unverified repos default to aliased/redacted (`--privacy auto|strict`) and fail closed on any leak across all supplied roots.
-- **`Quality-Guarded`**: Never celebrate speed without pairing test trends, diff bloat, vertical slices, revert stability, and structural complexity health.
+- **`Reproducible-Receipt`**: Every number traces directly to `raw_telemetry.json` and `metrics_story.json` with canonical SHA-256 digests.
+- **`Inflection-Verified`**: Every multiplier anchors to `1.0×` self-baseline (or honest `baseline_only`) and window-isolated QoQ/YoY/SoS comparisons.
+- **`Privacy-Closed`**: Style-driven privacy defaults (`social` = strict fail-closed; `corporate` = internal or `--privacy strict` for external boards; `personal` = explicitly labeled local copy) with zero leaks across all supplied roots.
+- **`Quality-Guarded`**: Never celebrate speed without pairing test trends, diff bloat, vertical slices, revert stability, structural complexity, and risk/debt visibility.

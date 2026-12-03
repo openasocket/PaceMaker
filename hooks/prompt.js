@@ -6,6 +6,8 @@ const {
   readInput,
   normalizeLevel,
   normalizePersona,
+  normalizeStyle,
+  normalizeWindow,
   personaLabel,
   defaultLevel,
   defaultPersona,
@@ -48,7 +50,15 @@ function parseCommand(rawPrompt) {
   if (first === 'audience' && (tokens[1] === 'executive' || tokens[1] === 'technical')) {
     return { action: 'set-audience', audience: tokens[1] };
   }
-  if (first === 'privacy' && ['auto', 'strict', 'open'].includes((tokens[1] || '').toLowerCase())) {
+  if (first === 'style' && tokens[1]) {
+    const s = normalizeStyle(tokens[1]);
+    return s ? { action: 'set-style', style: s } : { action: 'invalid', raw: rest };
+  }
+  if (first === 'window' && tokens[1]) {
+    const w = normalizeWindow(tokens[1]);
+    return w ? { action: 'set-window', window: w } : { action: 'invalid', raw: rest };
+  }
+  if (first === 'privacy' && ['auto', 'strict', 'internal', 'local'].includes((tokens[1] || '').toLowerCase())) {
     return { action: 'set-privacy', privacyMode: tokens[1].toLowerCase() };
   }
   if (first === 'status') return { action: 'status' };
@@ -75,6 +85,14 @@ function handleSubcommand(parsed, cwd = process.cwd(), env = process.env, sessio
     writeStore(cwd, { audience: parsed.audience });
     return `PaceMaker default report audience set to ${parsed.audience}.`;
   }
+  if (parsed.action === 'set-style') {
+    writeStore(cwd, { style: parsed.style });
+    return `PaceMaker default output style set to ${parsed.style}.`;
+  }
+  if (parsed.action === 'set-window') {
+    writeStore(cwd, { window: parsed.window });
+    return `PaceMaker default review window set to ${parsed.window}.`;
+  }
   if (parsed.action === 'set-privacy') {
     writeStore(cwd, { privacyMode: parsed.privacyMode });
     return `PaceMaker privacy gate set to ${parsed.privacyMode}.`;
@@ -92,7 +110,7 @@ function handleSubcommand(parsed, cwd = process.cwd(), env = process.env, sessio
     const digest = formatStoreDigest(cwd);
     return `PaceMaker [${personaLabel(persona)}] · level=${level}${digest ? ` · ${digest}` : ''}`;
   }
-  return 'Usage: /pacemaker [pulse|lite|full|paranoid|off|persona carl|clara|audience executive|technical|privacy auto|strict|open|status|<prompt>]';
+  return 'Usage: /pacemaker [pulse|lite|full|paranoid|off|persona carl|clara|style social|corporate|personal|window all-time|annual|quarterly|monthly|sprint|custom|audience executive|technical|privacy auto|strict|internal|local|status|<prompt>]';
 }
 
 module.exports = {

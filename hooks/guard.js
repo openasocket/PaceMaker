@@ -42,7 +42,7 @@ function evaluateToolUse(input) {
       };
     }
     const content = [toolInput.content, toolInput.new_string, toolInput.new_source].filter((x) => typeof x === 'string').join('\n');
-    if (content && (base === '.pacemaker.json' || /telemetry|metrics_story|report/i.test(filePath))) {
+    if (content && (base === '.pacemaker.json' || /telemetry|metrics_story|report|retrospective|kpi_summary|deck/i.test(filePath))) {
       if (hasForbiddenSecretContent(content)) {
         return {
           allow: false,

@@ -13,7 +13,11 @@ Usage:
   python3 engine/analyze_velocity.py --root <repo-or-dir> [--root <dir2>] \
     [--roots <p1,p2>] --out <output-dir> \
     [--authors "Name,email@example.com" | --all-authors] \
-    [--exclude "sandbox,archive"] [--privacy auto|strict|open] \
+    [--exclude "sandbox,archive"] [--privacy auto|strict|internal|local] \
+    [--window all-time|annual|quarterly|monthly|sprint|custom] \
+    [--year YYYY] [--quarter YYYY-Q1..Q4] \
+    [--since YYYY-MM-DD] [--until YYYY-MM-DD] \
+    [--baseline-since YYYY-MM-DD] [--baseline-until YYYY-MM-DD] \
     [--cutoff 2026-12-31T23:59:59Z] [--verify]
   python3 engine/analyze_velocity.py --self-test
 """
@@ -33,12 +37,21 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 from typing import Any
 
-SCHEMA_VERSION = "2.0.0"
+SCHEMA_VERSION = "3.0.0"
 MAX_SCAN_DEPTH = 4
 GIT_TIMEOUT_SECONDS = 180
 MAX_WORKERS = min(8, max(2, (os.cpu_count() or 4)))
+WINDOW_PRESETS = ("all-time", "annual", "quarterly", "monthly", "sprint", "custom")
+PRIVACY_MODES = ("auto", "strict", "internal", "local")
+PRIVACY_CLI_CHOICES = ("auto", "strict", "internal", "local", "open")
+OVERSIZED_FILE_LINE_THRESHOLD = 800
+OVERSIZED_FILES_TOP_N = 10
+MAX_LIVE_BLOB_READ_BYTES = 10_000_000
+MAX_COMPLEXITY_BLOB_BYTES = 2_000_000
+DOC_SPRAWL_MIN_MD_FILES = 20
 
 SUBSYSTEM_CONTAINERS = frozenset({
     "src",
@@ -255,6 +268,7 @@ ORCHESTRATION_SUBJECT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 ORCHESTRATION_PATH_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("maestro_playbooks", re.compile(r"(?:^|/)\.maestro/playbooks/", re.I)),
+    ("maestro_docs", re.compile(r"(?:^|/)(?:\.maestro/|Auto Run Docs/)", re.I)),
     ("cursor_config", re.compile(r"(?:^|/)(?:\.cursor(?:-plugin)?/|\.cursorrules$)", re.I)),
     ("claude_config", re.compile(r"(?:^|/)(?:CLAUDE\.md$|\.claude(?:-plugin)?/)", re.I)),
     ("crew_config", re.compile(r"(?:^|/)(?:\.crew/|crew-persona\.json$|AGENTS\.md$)", re.I)),
@@ -282,6 +296,13 @@ SHELL_FALSE_RE = re.compile(r"\bshell\s*[:=]\s*(?:false|False)\b")
 SHELL_TRUE_RE = re.compile(r"\bshell\s*[:=]\s*(?:true|True)\b")
 UNSAFE_UNWRAP_RE = re.compile(r"\bunsafe\s*\{|\.unwrap\s*\(")
 CI_CONTRACT_PATH_RE = re.compile(r"(?:^|/)(?:\.github/workflows/|SPEC\.md$|AGENTS\.md$|SECURITY\.md$|CONTRACT\.md$)", re.I)
+CI_WORKFLOW_PATH_RE = re.compile(
+    r"(?:^|/)(?:\.github/workflows/.+|\.gitlab-ci\.ya?ml$|Jenkinsfile(?:\.[^/]+)?$|\.circleci/config\.ya?ml$)",
+    re.I,
+)
+MAESTRO_TRACKED_PATH_RE = re.compile(r"(?:^|/)(?:\.maestro/|Auto Run Docs/)", re.I)
+QUARTER_RE = re.compile(r"^(\d{4})-Q([1-4])$", re.I)
+BARE_QUARTER_RE = re.compile(r"^Q([1-4])$", re.I)
 RUST_CFG_TEST_RE = re.compile(r"^\s*#\[\s*cfg\s*\(\s*test\s*\)\s*\]")
 RENAME_BRACE_RE = re.compile(r"\{[^{}]*?\s=>\s([^{}]*?)\}")
 RENAME_ARROW_RE = re.compile(r"^.+?\s=>\s(.+)$")
@@ -320,6 +341,205 @@ def run_git(repo_path: pathlib.Path, args: list[str], timeout: int = GIT_TIMEOUT
 def canonical_sha256(obj: Any) -> str:
     payload = json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     return hashlib.sha256(payload).hexdigest()
+
+
+def compute_percentile(values: list[int | float], pct: float) -> float:
+    """Linear-interpolated percentile (0-100) rounded to 1 decimal place."""
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    if len(ordered) == 1:
+        return round(float(ordered[0]), 1)
+    idx = (len(ordered) - 1) * (pct / 100.0)
+    lo = int(idx)
+    hi = min(len(ordered) - 1, lo + 1)
+    frac = idx - lo
+    return round(float(ordered[lo] + (ordered[hi] - ordered[lo]) * frac), 1)
+
+
+def _parse_iso_date(value: str, flag_name: str) -> datetime.date:
+    try:
+        return datetime.date.fromisoformat(value.strip())
+    except Exception as exc:
+        raise ValueError(f"Invalid {flag_name} date {value!r}; expected YYYY-MM-DD") from exc
+
+
+def _parse_year(value: int | str) -> int:
+    try:
+        yr = int(str(value).strip())
+    except ValueError as exc:
+        raise ValueError(f"Invalid --year {value!r}; expected 4-digit year YYYY") from exc
+    if yr < 1970 or yr > 2100:
+        raise ValueError(f"Out-of-range --year {yr}; expected 1970..2100")
+    return yr
+
+
+def normalize_privacy_mode(privacy_mode: str) -> str:
+    """Normalize privacy mode, mapping legacy v0.2.0 --privacy open silently to local."""
+    if privacy_mode == "open":
+        return "local"
+    if privacy_mode not in PRIVACY_MODES:
+        raise ValueError(f"Invalid --privacy mode {privacy_mode!r}; expected one of {PRIVACY_MODES}")
+    return privacy_mode
+
+
+def resolve_window_config(
+    window_preset: str = "all-time",
+    year: int | str | None = None,
+    quarter: str | None = None,
+    since: str | None = None,
+    until: str | None = None,
+    baseline_since: str | None = None,
+    baseline_until: str | None = None,
+    cutoff_iso: str | None = None,
+) -> dict[str, Any]:
+    """Resolve and validate the review timeline window and its prior/baseline comparison window."""
+    if window_preset not in WINDOW_PRESETS:
+        raise ValueError(f"Invalid --window preset {window_preset!r}; expected one of {WINDOW_PRESETS}")
+
+    has_quarter = quarter is not None and bool(str(quarter).strip())
+    has_year = year is not None and bool(str(year).strip())
+
+    preset = window_preset
+    if preset == "all-time":
+        if has_quarter:
+            preset = "quarterly"
+        elif has_year:
+            preset = "annual"
+        elif since is not None and str(since).strip():
+            preset = "custom"
+
+    if has_quarter and preset != "quarterly":
+        raise ValueError("--quarter can only be used with --window quarterly")
+    if has_year and preset not in ("annual", "quarterly"):
+        raise ValueError("--year can only be used with --window annual or --window quarterly")
+
+    since_d = _parse_iso_date(since, "--since") if since and str(since).strip() else None
+    until_d = _parse_iso_date(until, "--until") if until and str(until).strip() else None
+
+    if until_d is not None:
+        anchor_date = until_d
+    elif cutoff_iso and len(cutoff_iso.strip()) >= 10:
+        try:
+            anchor_date = datetime.date.fromisoformat(cutoff_iso.strip()[:10])
+        except ValueError:
+            anchor_date = datetime.datetime.now(datetime.timezone.utc).date()
+    else:
+        anchor_date = datetime.datetime.now(datetime.timezone.utc).date()
+
+    win_since: datetime.date | None = None
+    win_until: datetime.date | None = None
+
+    if preset == "all-time":
+        win_since = since_d
+        win_until = until_d
+    elif preset == "annual":
+        if has_year:
+            yr = _parse_year(year)  # type: ignore[arg-type]
+            win_since = since_d or datetime.date(yr, 1, 1)
+            win_until = until_d or datetime.date(yr, 12, 31)
+        else:
+            win_until = until_d or anchor_date
+            win_since = since_d or (win_until - datetime.timedelta(days=364))
+    elif preset == "quarterly":
+        if has_quarter:
+            q_raw = str(quarter).strip()
+            m = QUARTER_RE.match(q_raw)
+            bm = BARE_QUARTER_RE.match(q_raw) if not m else None
+            if m:
+                qy = int(m.group(1))
+                qn = int(m.group(2))
+                if qy < 1970 or qy > 2100:
+                    raise ValueError(f"Out-of-range year in --quarter {quarter!r}")
+                if has_year:
+                    yr = _parse_year(year)  # type: ignore[arg-type]
+                    if yr != qy:
+                        raise ValueError(f"Conflicting --year {yr} and --quarter {q_raw!r}")
+            elif bm:
+                qn = int(bm.group(1))
+                qy = _parse_year(year) if has_year else anchor_date.year  # type: ignore[arg-type]
+            else:
+                raise ValueError(f"Invalid --quarter {quarter!r}; expected YYYY-Q1..Q4 or Q1..Q4 with --year YYYY")
+            sm = (qn - 1) * 3 + 1
+            em = sm + 2
+            q_start = datetime.date(qy, sm, 1)
+            next_m_start = datetime.date(qy + 1, 1, 1) if em == 12 else datetime.date(qy, em + 1, 1)
+            q_end = next_m_start - datetime.timedelta(days=1)
+            win_since = since_d or q_start
+            win_until = until_d or q_end
+        elif has_year:
+            raise ValueError("--year with --window quarterly requires --quarter Q1..Q4")
+        else:
+            win_until = until_d or anchor_date
+            win_since = since_d or (win_until - datetime.timedelta(days=89))
+    elif preset == "monthly":
+        win_until = until_d or anchor_date
+        win_since = since_d or (win_until - datetime.timedelta(days=29))
+    elif preset == "sprint":
+        win_until = until_d or anchor_date
+        win_since = since_d or (win_until - datetime.timedelta(days=13))
+    elif preset == "custom":
+        if since_d is None:
+            raise ValueError("--window custom requires --since YYYY-MM-DD")
+        win_since = since_d
+        win_until = until_d or anchor_date
+
+    if win_since is not None and win_until is not None and win_since > win_until:
+        raise ValueError(f"Review window start ({win_since.isoformat()}) must be <= end ({win_until.isoformat()})")
+
+    win_calendar_days = (win_until - win_since).days + 1 if (win_since is not None and win_until is not None) else 0
+
+    b_since_raw = baseline_since.strip() if isinstance(baseline_since, str) and baseline_since.strip() else None
+    b_until_raw = baseline_until.strip() if isinstance(baseline_until, str) and baseline_until.strip() else None
+
+    comp_since: datetime.date | None = None
+    comp_until: datetime.date | None = None
+    comp_calendar_days = 0
+
+    if b_since_raw or b_until_raw:
+        if not b_since_raw:
+            raise ValueError("--baseline-until requires --baseline-since YYYY-MM-DD")
+        comp_since = _parse_iso_date(b_since_raw, "--baseline-since")
+        if b_until_raw:
+            comp_until = _parse_iso_date(b_until_raw, "--baseline-until")
+        elif win_since is not None:
+            comp_until = win_since - datetime.timedelta(days=1)
+        else:
+            raise ValueError("--baseline-until is required when --window is all-time")
+        if comp_since > comp_until:
+            raise ValueError(
+                f"Baseline window start ({comp_since.isoformat()}) must be <= end ({comp_until.isoformat()})"
+            )
+        comparison_mode = "explicit_baseline"
+        comp_calendar_days = (comp_until - comp_since).days + 1
+    elif win_since is not None and win_until is not None:
+        comparison_mode = "prior_period"
+        comp_until = win_since - datetime.timedelta(days=1)
+        comp_since = comp_until - datetime.timedelta(days=win_calendar_days - 1)
+        comp_calendar_days = win_calendar_days
+    else:
+        comparison_mode = "intra_window_era"
+
+    return {
+        "preset": preset,
+        "since": win_since.isoformat() if win_since is not None else None,
+        "until": win_until.isoformat() if win_until is not None else None,
+        "calendar_days": win_calendar_days,
+        "comparison_mode": comparison_mode,
+        "comparison_since": comp_since.isoformat() if comp_since is not None else None,
+        "comparison_until": comp_until.isoformat() if comp_until is not None else None,
+        "comparison_calendar_days": comp_calendar_days,
+    }
+
+
+def _date_in_bounds(date_str: str, since_iso: str | None, until_iso: str | None) -> bool:
+    if not date_str:
+        return False
+    if since_iso and date_str < since_iso:
+        return False
+    if until_iso and date_str > until_iso:
+        return False
+    return True
 
 
 def normalize_roots(
@@ -727,9 +947,12 @@ def inspect_repo_metadata(
         if privacy_mode == "strict":
             visibility = "private_or_unverified"
             visibility_reason = "strict_privacy_mode"
-        elif privacy_mode == "open":
-            visibility = "public_open_mode"
-            visibility_reason = "open_privacy_mode"
+        elif privacy_mode == "internal":
+            visibility = "internal_unredacted"
+            visibility_reason = "internal_privacy_mode"
+        elif privacy_mode == "local":
+            visibility = "local_unredacted"
+            visibility_reason = "local_privacy_mode"
         else:
             gh_map = gh_info.get("repo_map", {})
             if gh_info.get("available") and origin_nwo and origin_nwo.lower() in gh_map:
@@ -877,9 +1100,24 @@ def analyze_production_file_complexity(text: str, lang: str) -> dict[str, int]:
     }
 
 
+def _read_exact(stream: Any, nbytes: int) -> bytes:
+    """Read exact byte count from a binary stream without short-read truncation."""
+    if nbytes <= 0:
+        return b""
+    chunks: list[bytes] = []
+    remaining = nbytes
+    while remaining > 0:
+        chunk = stream.read(remaining)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
 def snapshot_live_head(repo_path: pathlib.Path) -> dict[str, Any]:
-    """Snapshot tracked files at HEAD to compute surviving live programming LOC, broad LOC, and code complexity."""
-    ls_res = run_git(repo_path, ["ls-files", "-z"], timeout=30)
+    """Snapshot committed tracked blobs at HEAD via git cat-file --batch for surviving LOC, complexity, and debt hotspots."""
+    ls_res = run_git(repo_path, ["ls-tree", "-r", "-l", "-z", "HEAD"], timeout=30)
     empty_cx = {
         "prod_files_analyzed": 0,
         "prod_non_empty_lines": 0,
@@ -903,6 +1141,11 @@ def snapshot_live_head(repo_path: pathlib.Path) -> dict[str, Any]:
             "by_language": {},
             "code_complexity": empty_cx,
             "trust_artifacts": trust_artifacts,
+            "ci_workflow_files": 0,
+            "md_files": 0,
+            "prod_source_files": 0,
+            "oversized_candidates": [],
+            "has_maestro_files": False,
         }
 
     tracked_files = 0
@@ -910,47 +1153,143 @@ def snapshot_live_head(repo_path: pathlib.Path) -> dict[str, Any]:
     programming_code_lines = 0
     code_lines = 0
     total_lines = 0
+    ci_workflow_files = 0
+    md_files = 0
+    prod_source_files = 0
+    has_maestro_files = False
+    oversized_candidates: list[dict[str, Any]] = []
     by_lang: dict[str, dict[str, int]] = {}
     cx = dict(empty_cx)
 
-    for rel in ls_res.stdout.split("\x00"):
-        if not rel:
+    readable_entries: list[tuple[str, int, str]] = []
+    for rec in ls_res.stdout.split("\x00"):
+        if not rec or "\t" not in rec:
             continue
-        fp = repo_path / rel
-        if not fp.is_file() or fp.is_symlink():
+        meta_part, rel = rec.split("\t", 1)
+        toks = meta_part.split()
+        if len(toks) < 4:
             continue
-        tracked_files += 1
-        try:
-            raw = fp.read_bytes()
-        except OSError:
+        mode, obj_type, oid, size_str = toks[0], toks[1], toks[2], toks[3]
+        # Only inspect regular file blobs (skip symlinks 120000 and submodules 160000)
+        if obj_type != "blob" or mode not in ("100644", "100755"):
             continue
-        if b"\x00" in raw[:4096]:
+        blob_size = int(size_str) if size_str.isdigit() else 0
+        if MAESTRO_TRACKED_PATH_RE.search(rel):
+            has_maestro_files = True
+        if CI_WORKFLOW_PATH_RE.search(rel):
+            ci_workflow_files += 1
+        if blob_size > MAX_LIVE_BLOB_READ_BYTES:
+            tracked_files += 1
             binary_files += 1
             continue
-        line_count = raw.count(b"\n") + (1 if raw and not raw.endswith(b"\n") else 0)
-        total_lines += line_count
-        info = classify_file_path(rel, line_count)
-        if CI_CONTRACT_PATH_RE.search(rel):
-            cx["ci_or_contract_files"] += 1
-        if info["is_code"]:
-            code_lines += line_count
-            lang = info["language"]
-            bucket = by_lang.setdefault(lang, {"files": 0, "code_lines": 0, "programming": int(info["is_programming"])})
-            bucket["files"] += 1
-            bucket["code_lines"] += line_count
-            if info["is_programming"]:
-                programming_code_lines += line_count
-                if not info["is_test"] and len(raw) <= 512_000:
-                    fcx = analyze_production_file_complexity(raw.decode("utf-8", errors="replace"), lang)
-                    cx["prod_files_analyzed"] += 1
-                    cx["prod_non_empty_lines"] += fcx["prod_lines"]
-                    cx["decisions"] += fcx["decisions"]
-                    cx["functions"] += fcx["functions"]
-                    cx["deep_nested_lines"] += fcx["deep_nested_lines"]
-                    cx["systems_ops"] += fcx["systems_ops"]
-                    cx["shell_false_guards"] += fcx["shell_false_guards"]
-                    cx["shell_true_calls"] += fcx["shell_true_calls"]
-                    cx["unsafe_or_unwrap_hits"] += fcx["unsafe_or_unwrap_hits"]
+        readable_entries.append((oid, blob_size, rel))
+
+    if readable_entries:
+        cmd = [
+            "git",
+            "-c", "core.fsmonitor=false",
+            "-c", "core.untrackedCache=false",
+            "-c", "core.quotePath=false",
+            "-C", str(repo_path),
+            "cat-file", "--batch",
+        ]
+        proc: subprocess.Popen[bytes] | None = None
+        feeder: threading.Thread | None = None
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=git_env(),
+            )
+            assert proc.stdin is not None and proc.stdout is not None
+
+            def _feed_oids(pipe: Any, entries: list[tuple[str, int, str]]) -> None:
+                try:
+                    for oid_val, _, _ in entries:
+                        pipe.write(f"{oid_val}\n".encode("ascii"))
+                    pipe.flush()
+                except OSError:
+                    pass
+                finally:
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
+
+            feeder = threading.Thread(target=_feed_oids, args=(proc.stdin, readable_entries), daemon=True)
+            feeder.start()
+
+            for _, _, rel in readable_entries:
+                header = proc.stdout.readline()
+                if not header:
+                    break
+                hparts = header.decode("ascii", errors="replace").strip().split()
+                if len(hparts) < 2 or hparts[1] == "missing":
+                    continue
+                if len(hparts) < 3 or not hparts[2].isdigit():
+                    continue
+                size = int(hparts[2])
+                raw = _read_exact(proc.stdout, size)
+                # Consume trailing LF emitted by git cat-file --batch after each object
+                _read_exact(proc.stdout, 1)
+
+                tracked_files += 1
+                if b"\x00" in raw[:4096]:
+                    binary_files += 1
+                    continue
+                line_count = raw.count(b"\n") + (1 if raw and not raw.endswith(b"\n") else 0)
+                total_lines += line_count
+                info = classify_file_path(rel, line_count)
+                if CI_CONTRACT_PATH_RE.search(rel):
+                    cx["ci_or_contract_files"] += 1
+                if info["is_code"]:
+                    code_lines += line_count
+                    if pathlib.Path(rel.lower()).suffix == ".md":
+                        md_files += 1
+                    lang = info["language"]
+                    bucket = by_lang.setdefault(lang, {"files": 0, "code_lines": 0, "programming": int(info["is_programming"])})
+                    bucket["files"] += 1
+                    bucket["code_lines"] += line_count
+                    if info["is_programming"]:
+                        programming_code_lines += line_count
+                        if not info["is_test"]:
+                            prod_source_files += 1
+                            if len(raw) <= MAX_COMPLEXITY_BLOB_BYTES:
+                                fcx = analyze_production_file_complexity(raw.decode("utf-8", errors="replace"), lang)
+                                cx["prod_files_analyzed"] += 1
+                                cx["prod_non_empty_lines"] += fcx["prod_lines"]
+                                cx["decisions"] += fcx["decisions"]
+                                cx["functions"] += fcx["functions"]
+                                cx["deep_nested_lines"] += fcx["deep_nested_lines"]
+                                cx["systems_ops"] += fcx["systems_ops"]
+                                cx["shell_false_guards"] += fcx["shell_false_guards"]
+                                cx["shell_true_calls"] += fcx["shell_true_calls"]
+                                cx["unsafe_or_unwrap_hits"] += fcx["unsafe_or_unwrap_hits"]
+                                if fcx["prod_lines"] > OVERSIZED_FILE_LINE_THRESHOLD:
+                                    oversized_candidates.append({
+                                        "file": rel,
+                                        "prod_lines": int(fcx["prod_lines"]),
+                                        "language": lang,
+                                    })
+        except OSError:
+            pass
+        finally:
+            if feeder is not None:
+                feeder.join(timeout=5)
+            if proc is not None:
+                for stream in (proc.stdout, proc.stderr):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except OSError:
+                            pass
+                try:
+                    proc.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
 
     return {
         "tracked_files": tracked_files,
@@ -961,6 +1300,11 @@ def snapshot_live_head(repo_path: pathlib.Path) -> dict[str, Any]:
         "by_language": by_lang,
         "code_complexity": cx,
         "trust_artifacts": trust_artifacts,
+        "ci_workflow_files": ci_workflow_files,
+        "md_files": md_files,
+        "prod_source_files": prod_source_files,
+        "oversized_candidates": oversized_candidates,
+        "has_maestro_files": has_maestro_files,
     }
 
 
@@ -1189,7 +1533,13 @@ def assign_public_display_names(
     for ckey in ordered_keys:
         res = canonical_map[ckey]
         meta = res["meta"]
-        if meta["visibility"] in ("public_verified", "public_local_evidence", "public_open_mode", "upstream_oss"):
+        if meta["visibility"] in (
+            "public_verified",
+            "public_local_evidence",
+            "internal_unredacted",
+            "local_unredacted",
+            "upstream_oss",
+        ):
             base = meta["base_name"]
             used_public_names[base.lower()] += 1
             if used_public_names[base.lower()] > 1:
@@ -1221,7 +1571,7 @@ SCHEMA_AND_TOOL_VOCAB = frozenset({
     "gemini", "grok", "opencode", "vibes", "data", "core", "docs", "test", "tests",
     "code", "repo", "repos", "app", "apps", "api", "cli", "web", "tool", "tools",
     "agent", "agents", "work", "time", "line", "lines", "file", "files", "meta",
-    "auto", "open", "strict", "rust", "python", "node", "json", "html", "local",
+    "auto", "open", "strict", "internal", "rust", "python", "node", "json", "html", "local",
     "pass", "fail", "none", "true", "false", "solo", "fork", "forks", "owned",
 })
 
@@ -1243,20 +1593,25 @@ def assert_zero_privacy_leaks(
     telemetry: dict[str, Any],
     private_real_names: list[str],
     root_dirs: pathlib.Path | list[pathlib.Path],
+    privacy_mode: str = "auto",
 ) -> list[str]:
-    """Fail-closed leak check: verify zero private repo names or personal root paths appear in public telemetry."""
+    """Fail-closed leak check: enforce zero private repo names/paths in auto|strict, and zero $HOME/root paths in internal."""
     serialized = json.dumps(telemetry, ensure_ascii=False)
     leaks: list[str] = []
 
-    roots_list = [root_dirs] if isinstance(root_dirs, pathlib.Path) else list(root_dirs)
-    for rdir in roots_list:
-        for cand in {str(rdir.resolve()), os.path.realpath(rdir)}:
-            if len(cand) > 3 and cand in serialized:
-                leaks.append(f"workspace_root_path:{cand}")
+    if privacy_mode in ("auto", "strict", "internal"):
+        roots_list = [root_dirs] if isinstance(root_dirs, pathlib.Path) else list(root_dirs)
+        for rdir in roots_list:
+            for cand in {str(rdir.resolve()), os.path.realpath(rdir)}:
+                if len(cand) > 3 and cand in serialized:
+                    leaks.append(f"workspace_root_path:{cand}")
 
-    home_str = str(pathlib.Path.home())
-    if len(home_str) > 3 and home_str in serialized:
-        leaks.append("home_directory_path")
+        home_str = str(pathlib.Path.home())
+        if len(home_str) > 3 and home_str in serialized:
+            leaks.append("home_directory_path")
+
+    if privacy_mode not in ("auto", "strict"):
+        return sorted(set(leaks))
 
     # 1. Exact check on every repository-identifying field (catches even short/generic private repo names like "Crew" or "api")
     private_lower = {p.lower(): p for p in private_real_names if p}
@@ -1264,14 +1619,21 @@ def assert_zero_privacy_leaks(
     for r in telemetry.get("repos", []) or []:
         if isinstance(r, dict) and r.get("display_name"):
             repo_fields.append(str(r["display_name"]))
-    fork_names = (
-        telemetry.get("layers", {})
-        .get("solo_ownership_split", {})
-        .get("solo_in_upstream_oss_forks", {})
-        .get("fork_display_names", [])
-        or []
-    )
+    split = telemetry.get("layers", {}).get("solo_ownership_split", {}) or {}
+    fork_names = split.get("solo_in_upstream_oss_forks", {}).get("fork_display_names", []) or []
     repo_fields.extend(str(x) for x in fork_names)
+    hotspots = split.get("owned_live_codebase_snapshot", {}).get("debt_hotspots", {}) or {}
+    for item in hotspots.get("oversized_files", []) or []:
+        if isinstance(item, dict):
+            if item.get("repo_display"):
+                repo_fields.append(str(item["repo_display"]))
+            if item.get("file"):
+                repo_fields.append(str(item["file"]))
+    for rname in hotspots.get("repos_missing_ci", []) or []:
+        repo_fields.append(str(rname))
+    for item in hotspots.get("doc_to_code_sprawl_repos", []) or []:
+        if isinstance(item, dict) and item.get("repo_display"):
+            repo_fields.append(str(item["repo_display"]))
     for ev in telemetry.get("commit_events", []) or []:
         if isinstance(ev, dict) and ev.get("repo"):
             repo_fields.append(str(ev["repo"]))
@@ -1292,6 +1654,103 @@ def assert_zero_privacy_leaks(
     return sorted(set(leaks))
 
 
+def compute_comparison_summary(
+    comp_deduped: dict[str, tuple[dict[str, Any], dict[str, Any]]],
+    display_names: dict[str, str],
+    author_tokens: list[str],
+    all_authors: bool,
+    comp_calendar_days: int,
+    enabled: bool,
+) -> dict[str, Any]:
+    """Compute apples-to-apples prior/baseline period summary using identical dedup, author, and strict LOC rules."""
+    empty = {
+        "has_data": False,
+        "commits": 0,
+        "active_days": 0,
+        "commits_per_active_day": 0.0,
+        "commits_per_calendar_week": 0.0,
+        "programming_code_insertions": 0,
+        "programming_code_deletions": 0,
+        "test_touching_pct": 0.0,
+        "vertical_slice_pct": 0.0,
+        "median_diff_lines": 0.0,
+        "p90_diff_lines": 0.0,
+        "revert_rate_pct": 0.0,
+        "active_repos_count": 0,
+        "active_subsystems_count": 0,
+        "cross_subsystem_2plus_pct": 0.0,
+        "doc_touching_pct": 0.0,
+    }
+    if not enabled or not comp_deduped:
+        return empty
+
+    commits = 0
+    non_merge = 0
+    prog_ins = 0
+    prog_del = 0
+    test_commits = 0
+    doc_commits = 0
+    reverts = 0
+    vslice_non_merge = 0
+    cross2_non_merge = 0
+    days: set[str] = set()
+    active_repos: set[str] = set()
+    active_subsystems: set[tuple[str, str]] = set()
+    diff_sizes: list[int] = []
+
+    for sha in sorted(comp_deduped.keys()):
+        c, meta = comp_deduped[sha]
+        role = classify_commit_author(c, author_tokens, meta["is_owned_repo"], all_authors=all_authors)
+        if role == "third_party":
+            continue
+        disp = display_names[meta["canonical_key"]]
+        commits += 1
+        prog_ins += c["prog_ins"]
+        prog_del += c["prog_del"]
+        if c["test_files_touched"] > 0:
+            test_commits += 1
+        if c["doc_files_touched"] > 0:
+            doc_commits += 1
+        if c["is_revert"]:
+            reverts += 1
+        diff_sizes.append(c["prog_ins"] + c["prog_del"])
+        days.add(c["date"])
+        active_repos.add(disp)
+        sub_list = c.get("subsystems") or ["(root)"]
+        for s in sub_list:
+            active_subsystems.add((disp, s))
+        if not c["is_merge"]:
+            non_merge += 1
+            if c["is_vertical_slice"]:
+                vslice_non_merge += 1
+            if int(c.get("distinct_dirs", 1)) >= 2 or len(sub_list) >= 2:
+                cross2_non_merge += 1
+
+    if commits == 0:
+        return empty
+
+    ad = len(days)
+    cal_weeks = comp_calendar_days / 7.0 if comp_calendar_days > 0 else 0.0
+    return {
+        "has_data": True,
+        "commits": commits,
+        "active_days": ad,
+        "commits_per_active_day": round(commits / ad, 2) if ad else 0.0,
+        "commits_per_calendar_week": round(commits / cal_weeks, 2) if cal_weeks > 0 else 0.0,
+        "programming_code_insertions": prog_ins,
+        "programming_code_deletions": prog_del,
+        "test_touching_pct": round(100.0 * test_commits / commits, 2),
+        "vertical_slice_pct": round(100.0 * vslice_non_merge / non_merge, 2) if non_merge else 0.0,
+        "median_diff_lines": round(statistics.median(diff_sizes), 1) if diff_sizes else 0.0,
+        "p90_diff_lines": compute_percentile(diff_sizes, 90.0),
+        "revert_rate_pct": round(100.0 * reverts / commits, 2),
+        "active_repos_count": len(active_repos),
+        "active_subsystems_count": len(active_subsystems),
+        "cross_subsystem_2plus_pct": round(100.0 * cross2_non_merge / non_merge, 2) if non_merge else 0.0,
+        "doc_touching_pct": round(100.0 * doc_commits / commits, 2),
+    }
+
+
 def analyze_workspace(
     root_dir: pathlib.Path | None = None,
     out_dir: pathlib.Path | None = None,
@@ -1302,9 +1761,35 @@ def analyze_workspace(
     roots: list[pathlib.Path | str] | None = None,
     all_authors: bool = False,
     exclude_names: list[str] | str | None = None,
+    window: str = "all-time",
+    year: int | str | None = None,
+    quarter: str | None = None,
+    since: str | None = None,
+    until: str | None = None,
+    baseline_since: str | None = None,
+    baseline_until: str | None = None,
 ) -> dict[str, Any]:
     if out_dir is None:
         raise ValueError("out_dir is required")
+    privacy_mode = normalize_privacy_mode(privacy_mode)
+    public_share_safe = privacy_mode in ("auto", "strict")
+
+    win_cfg = resolve_window_config(
+        window_preset=window,
+        year=year,
+        quarter=quarter,
+        since=since,
+        until=until,
+        baseline_since=baseline_since,
+        baseline_until=baseline_until,
+        cutoff_iso=cutoff_iso,
+    )
+    win_since = win_cfg["since"]
+    win_until = win_cfg["until"]
+    comp_enabled = win_cfg["comparison_mode"] in ("prior_period", "explicit_baseline")
+    comp_since = win_cfg["comparison_since"]
+    comp_until = win_cfg["comparison_until"]
+
     resolved_roots = normalize_roots(root_dir=root_dir, roots=roots)
     excludes = parse_exclude_names(exclude_names)
 
@@ -1379,6 +1864,7 @@ def analyze_workspace(
 
     # Layer 2 & 3 deduped by SHA (prefer non-worktree owned repo on collision)
     deduped_commits: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
+    comp_deduped_commits: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
 
     for res in repo_results:
         meta = res["meta"]
@@ -1389,23 +1875,35 @@ def analyze_workspace(
             empty_count += 1
 
         for c in res["commits"]:
-            raw_commits += 1
-            if c["is_merge"]:
-                raw_merges += 1
-            raw_code_ins += c["code_ins"]
-            raw_code_del += c["code_del"]
-            raw_tot_ins += c["tot_ins"]
-            raw_files += c["files_touched"]
-
             sha = c["sha"]
-            if sha not in deduped_commits:
-                deduped_commits[sha] = (c, meta)
-            else:
-                _, prev_meta = deduped_commits[sha]
-                if (prev_meta["is_worktree"] and not meta["is_worktree"]) or (
-                    not prev_meta["is_owned_repo"] and meta["is_owned_repo"]
-                ):
+            c_date = c["date"]
+            if _date_in_bounds(c_date, win_since, win_until):
+                raw_commits += 1
+                if c["is_merge"]:
+                    raw_merges += 1
+                raw_code_ins += c["code_ins"]
+                raw_code_del += c["code_del"]
+                raw_tot_ins += c["tot_ins"]
+                raw_files += c["files_touched"]
+
+                if sha not in deduped_commits:
                     deduped_commits[sha] = (c, meta)
+                else:
+                    _, prev_meta = deduped_commits[sha]
+                    if (prev_meta["is_worktree"] and not meta["is_worktree"]) or (
+                        not prev_meta["is_owned_repo"] and meta["is_owned_repo"]
+                    ):
+                        deduped_commits[sha] = (c, meta)
+
+            if comp_enabled and _date_in_bounds(c_date, comp_since, comp_until):
+                if sha not in comp_deduped_commits:
+                    comp_deduped_commits[sha] = (c, meta)
+                else:
+                    _, prev_meta = comp_deduped_commits[sha]
+                    if (prev_meta["is_worktree"] and not meta["is_worktree"]) or (
+                        not prev_meta["is_owned_repo"] and meta["is_owned_repo"]
+                    ):
+                        comp_deduped_commits[sha] = (c, meta)
 
     # Canonical repo inventory & live HEAD snapshot (keyed by unique git object store common_dir_hash)
     canonical_repos: dict[str, dict[str, Any]] = {}
@@ -1445,15 +1943,46 @@ def analyze_workspace(
         "graph_nodes": 0,
         "graph_edges": 0,
     }
-    for r in canonical_repos.values():
+    maestro_live_tracked = False
+    all_oversized_files: list[dict[str, Any]] = []
+    repos_missing_ci: list[str] = []
+    doc_to_code_sprawl_repos: list[dict[str, Any]] = []
+    for ckey, r in canonical_repos.items():
         if not r["meta"]["is_owned_repo"] or not r.get("live"):
             continue
         lv = r["live"]
+        disp = display_names[ckey]
         live_tracked += lv["tracked_files"]
         live_binary += lv["binary_files"]
         live_prog_lines += lv["programming_code_lines"]
         live_code_lines += lv["code_lines"]
         live_total_lines += lv["total_lines"]
+        if lv.get("has_maestro_files"):
+            maestro_live_tracked = True
+        if lv["tracked_files"] > 0 and int(lv.get("ci_workflow_files", 0)) == 0:
+            repos_missing_ci.append(disp)
+        md_count = int(lv.get("md_files", 0))
+        prod_count = int(lv.get("prod_source_files", 0))
+        if md_count > prod_count and md_count >= DOC_SPRAWL_MIN_MD_FILES:
+            doc_to_code_sprawl_repos.append({
+                "repo_display": disp,
+                "md_files": md_count,
+                "prod_files": prod_count,
+                "ratio": round(md_count / max(1, prod_count), 2),
+            })
+        is_private_redacted = public_share_safe and r["meta"]["visibility"] == "private_or_unverified"
+        for cand in lv.get("oversized_candidates", []) or []:
+            if is_private_redacted:
+                ext = pathlib.Path(cand["file"]).suffix.lstrip(".") or "src"
+                file_display = f"<private-repo>/module.{ext}"
+            else:
+                file_display = cand["file"]
+            all_oversized_files.append({
+                "repo_display": disp,
+                "file": file_display,
+                "prod_lines": int(cand["prod_lines"]),
+                "language": cand["language"],
+            })
         for k in live_cx:
             live_cx[k] += int(lv.get("code_complexity", {}).get(k, 0))
         ta = lv.get("trust_artifacts", {})
@@ -1469,6 +1998,16 @@ def analyze_workspace(
             b = live_by_lang.setdefault(lang, {"files": 0, "code_lines": 0, "programming": linfo["programming"]})
             b["files"] += linfo["files"]
             b["code_lines"] += linfo["code_lines"]
+
+    all_oversized_files.sort(key=lambda x: (-x["prod_lines"], x["repo_display"], x["file"]))
+    repos_missing_ci.sort()
+    doc_to_code_sprawl_repos.sort(key=lambda x: (-x["md_files"], x["repo_display"]))
+    debt_hotspots = {
+        "oversized_files": all_oversized_files[:OVERSIZED_FILES_TOP_N],
+        "oversized_files_total_count": len(all_oversized_files),
+        "repos_missing_ci": repos_missing_ci,
+        "doc_to_code_sprawl_repos": doc_to_code_sprawl_repos,
+    }
 
     # Aggregate Layer 2, Layer 3, Layer 4, monthly/daily series, orchestration, quality, repos
     l2_commits = 0
@@ -1767,12 +2306,34 @@ def analyze_workspace(
     sorted_l3_days = sorted(l3_days)
     date_start = sorted_l3_days[0] if sorted_l3_days else None
     date_end = sorted_l3_days[-1] if sorted_l3_days else None
-    if date_start and date_end:
+    if win_since is not None and win_until is not None:
+        calendar_days = win_cfg["calendar_days"]
+    elif date_start and date_end:
         d0 = datetime.date.fromisoformat(date_start)
         d1 = datetime.date.fromisoformat(date_end)
         calendar_days = max(1, (d1 - d0).days + 1)
     else:
         calendar_days = 0
+
+    if win_cfg["since"] is None:
+        win_cfg["since"] = date_start
+    if win_cfg["until"] is None:
+        win_cfg["until"] = date_end
+    if win_cfg["calendar_days"] == 0:
+        win_cfg["calendar_days"] = calendar_days
+
+    comparison_summary = compute_comparison_summary(
+        comp_deduped=comp_deduped_commits,
+        display_names=display_names,
+        author_tokens=author_tokens,
+        all_authors=all_authors,
+        comp_calendar_days=win_cfg["comparison_calendar_days"],
+        enabled=comp_enabled,
+    )
+    maestro_detected = bool(
+        maestro_live_tracked
+        or any(k == "maestro" or k.startswith("maestro_") for k in l3_orch_counts)
+    )
 
     daily_series = []
     for dkey in sorted(daily_map.keys()):
@@ -1854,8 +2415,18 @@ def analyze_workspace(
     telemetry: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "snapshot_cutoff_utc": snapshot_cutoff,
+        "meta": {
+            "schema_version": SCHEMA_VERSION,
+            "privacy_mode": privacy_mode,
+            "public_share_safe": public_share_safe,
+            "maestro_detected": maestro_detected,
+        },
+        "window_config": win_cfg,
+        "comparison_summary": comparison_summary,
         "privacy_policy": {
             "mode": privacy_mode,
+            "privacy_mode": privacy_mode,
+            "public_share_safe": public_share_safe,
             "gh_probe_available": bool(gh_info.get("available")),
             "gh_probe_reason": gh_info.get("reason", ""),
             "private_repos_redacted": len(private_real_names),
@@ -1946,6 +2517,8 @@ def analyze_workspace(
                 "revert_commits": l3_reverts,
                 "revert_rate_pct": round(100.0 * l3_reverts / l3_commits, 2) if l3_commits else 0.0,
                 "median_diff_lines": round(statistics.median(l3_diff_sizes), 1) if l3_diff_sizes else 0.0,
+                "p90_diff_lines": compute_percentile(l3_diff_sizes, 90.0),
+                "maestro_detected": maestro_detected,
             },
             "solo_ownership_split": {
                 "solo_in_owned_repos": {
@@ -1993,6 +2566,7 @@ def analyze_workspace(
                         "systems_ops_per_kloc": round(1000.0 * live_cx["systems_ops"] / max(1, live_cx["prod_non_empty_lines"]), 2),
                     },
                     "trust_boundary_reuse": trust_reuse,
+                    "debt_hotspots": debt_hotspots,
                 },
             },
         },
@@ -2008,7 +2582,7 @@ def analyze_workspace(
     }
 
     # Fail-closed privacy leak gate before writing anything!
-    leaks = assert_zero_privacy_leaks(telemetry, private_real_names, resolved_roots)
+    leaks = assert_zero_privacy_leaks(telemetry, private_real_names, resolved_roots, privacy_mode=privacy_mode)
     if leaks:
         raise RuntimeError(f"Privacy-Closed Gate BLOCKED write due to detected leaks: {leaks}")
 
@@ -2017,6 +2591,7 @@ def analyze_workspace(
         "telemetry_sha256": telemetry_sha,
         "privacy_leak_check": "PASS",
         "leaks_found": 0,
+        "public_share_safe": public_share_safe,
     }
 
     manifest_repos = []
@@ -2038,6 +2613,8 @@ def analyze_workspace(
         "schema_version": SCHEMA_VERSION,
         "snapshot_cutoff_utc": snapshot_cutoff,
         "privacy_mode": privacy_mode,
+        "public_share_safe": public_share_safe,
+        "window_config": win_cfg,
         "private_real_names_count": len(private_real_names),
         "repos": manifest_repos,
     }
@@ -2066,6 +2643,9 @@ def analyze_workspace(
         "manifest_path": str(manifest_path),
         "telemetry_sha256": telemetry_sha,
         "manifest_sha256": manifest_sha,
+        "meta": telemetry["meta"],
+        "window_config": win_cfg,
+        "comparison_summary": comparison_summary,
         "layers": telemetry["layers"],
     }
 
@@ -2279,9 +2859,264 @@ def run_self_test() -> None:
         live_cx = layers["solo_ownership_split"]["owned_live_codebase_snapshot"]["code_complexity"]
         assert live_cx["prod_files_analyzed"] >= 2
         assert live_cx["functions"] >= 1
+        assert raw_obj["schema_version"] == "3.0.0"
+        assert raw_obj["window_config"]["preset"] == "all-time"
+        assert raw_obj["window_config"]["comparison_mode"] == "intra_window_era"
+        assert raw_obj["comparison_summary"]["has_data"] is False
+        assert raw_obj["meta"]["maestro_detected"] is True
+        assert raw_obj["layers"]["solo_and_agent_deduped"]["maestro_detected"] is True
+        assert single_raw["meta"]["maestro_detected"] is False
+
+        # --- Case 5: Quarterly window (--window quarterly --quarter 2026-Q4) with Q3 & Q4 commits + debt_hotspots + Auto Run Docs Maestro detection ---
+        q_ws = base / "quarterly-ws"
+        q_ws.mkdir(parents=True)
+
+        q_priv = q_ws / "QuarterlyStealthApp"
+        q_priv.mkdir()
+        run_git(q_priv, ["init", "-b", "main"])
+        # Commit in 2026-Q1 (outside both Q4 and Q3 — must be excluded from both!)
+        _git_commit_synthetic(
+            q_priv, "src/legacy.py", "def old():\n    return 0\n",
+            "feat: Q1 legacy", "2026-02-01T10:00:00-05:00", "Alex Dev", "alex@example.com"
+        )
+        # Commits in 2026-Q3 (comparison prior period: 2026-07-01..2026-09-30)
+        _git_commit_synthetic(
+            q_priv, "src/alpha/a.py", "def a():\n    return 1\n",
+            "feat: Q3 alpha", "2026-07-10T10:00:00-05:00", "Alex Dev", "alex@example.com"
+        )
+        # Vertical slice + cross-subsystem commit in Q3 (two files in one commit)
+        (q_priv / "src" / "beta").mkdir(parents=True, exist_ok=True)
+        (q_priv / "tests").mkdir(parents=True, exist_ok=True)
+        (q_priv / "src" / "beta" / "b.py").write_text("def b():\n    return 2\n", encoding="utf-8")
+        (q_priv / "tests" / "test_b.py").write_text("def test_b():\n    assert True\n", encoding="utf-8")
+        run_git(q_priv, ["add", "src/beta/b.py", "tests/test_b.py"])
+        env_q3 = git_env()
+        env_q3["GIT_AUTHOR_NAME"] = env_q3["GIT_COMMITTER_NAME"] = "Alex Dev"
+        env_q3["GIT_AUTHOR_EMAIL"] = env_q3["GIT_COMMITTER_EMAIL"] = "alex@example.com"
+        env_q3["GIT_AUTHOR_DATE"] = env_q3["GIT_COMMITTER_DATE"] = "2026-08-15T11:00:00-05:00"
+        subprocess.run(
+            ["git", "-c", "commit.gpgsign=false", "-c", "tag.gpgSign=false", "-C", str(q_priv), "commit", "-m", "feat: Q3 vertical slice"],
+            capture_output=True, text=True, env=env_q3, check=True,
+        )
+        _git_commit_synthetic(
+            q_priv, "docs/notes.md", "# Q3 Notes\n",
+            "Revert \"Q3 doc experiment\"", "2026-09-20T12:00:00-05:00", "Alex Dev", "alex@example.com"
+        )
+
+        # Commits in 2026-Q4 (selected review window: 2026-10-01..2026-12-31)
+        big_py = "\n".join(f"def fn_{i}(x):\n    return x + {i}" for i in range(430)) + "\n"  # 860 non-empty prod lines
+        _git_commit_synthetic(
+            q_priv, "src/monolith.py", big_py,
+            "feat: Q4 monolith", "2026-10-05T10:00:00-05:00", "Alex Dev", "alex@example.com"
+        )
+        # Rust file: 700 prod lines + 250 #[cfg(test)] lines -> MUST NOT trigger >800 oversized_files!
+        rust_mixed = (
+            "\n".join(f"pub fn r_{i}() -> i32 {{ {i} }}" for i in range(700))
+            + "\n#[cfg(test)]\nmod tests {\n"
+            + "\n".join(f"    fn t_{i}() {{ assert_eq!({i}, {i}); }}" for i in range(250))
+            + "\n}\n"
+        )
+        _git_commit_synthetic(
+            q_priv, "src/lib.rs", rust_mixed,
+            "feat: Q4 rust with inline tests", "2026-11-11T10:00:00-05:00", "Alex Dev", "alex@example.com"
+        )
+
+        # Second owned repo with CI workflow + Auto Run Docs/ (triggers maestro_detected without MAESTRO commit msg) + doc sprawl (21 .md vs 1 .py)
+        q_ci = q_ws / "ci-maestro-sprawl"
+        q_ci.mkdir()
+        run_git(q_ci, ["init", "-b", "main"])
+        run_git(q_ci, ["remote", "add", "origin", "https://github.com/alex/ci-maestro-sprawl.git"])
+        (q_ci / "LICENSE").write_text("MIT\n", encoding="utf-8")
+        (q_ci / ".github" / "workflows").mkdir(parents=True, exist_ok=True)
+        (q_ci / ".github" / "workflows" / "ci.yml").write_text("name: CI\non: push\n", encoding="utf-8")
+        (q_ci / "Auto Run Docs").mkdir(parents=True, exist_ok=True)
+        (q_ci / "Auto Run Docs" / "plan.md").write_text("# Plan\n", encoding="utf-8")
+        for idx_md in range(20):
+            (q_ci / "docs").mkdir(parents=True, exist_ok=True)
+            (q_ci / "docs" / f"doc_{idx_md:02d}.md").write_text(f"# Doc {idx_md}\n", encoding="utf-8")
+        (q_ci / "src").mkdir(parents=True, exist_ok=True)
+        (q_ci / "src" / "app.py").write_text("def main():\n    return 1\n", encoding="utf-8")
+        run_git(q_ci, ["add", "."])
+        env_q4 = git_env()
+        env_q4["GIT_AUTHOR_NAME"] = env_q4["GIT_COMMITTER_NAME"] = "Alex Dev"
+        env_q4["GIT_AUTHOR_EMAIL"] = env_q4["GIT_COMMITTER_EMAIL"] = "alex@example.com"
+        env_q4["GIT_AUTHOR_DATE"] = env_q4["GIT_COMMITTER_DATE"] = "2026-12-01T15:00:00-05:00"
+        subprocess.run(
+            ["git", "-c", "commit.gpgsign=false", "-c", "tag.gpgSign=false", "-C", str(q_ci), "commit", "-m", "feat: Q4 ci and docs"],
+            capture_output=True, text=True, env=env_q4, check=True,
+        )
+
+        # Strict privacy quarterly Q4 run
+        out_q4_strict = base / "out-q4-strict"
+        analyze_workspace(
+            root_dir=q_ws,
+            out_dir=out_q4_strict,
+            authors_arg="Alex Dev,alex@example.com",
+            privacy_mode="strict",
+            window="quarterly",
+            quarter="2026-Q4",
+            verify=True,
+        )
+        q4_strict_text = (out_q4_strict / "raw_telemetry.json").read_text(encoding="utf-8")
+        q4_strict = json.loads(q4_strict_text)
+        assert "QuarterlyStealthApp" not in q4_strict_text, "Private repo leaked in strict quarterly mode!"
+        assert "monolith.py" not in q4_strict_text, "Private oversized file path leaked in strict mode!"
+        assert q4_strict["privacy_policy"]["privacy_mode"] == "strict"
+        assert q4_strict["privacy_policy"]["public_share_safe"] is True
+        assert q4_strict["meta"]["public_share_safe"] is True
+        assert q4_strict["meta"]["maestro_detected"] is True
+        assert q4_strict["layers"]["solo_and_agent_deduped"]["maestro_detected"] is True
+
+        wc = q4_strict["window_config"]
+        assert wc == {
+            "preset": "quarterly",
+            "since": "2026-10-01",
+            "until": "2026-12-31",
+            "calendar_days": 92,
+            "comparison_mode": "prior_period",
+            "comparison_since": "2026-07-01",
+            "comparison_until": "2026-09-30",
+            "comparison_calendar_days": 92,
+        }, f"Unexpected window_config: {wc}"
+
+        # Q4 has exactly 3 commits (2 in q_priv + 1 in q_ci); Q1 & Q3 excluded!
+        assert q4_strict["layers"]["solo_and_agent_deduped"]["commits"] == 3, (
+            f"Expected 3 Q4 commits, got {q4_strict['layers']['solo_and_agent_deduped']['commits']}"
+        )
+        cs = q4_strict["comparison_summary"]
+        assert cs["has_data"] is True
+        assert cs["commits"] == 3, f"Expected 3 Q3 comparison commits, got {cs['commits']}"
+        assert cs["active_days"] == 3
+        assert cs["commits_per_active_day"] == 1.0
+        assert cs["programming_code_insertions"] == 6, f"Expected 6 Q3 programming lines (a.py + b.py + test_b.py), got {cs['programming_code_insertions']}"
+        assert cs["test_touching_pct"] == 33.33
+        assert cs["vertical_slice_pct"] == 33.33
+        assert cs["cross_subsystem_2plus_pct"] == 33.33
+        assert cs["revert_rate_pct"] == 33.33
+        assert cs["doc_touching_pct"] == 33.33
+        assert cs["active_repos_count"] == 1
+        assert cs["active_subsystems_count"] >= 3
+        assert cs["p90_diff_lines"] >= cs["median_diff_lines"]
+
+        hotspots_strict = q4_strict["layers"]["solo_ownership_split"]["owned_live_codebase_snapshot"]["debt_hotspots"]
+        assert len(hotspots_strict["oversized_files"]) == 1, f"Expected 1 oversized file (Rust inline tests excluded), got {hotspots_strict['oversized_files']}"
+        assert hotspots_strict["oversized_files"][0]["file"] == "<private-repo>/module.py"
+        assert hotspots_strict["oversized_files"][0]["prod_lines"] == 860
+        assert len(hotspots_strict["repos_missing_ci"]) == 1
+        assert len(hotspots_strict["doc_to_code_sprawl_repos"]) == 1
+        assert hotspots_strict["doc_to_code_sprawl_repos"][0]["md_files"] == 21
+        assert hotspots_strict["doc_to_code_sprawl_repos"][0]["prod_files"] == 1
+
+        # --- Case 6: Custom window + explicit baseline ---
+        out_custom = base / "out-custom"
+        analyze_workspace(
+            root_dir=q_ws,
+            out_dir=out_custom,
+            authors_arg="Alex Dev,alex@example.com",
+            privacy_mode="local",
+            window="custom",
+            since="2026-10-01",
+            until="2026-10-31",
+            baseline_since="2026-07-01",
+            baseline_until="2026-07-31",
+            verify=True,
+        )
+        custom_raw = json.loads((out_custom / "raw_telemetry.json").read_text(encoding="utf-8"))
+        assert custom_raw["window_config"]["preset"] == "custom"
+        assert custom_raw["window_config"]["calendar_days"] == 31
+        assert custom_raw["window_config"]["comparison_mode"] == "explicit_baseline"
+        assert custom_raw["window_config"]["comparison_since"] == "2026-07-01"
+        assert custom_raw["window_config"]["comparison_until"] == "2026-07-31"
+        assert custom_raw["layers"]["solo_and_agent_deduped"]["commits"] == 1
+        assert custom_raw["comparison_summary"]["has_data"] is True
+        assert custom_raw["comparison_summary"]["commits"] == 1
+
+        # --- Case 7: Privacy local vs internal vs strict ---
+        assert custom_raw["privacy_policy"]["privacy_mode"] == "local"
+        assert custom_raw["privacy_policy"]["public_share_safe"] is False
+        assert custom_raw["meta"]["public_share_safe"] is False
+        local_hotspots = custom_raw["layers"]["solo_ownership_split"]["owned_live_codebase_snapshot"]["debt_hotspots"]
+        assert local_hotspots["oversized_files"][0]["repo_display"] == "QuarterlyStealthApp"
+        assert local_hotspots["oversized_files"][0]["file"] == "src/monolith.py"
+        assert "QuarterlyStealthApp" in local_hotspots["repos_missing_ci"]
+        assert "ci-maestro-sprawl" not in local_hotspots["repos_missing_ci"]
+
+        out_internal = base / "out-internal"
+        analyze_workspace(
+            root_dir=q_ws,
+            out_dir=out_internal,
+            authors_arg="Alex Dev,alex@example.com",
+            privacy_mode="internal",
+            window="quarterly",
+            quarter="2026-Q4",
+            verify=True,
+        )
+        internal_raw = json.loads((out_internal / "raw_telemetry.json").read_text(encoding="utf-8"))
+        assert internal_raw["privacy_policy"]["privacy_mode"] == "internal"
+        assert internal_raw["privacy_policy"]["public_share_safe"] is False
+        assert any(r["display_name"] == "QuarterlyStealthApp" for r in internal_raw["repos"])
+
+        # Hostile leak gate tests: $HOME leak blocked in internal mode; hotspot repo name leak blocked in strict mode
+        injected_internal = json.loads(json.dumps(internal_raw))
+        injected_internal["warnings"].append({"code": "test", "message": f"leaked {pathlib.Path.home()}/secret"})
+        internal_leaks = assert_zero_privacy_leaks(injected_internal, ["QuarterlyStealthApp"], [q_ws], privacy_mode="internal")
+        assert "home_directory_path" in internal_leaks, f"Expected $HOME leak catch in internal mode, got {internal_leaks}"
+
+        injected_strict = json.loads(json.dumps(q4_strict))
+        injected_strict["layers"]["solo_ownership_split"]["owned_live_codebase_snapshot"]["debt_hotspots"]["oversized_files"][0]["file"] = "QuarterlyStealthApp/monolith.py"
+        strict_leaks = assert_zero_privacy_leaks(injected_strict, ["QuarterlyStealthApp"], [q_ws], privacy_mode="strict")
+        assert strict_leaks, "Expected strict leak gate to catch injected private repo name in debt_hotspots"
+
+        # Ergonomic --window quarterly --year 2026 --quarter Q1 normalization & legacy --privacy open -> local alias
+        q1_cfg = resolve_window_config(window_preset="quarterly", year=2026, quarter="Q1")
+        assert q1_cfg["preset"] == "quarterly"
+        assert q1_cfg["since"] == "2026-01-01"
+        assert q1_cfg["until"] == "2026-03-31"
+        assert q1_cfg["calendar_days"] == 90
+        assert q1_cfg["comparison_mode"] == "prior_period"
+
+        out_open_alias = base / "out-open-alias"
+        analyze_workspace(
+            root_dir=q_ws,
+            out_dir=out_open_alias,
+            authors_arg="Alex Dev,alex@example.com",
+            privacy_mode="open",
+            window="quarterly",
+            year=2026,
+            quarter="Q1",
+            verify=True,
+        )
+        open_alias_raw = json.loads((out_open_alias / "raw_telemetry.json").read_text(encoding="utf-8"))
+        assert open_alias_raw["privacy_policy"]["privacy_mode"] == "local"
+        assert open_alias_raw["privacy_policy"]["public_share_safe"] is False
+        assert open_alias_raw["meta"]["privacy_mode"] == "local"
+        assert open_alias_raw["meta"]["public_share_safe"] is False
+        assert open_alias_raw["window_config"]["since"] == "2026-01-01"
+        assert open_alias_raw["window_config"]["until"] == "2026-03-31"
+        assert open_alias_raw["layers"]["solo_and_agent_deduped"]["commits"] == 1
+
+        # Hostile CLI/window validation tests (fail-closed)
+        for bad_kwargs in (
+            {"window_preset": "quarterly", "quarter": "2026-Q5"},
+            {"window_preset": "quarterly", "year": 2026, "quarter": "Q5"},
+            {"window_preset": "quarterly", "year": 2025, "quarter": "2026-Q1"},
+            {"window_preset": "quarterly", "year": 2026},
+            {"window_preset": "custom", "since": "2026-12-01", "until": "2026-11-01"},
+            {"window_preset": "custom"},
+            {"window_preset": "annual", "quarter": "2026-Q4"},
+        ):
+            raised = False
+            try:
+                resolve_window_config(**bad_kwargs)
+            except ValueError:
+                raised = True
+            assert raised, f"Expected ValueError for hostile window config: {bad_kwargs}"
+
         print(
-            "analyze_velocity.py --self-test PASS (single-repo, multi-folder overlap dedup, empty/corrupted repos, "
-            "team mode, worktree dedup, subsystem concurrency, strict LOC, complexity vector, .neckbeard.json reuse, privacy leak gate, SHA-256 verified)"
+            "analyze_velocity.py --self-test PASS (schema 3.0.0: single-repo, multi-folder overlap dedup, "
+            "empty/corrupted repos, team mode, worktree dedup, subsystem concurrency, strict LOC, complexity vector, "
+            ".neckbeard.json reuse, quarterly QoQ & custom comparison windows, debt_hotspots, maestro_detected, "
+            "style-aware privacy modes strict/internal/local, hostile fail-closed gates, SHA-256 verified)"
         )
 
 
@@ -2293,7 +3128,14 @@ def main() -> int:
     parser.add_argument("--authors", type=str, default=None, help="Comma-separated author names/emails (default: auto-detect via git config)")
     parser.add_argument("--all-authors", "--team", action="store_true", dest="all_authors", help="Include all human & owned-agent contributors (team/repo-wide health mode)")
     parser.add_argument("--exclude", action="append", dest="exclude_list", default=[], help="Comma-separated folder/repo names to exclude (repeatable)")
-    parser.add_argument("--privacy", choices=("auto", "strict", "open"), default="auto", help="Fail-closed privacy mode (default: auto)")
+    parser.add_argument("--privacy", choices=PRIVACY_CLI_CHOICES, metavar="{auto,strict,internal,local}", default="auto", help="Privacy mode: auto|strict (public-safe) or internal|local (unredacted names) (default: auto)")
+    parser.add_argument("--window", choices=WINDOW_PRESETS, default="all-time", help="Review timeline window preset (default: all-time)")
+    parser.add_argument("--year", type=int, default=None, help="Calendar year YYYY for --window annual or combined with --quarter Q1..Q4 (default: trailing 365 days)")
+    parser.add_argument("--quarter", type=str, default=None, help="Calendar quarter YYYY-Q1..Q4 (or Q1..Q4 with --year YYYY) for --window quarterly (default: trailing 90 days)")
+    parser.add_argument("--since", type=str, default=None, help="Start date YYYY-MM-DD (required for --window custom; optional bound for presets)")
+    parser.add_argument("--until", type=str, default=None, help="End date YYYY-MM-DD (optional bound for any window preset)")
+    parser.add_argument("--baseline-since", type=str, default=None, help="Optional explicit comparison baseline start date YYYY-MM-DD")
+    parser.add_argument("--baseline-until", type=str, default=None, help="Optional explicit comparison baseline end date YYYY-MM-DD")
     parser.add_argument("--cutoff", type=str, default=None, help="Optional ISO-8601 UTC cutoff timestamp")
     parser.add_argument("--verify", action="store_true", help="Re-read and verify canonical SHA-256 digests after write")
     parser.add_argument("--self-test", action="store_true", help="Run built-in deterministic self-test")
@@ -2319,13 +3161,25 @@ def main() -> int:
         verify=args.verify,
         all_authors=args.all_authors,
         exclude_names=args.exclude_list,
+        window=args.window,
+        year=args.year,
+        quarter=args.quarter,
+        since=args.since,
+        until=args.until,
+        baseline_since=args.baseline_since,
+        baseline_until=args.baseline_until,
     )
     print(json.dumps({
         "status": "PASS",
+        "schema_version": SCHEMA_VERSION,
         "telemetry_path": result["telemetry_path"],
         "manifest_path": result["manifest_path"],
         "telemetry_sha256": result["telemetry_sha256"],
         "manifest_sha256": result["manifest_sha256"],
+        "window_config": result["window_config"],
+        "comparison_has_data": result["comparison_summary"]["has_data"],
+        "public_share_safe": result["meta"]["public_share_safe"],
+        "maestro_detected": result["meta"]["maestro_detected"],
         "primary_commits": result["layers"]["solo_and_agent_deduped"]["commits"],
         "active_repos": result["layers"]["solo_and_agent_deduped"]["active_repos_count"],
         "active_subsystems": result["layers"]["solo_and_agent_deduped"]["active_subsystems_count"],
