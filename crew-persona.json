@@ -2,13 +2,26 @@
   "schemaVersion": 1,
   "id": "pacemaker",
   "handle": "PaceMaker",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "kind": "universal",
   "squad": "delivery",
   "pipelinePriority": 125,
   "storeFile": ".pacemaker.json",
   "wireEnvelope": "[PACEMAKER-AUDIT]",
   "pulseEnvelope": "[PACEMAKER-PULSE]",
+  "outputStyles": [
+    "social",
+    "corporate",
+    "personal"
+  ],
+  "windowPresets": [
+    "all-time",
+    "annual",
+    "quarterly",
+    "monthly",
+    "sprint",
+    "custom"
+  ],
   "alterEgos": [
     {
       "id": "carl",

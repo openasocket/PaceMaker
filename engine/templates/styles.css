@@ -1,5 +1,6 @@
 /* ==========================================================================
-   PaceMaker — Editorial Engineering Velocity Report System
+   PaceMaker — Editorial Engineering Velocity Report System (v0.3.0)
+   Styles: social (dark editorial) · corporate (light-first boardroom) · personal (warm craft atelier)
    Palette: Obsidian Slate, Warm Alabaster, Brushed Brass, Forged Copper, Oxidized Teal
    Zero purple/violet hues · Dual dark/light WCAG AA (>= 4.80:1) · 390px mobile zero-overflow
    ========================================================================== */
@@ -75,7 +76,7 @@ button { font: inherit; color: inherit; }
   inset-block-start: 0;
   z-index: 90;
   block-size: var(--nav-h);
-  background: color-mix(in srgb, var(--bg) 88%, transparent);
+  background: color-mix(in srgb, var(--bg) 90%, transparent);
   backdrop-filter: blur(12px);
   border-block-end: 1px solid var(--line);
 }
@@ -104,6 +105,17 @@ button { font: inherit; color: inherit; }
   background: var(--accent);
 }
 
+.style-chip {
+  font-family: var(--font-mono);
+  font-size: 0.68rem;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  padding: 2px 7px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line-strong);
+  color: var(--ink-secondary);
+}
+
 .nav-actions {
   display: flex;
   align-items: center;
@@ -125,6 +137,11 @@ button { font: inherit; color: inherit; }
   color: var(--ink);
   cursor: pointer;
   white-space: nowrap;
+  transition: border-color 160ms ease, transform 160ms ease;
+}
+
+.nav-pill:hover, .theme-toggle:hover {
+  border-color: var(--accent);
 }
 
 .nav-pill--accent {
@@ -133,16 +150,55 @@ button { font: inherit; color: inherit; }
   color: var(--accent-ink);
 }
 
+/* Local-Only Privacy Banner (Personal mode when !public_share_safe) */
+.local-only-banner {
+  background: color-mix(in srgb, var(--copper) 14%, var(--bg-card));
+  border-block-end: 2px solid var(--copper);
+  color: var(--ink);
+  padding-block: 12px;
+}
+
+.local-only-inner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.local-only-tag {
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  padding: 3px 9px;
+  border-radius: var(--radius-sm);
+  background: var(--copper);
+  color: #fffdf9;
+  flex-shrink: 0;
+}
+
+.local-only-text {
+  font-size: 0.9rem;
+  font-weight: 600;
+  margin: 0;
+}
+
 /* Hero */
 .hero {
   position: relative;
-  min-block-size: calc(88svh - var(--nav-h));
+  min-block-size: calc(82svh - var(--nav-h));
   display: flex;
   flex-direction: column;
   justify-content: space-between;
   border-block-end: 1px solid var(--line);
   overflow: hidden;
   isolation: isolate;
+}
+
+:root[data-style="corporate"] .hero {
+  min-block-size: auto;
 }
 
 .hero-media {
@@ -175,8 +231,8 @@ button { font: inherit; color: inherit; }
 }
 
 .hero-body {
-  padding-block: clamp(44px, 7vh, 84px) 32px;
-  max-inline-size: 720px;
+  padding-block: clamp(40px, 6vh, 76px) 32px;
+  max-inline-size: 760px;
 }
 
 .eyebrow {
@@ -201,8 +257,8 @@ button { font: inherit; color: inherit; }
 .hero h1 {
   font-family: var(--font-display);
   font-weight: 500;
-  font-size: clamp(2.35rem, 5vw, 4.3rem);
-  line-height: 1.05;
+  font-size: clamp(2.2rem, 4.8vw, 4.1rem);
+  line-height: 1.06;
   letter-spacing: -0.025em;
   margin: 0 0 20px;
 }
@@ -213,7 +269,7 @@ button { font: inherit; color: inherit; }
   font-size: clamp(0.98rem, 1.3vw, 1.12rem);
   color: var(--ink-secondary);
   margin: 0 0 28px;
-  max-inline-size: 58ch;
+  max-inline-size: 62ch;
 }
 
 .hero-cta-row {
@@ -235,6 +291,12 @@ button { font: inherit; color: inherit; }
   background: var(--bg-card);
   color: var(--ink);
   cursor: pointer;
+  transition: border-color 160ms ease, transform 140ms ease;
+}
+
+.btn:hover {
+  border-color: var(--accent);
+  transform: translateY(-1px);
 }
 
 .btn--primary {
@@ -245,7 +307,7 @@ button { font: inherit; color: inherit; }
 
 .hero-kpi-strip {
   border-block-start: 1px solid var(--line);
-  background: color-mix(in srgb, var(--bg) 88%, transparent);
+  background: color-mix(in srgb, var(--bg) 90%, transparent);
 }
 
 .kpi-grid {
@@ -264,9 +326,9 @@ button { font: inherit; color: inherit; }
 
 .kpi-value {
   font-family: var(--font-mono);
-  font-size: clamp(1.25rem, 2vw, 1.75rem);
+  font-size: clamp(1.2rem, 1.9vw, 1.7rem);
   font-weight: 600;
-  line-height: 1.1;
+  line-height: 1.12;
   letter-spacing: -0.025em;
 }
 
@@ -280,7 +342,7 @@ button { font: inherit; color: inherit; }
 
 /* Sections */
 .report-section {
-  padding-block: clamp(52px, 7vw, 88px);
+  padding-block: clamp(48px, 6.5vw, 82px);
   border-block-end: 1px solid var(--line);
 }
 
@@ -291,13 +353,13 @@ button { font: inherit; color: inherit; }
   grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr);
   gap: 20px 40px;
   align-items: end;
-  margin-block-end: 32px;
+  margin-block-end: 30px;
 }
 
 .section-header h2 {
   font-family: var(--font-display);
   font-weight: 500;
-  font-size: clamp(1.85rem, 3.4vw, 2.85rem);
+  font-size: clamp(1.8rem, 3.2vw, 2.75rem);
   line-height: 1.08;
   letter-spacing: -0.02em;
   margin: 0;
@@ -314,6 +376,14 @@ button { font: inherit; color: inherit; }
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 18px;
+}
+
+.metric-grid--2 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.metric-grid--4 {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
 }
 
 .card {
@@ -335,9 +405,9 @@ button { font: inherit; color: inherit; }
 
 .card-val {
   font-family: var(--font-mono);
-  font-size: clamp(1.65rem, 2.4vw, 2.25rem);
+  font-size: clamp(1.55rem, 2.3vw, 2.15rem);
   font-weight: 700;
-  line-height: 1.1;
+  line-height: 1.12;
   margin: 0 0 8px;
 }
 
@@ -351,6 +421,150 @@ button { font: inherit; color: inherit; }
   font-size: 0.86rem;
   color: var(--ink-secondary);
   margin: 0;
+}
+
+/* Corporate QBR Panels */
+.qbr-roi-panel {
+  display: grid;
+  grid-template-columns: minmax(0, 1.1fr) minmax(0, 0.9fr);
+  gap: 20px;
+  background: var(--bg-card);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  padding: 24px;
+  margin-block: 24px;
+}
+
+.qbr-roi-stats {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.qbr-roi-stat {
+  background: var(--bg-inset);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  padding: 14px;
+}
+
+.severity-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: var(--radius-sm);
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  font-weight: 700;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  border: 1px solid transparent;
+}
+
+.severity-pill--high {
+  background: color-mix(in srgb, var(--copper) 16%, var(--bg-card));
+  border-color: color-mix(in srgb, var(--copper) 50%, transparent);
+  color: var(--copper);
+}
+
+.severity-pill--medium {
+  background: color-mix(in srgb, var(--accent) 16%, var(--bg-card));
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+  color: var(--accent);
+}
+
+.severity-pill--low {
+  background: color-mix(in srgb, var(--teal) 14%, var(--bg-card));
+  border-color: color-mix(in srgb, var(--teal) 42%, transparent);
+  color: var(--teal);
+}
+
+/* Personal Craft Journal Panels */
+.personal-hero-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.05fr) minmax(0, 0.95fr);
+  gap: 20px;
+  margin-block-end: 24px;
+}
+
+.trait-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-block-start: 14px;
+}
+
+.trait-pill {
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  padding: 4px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-inset);
+  border: 1px solid var(--line);
+  color: var(--ink-secondary);
+}
+
+.gauge-bars {
+  display: grid;
+  gap: 12px;
+  margin-block: 16px 14px;
+}
+
+.gauge-row-head {
+  display: flex;
+  justify-content: space-between;
+  font-size: 0.82rem;
+  margin-block-end: 5px;
+}
+
+.gauge-track {
+  block-size: 8px;
+  border-radius: 4px;
+  background: var(--bg-inset);
+  overflow: hidden;
+  border: 1px solid var(--line);
+}
+
+.gauge-fill {
+  block-size: 100%;
+  border-radius: 3px;
+  background: var(--teal);
+}
+
+.gauge-fill--elevated { background: var(--accent); }
+.gauge-fill--risk { background: var(--copper); }
+
+.tidy-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 12px;
+}
+
+.tidy-item {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 14px;
+  align-items: start;
+  padding: 16px 18px;
+  background: var(--bg-card);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+}
+
+.tidy-num {
+  display: inline-grid;
+  place-items: center;
+  inline-size: 28px;
+  block-size: 28px;
+  border-radius: var(--radius-sm);
+  background: var(--accent-soft);
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: var(--accent);
 }
 
 /* Layer Tabs */
@@ -418,6 +632,7 @@ th, td {
   padding: 12px 16px;
   text-align: left;
   border-block-end: 1px solid var(--line);
+  vertical-align: top;
 }
 
 th {
@@ -448,6 +663,24 @@ th {
   color: var(--ink-muted);
 }
 
+.branding-trailer {
+  font-size: 0.78rem;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--accent);
+}
+
+.branding-link {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  font-weight: 600;
+}
+
+.branding-link:hover {
+  color: var(--accent-bright);
+}
+
 /* Crew Quality Radar Panel */
 .radar-header-bar {
   display: flex;
@@ -473,6 +706,7 @@ th {
   letter-spacing: 0.08em;
   text-transform: uppercase;
   border: 1px solid transparent;
+  white-space: nowrap;
 }
 
 .status-pill--healthy {
@@ -510,12 +744,53 @@ th {
 
 @media (max-width: 960px) {
   .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .section-header, .metric-grid, .tab-panel-body { grid-template-columns: minmax(0, 1fr); }
+  .section-header,
+  .metric-grid,
+  .metric-grid--2,
+  .metric-grid--4,
+  .tab-panel-body,
+  .qbr-roi-panel,
+  .personal-hero-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 @media (max-width: 520px) {
   :root { --wrap: min(1220px, 100% - 28px); }
-  .kpi-grid { grid-template-columns: minmax(0, 1fr); }
+  .kpi-grid, .qbr-roi-stats { grid-template-columns: minmax(0, 1fr); }
   .kpi-cell { border-inline-end: none; border-block-end: 1px solid var(--line); }
   .kpi-cell:last-child { border-block-end: none; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* Boardroom & Executive Print Rules */
+@media print {
+  @page { margin: 14mm; }
+  html, body {
+    background: #ffffff !important;
+    color: #161513 !important;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+  .site-header, .hero-cta-row, .hero-media, .hero-scrim { display: none !important; }
+  .hero { min-block-size: auto; border-block-end: 1px solid #d5cec2; }
+  .hero-body { padding-block: 16px; }
+  .report-section { padding-block: 22px; background: #ffffff !important; }
+  .card, .table-scroll, .chart-box, .qbr-roi-panel, .radar-header-bar, .tidy-item, tr {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+  .receipt-box {
+    background: #f6f3ec !important;
+    color: #161513 !important;
+    border-color: #c8c0b2 !important;
+  }
 }

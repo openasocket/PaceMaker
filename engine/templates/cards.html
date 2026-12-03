@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en" data-palette="__THEME_ID__">
+<html lang="en" data-palette="__THEME_ID__" data-style="__STYLE__">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -16,13 +16,15 @@
       --obsidian: #090a0c;
       --alabaster: #f6f3ec;
       --ink-dark: #f4f0e6;
-      --ink-dark-sub: #b2aca0;
+      --ink-dark-sub: #b8b2a6;
       --ink-light: #161513;
       --ink-light-sub: #4f4b44;
       --brass: #d99b4e;
+      --brass-bright: #e8b36b;
       --brass-dark: #7d4b10;
       --copper: #df8358;
       --teal: #5eb2ab;
+      --teal-dark: #245952;
       --font-display: 'Newsreader', 'Iowan Old Style', Georgia, serif;
       --font-sans: 'Plus Jakarta Sans', 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
       --font-mono: 'JetBrains Mono', ui-monospace, Menlo, monospace;
@@ -39,6 +41,8 @@
       print-color-adjust: exact;
     }
 
+    a { color: inherit; }
+
     .gallery-header {
       max-inline-size: 1200px;
       margin: 0 auto 36px;
@@ -48,6 +52,7 @@
       justify-content: space-between;
       align-items: center;
       gap: 16px;
+      flex-wrap: wrap;
     }
 
     .plate-group {
@@ -82,14 +87,14 @@
       position: absolute;
       inset: 0;
       z-index: 1;
-      background: linear-gradient(125deg, rgba(9, 10, 12, 0.94) 0%, rgba(9, 10, 12, 0.78) 65%, rgba(9, 10, 12, 0.92) 100%);
+      background: linear-gradient(125deg, rgba(9, 10, 12, 0.94) 0%, rgba(9, 10, 12, 0.80) 65%, rgba(9, 10, 12, 0.93) 100%);
     }
 
     .plate-scrim-light {
       position: absolute;
       inset: 0;
       z-index: 1;
-      background: linear-gradient(125deg, rgba(246, 243, 236, 0.97) 0%, rgba(246, 243, 236, 0.88) 65%, rgba(246, 243, 236, 0.94) 100%);
+      background: linear-gradient(125deg, rgba(246, 243, 236, 0.97) 0%, rgba(246, 243, 236, 0.90) 65%, rgba(246, 243, 236, 0.95) 100%);
     }
 
     .plate-pad {
@@ -97,7 +102,7 @@
       z-index: 10;
       width: 100%;
       height: 100%;
-      padding: 52px 58px;
+      padding: 50px 58px;
       display: flex;
       flex-direction: column;
       justify-content: space-between;
@@ -106,27 +111,39 @@
     .p-top {
       display: flex;
       justify-content: space-between;
+      align-items: center;
+      gap: 16px;
       font-family: var(--font-mono);
       font-size: 15px;
-      letter-spacing: 0.11em;
+      letter-spacing: 0.10em;
       text-transform: uppercase;
       color: var(--brass);
     }
 
     .p-top--light { color: var(--brass-dark); }
 
+    .p-hero-stat {
+      font-family: var(--font-mono);
+      font-size: 76px;
+      font-weight: 700;
+      line-height: 1.04;
+      letter-spacing: -0.025em;
+      color: var(--brass-bright);
+      margin: 0 0 22px;
+    }
+
     .p-h1 {
       font-family: var(--font-display);
       font-weight: 500;
-      font-size: 56px;
-      line-height: 1.05;
+      font-size: 54px;
+      line-height: 1.06;
       margin: 0 0 18px;
     }
 
-    .p-h1--vert { font-size: 72px; }
+    .p-h1--vert { font-size: 68px; }
 
     .p-sub {
-      font-size: 22px;
+      font-size: 23px;
       line-height: 1.48;
       color: var(--ink-dark-sub);
       margin: 0;
@@ -143,11 +160,11 @@
       border-top: 1px solid rgba(244, 240, 230, 0.18);
     }
 
-    .p-kpi-bar--light { border-top-color: rgba(22, 21, 19, 0.16); }
+    .p-kpi-bar--light { border-top-color: rgba(22, 21, 19, 0.18); }
 
     .p-kpi-v {
       font-family: var(--font-mono);
-      font-size: 30px;
+      font-size: 29px;
       font-weight: 700;
     }
 
@@ -160,19 +177,48 @@
     .p-kpi-l--light { color: var(--ink-light-sub); }
 
     .p-brand-trailer {
-      margin-top: 16px;
+      margin-top: 18px;
+      padding-top: 14px;
+      border-top: 1px solid rgba(244, 240, 230, 0.12);
       display: flex;
       justify-content: space-between;
       align-items: center;
+      gap: 14px;
       font-family: var(--font-mono);
       font-size: 13px;
-      letter-spacing: 0.08em;
-      text-transform: uppercase;
-      color: rgba(244, 240, 230, 0.62);
+      letter-spacing: 0.06em;
+      color: #c2bcb0;
     }
 
     .p-brand-trailer--light {
-      color: rgba(22, 21, 19, 0.62);
+      border-top-color: rgba(22, 21, 19, 0.12);
+      color: #4f4b44;
+    }
+
+    .p-brand-stamp {
+      color: var(--brass-bright);
+      font-weight: 700;
+      text-transform: uppercase;
+    }
+
+    .p-brand-stamp--light {
+      color: var(--brass-dark);
+      font-weight: 700;
+      text-transform: uppercase;
+    }
+
+    .p-brand-link {
+      color: var(--brass-bright);
+      text-decoration: underline;
+      text-underline-offset: 3px;
+      font-weight: 700;
+    }
+
+    .p-brand-link--light {
+      color: var(--brass-dark);
+      text-decoration: underline;
+      text-underline-offset: 3px;
+      font-weight: 700;
     }
 
     /* Native LinkedIn Slideshow PDF Print Mode (?mode=slideshow) */
@@ -215,18 +261,26 @@
       .plate-scroll { overflow: visible; break-after: page; page-break-after: always; }
       .plate-scroll:last-child { break-after: auto; page-break-after: auto; }
     }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        animation-duration: 0.01ms !important;
+        transition-duration: 0.01ms !important;
+      }
+    }
   </style>
   __THEME_CSS__
 </head>
 <body>
   <header class="gallery-header">
     <div>
-      <h1 style="margin:0;font-family:var(--font-display)">PaceMaker LinkedIn Visual Plates (2× DPR + Slideshow PDF)</h1>
-      <p style="margin:6px 0 0;font-family:var(--font-mono);font-size:0.8rem;color:#948e84">1200×628 Landscape · 1080×1350 Portrait Carousel · ?mode=slideshow for LinkedIn PDF</p>
+      <h1 style="margin:0;font-family:var(--font-display);font-weight:500" id="gallery-title">PaceMaker Visual Plates (2× DPR + Slideshow PDF)</h1>
+      <p style="margin:6px 0 0;font-family:var(--font-mono);font-size:0.8rem;color:#b8b2a6" id="gallery-subtitle">2 Landscape (1200×628) · 6 Portrait Carousel Slides (1080×1350) · ?mode=slideshow for LinkedIn PDF</p>
     </div>
-    <div style="display:flex;gap:14px;align-items:center">
-      <a href="?mode=slideshow" style="font-family:var(--font-mono);font-size:0.82rem;color:var(--teal)">Slideshow PDF View</a>
-      <a href="index.html" style="font-family:var(--font-mono);font-size:0.85rem;color:var(--brass)">← Back to Report</a>
+    <div style="display:flex;gap:14px;align-items:center;flex-wrap:wrap" id="gallery-nav">
+      <a href="?mode=slideshow" style="font-family:var(--font-mono);font-size:0.82rem;color:var(--teal);text-decoration:none">Slideshow PDF View</a>
+      <a href="wrapped.html" style="font-family:var(--font-mono);font-size:0.82rem;color:var(--ink-dark);text-decoration:none">Year in Review</a>
+      <a href="index.html" style="font-family:var(--font-mono);font-size:0.85rem;color:var(--brass-bright);text-decoration:none">← Back to Report</a>
     </div>
   </header>
 
@@ -242,6 +296,13 @@
       }
 
       const DATA = JSON.parse(document.getElementById('telemetry-data').textContent || '{}');
+      const style = DATA.meta?.style || document.documentElement.dataset.style || 'social';
+      const windowLabel = DATA.meta?.window_label || 'All-Time';
+      const publicShareSafe = DATA.meta?.public_share_safe !== false;
+      const showBranding = DATA.meta?.branding !== false;
+      const brandingLabel = DATA.meta?.branding_label || '';
+      const maestroUrl = DATA.meta?.maestro_url || null;
+
       const l3 = DATA.layers?.solo_and_agent_deduped || {};
       const live = DATA.layers?.solo_ownership_split?.owned_live_codebase_snapshot || {};
       const inf = DATA.inflection || {};
@@ -249,8 +310,12 @@
       const post = inf.post_window || {};
       const conc = DATA.concurrency || {};
       const radar = DATA.quality_radar || {};
+      const pc = DATA.period_comparison || {};
+      const corp = DATA.corporate_kpi || {};
+      const personal = DATA.personal_retro || {};
+      const social = DATA.social_story || {};
       const cx = DATA.complexity_vector?.commit_structural_post || DATA.complexity_vector?.commit_structural_overall || {};
-      const showBranding = DATA.meta?.branding !== false;
+
       const isBaselineOnly = inf.status === 'baseline_only';
       const useSubsystems = conc.primary_mode === 'subsystems' || Number(l3.active_repos_count || 0) <= 2;
       const concVal = useSubsystems ? (conc.peak_active_subsystems_week || conc.total_active_subsystems || 0) : (conc.peak_active_repos_month || 0);
@@ -261,7 +326,12 @@
         ? `${concVal} parallel code subsystems advancing per week`
         : `${concVal} parallel products advancing per month`;
 
-      const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+      const esc = (s) =>
+        String(s ?? '')
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;');
       const fmtInt = (n) => new Intl.NumberFormat('en-US').format(Math.round(Number(n) || 0));
       const fmtCompact = (n) => {
         const v = Math.abs(Number(n) || 0);
@@ -270,17 +340,199 @@
         return String(Math.round(v));
       };
 
-      const trailerDark = showBranding
-        ? `<div class="p-brand-trailer"><span>Built with Crew · PaceMaker</span><span>Duplicates &amp; third-party code removed</span></div>`
+      if (style === 'corporate') {
+        const nav = document.getElementById('gallery-nav');
+        if (nav) {
+          const deckLink = document.createElement('a');
+          deckLink.href = 'corporate-deck.html';
+          deckLink.style.cssText = 'font-family:var(--font-mono);font-size:0.82rem;color:var(--brass-bright);text-decoration:none';
+          deckLink.textContent = '16:9 Boardroom Deck';
+          nav.prepend(deckLink);
+        }
+      }
+
+      const rightNote = !publicShareSafe
+        ? 'Local personal copy · switch to --style social before sharing'
+        : 'Duplicates & third-party code removed · Privacy-closed';
+
+      const maestroHost = maestroUrl
+        ? (() => { try { return new URL(maestroUrl).host; } catch { return ''; } })()
         : '';
-      const trailerLight = showBranding
-        ? `<div class="p-brand-trailer p-brand-trailer--light"><span>Built with Crew · PaceMaker</span><span>Duplicates &amp; third-party code removed</span></div>`
-        : '';
+
+      const buildTrailer = (isLight) => {
+        if (!showBranding || !brandingLabel) return '';
+        const stampCls = isLight ? 'p-brand-stamp--light' : 'p-brand-stamp';
+        const linkCls = isLight ? 'p-brand-link--light' : 'p-brand-link';
+        const boxCls = isLight ? 'p-brand-trailer p-brand-trailer--light' : 'p-brand-trailer';
+        const brandHtml = maestroUrl && maestroHost
+          ? `<span class="${stampCls}">${esc(brandingLabel)} · <a class="${linkCls}" href="${esc(maestroUrl)}" target="_blank" rel="noopener noreferrer">${esc(maestroHost)}</a></span>`
+          : `<span class="${stampCls}">${esc(brandingLabel)}</span>`;
+        return `<div class="${boxCls}">${brandHtml}<span>${esc(rightNote)}</span></div>`;
+      };
+
+      const trailerDark = buildTrailer(false);
+      const trailerLight = buildTrailer(true);
 
       const geomDark = DATA.meta?.hero_image
         ? `<img class="plate-bg" src="${esc(DATA.meta.hero_image)}" alt="">`
         : `<svg class="plate-bg" viewBox="0 0 1200 628" preserveAspectRatio="none" aria-hidden="true"><rect width="1200" height="628" fill="var(--obsidian, #090a0c)"/><circle cx="980" cy="140" r="280" fill="rgba(217,155,78,0.12)"/><line x1="0" y1="520" x2="1200" y2="120" stroke="rgba(94,178,171,0.16)" stroke-width="2"/></svg>`;
       const geomLight = `<svg class="plate-bg" viewBox="0 0 1200 628" preserveAspectRatio="none" aria-hidden="true"><rect width="1200" height="628" fill="var(--alabaster, #f6f3ec)"/><circle cx="980" cy="140" r="280" fill="rgba(125,75,16,0.08)"/><line x1="0" y1="520" x2="1200" y2="120" stroke="rgba(37,99,94,0.14)" stroke-width="2"/></svg>`;
+
+      // Landscape 1 copy per style
+      const land1Top = style === 'personal'
+        ? `Personal Craft · ${windowLabel}${!publicShareSafe ? ' · LOCAL ONLY' : ''}`
+        : (style === 'corporate'
+          ? `Corporate QBR · ${windowLabel} · RAG ${corp.overall_status || radar.overall_status || 'HEALTHY'}`
+          : (social.window_label ? `Verified Velocity Showcase · ${social.window_label}` : 'Verified Velocity Showcase'));
+
+      const land1H1 = style === 'personal'
+        ? `${personal.archetype || 'Steady Craft Builder'} (${windowLabel})`
+        : (style === 'corporate'
+          ? `${windowLabel} Delivery & Quality Scorecard`
+          : (social.headline || (isBaselineOnly ? 'Delivery & Quality Health Profile' : `${Number(inf.headline_multiplier || 1).toFixed(1)}× Sustained Delivery Step-Change`)));
+
+      const land1Sub = style === 'personal'
+        ? (personal.archetype_detail?.tagline || personal.craft_growth?.summary || 'Private craft reflection pairing verified output, test discipline, and sustainable pace.')
+        : (style === 'corporate'
+          ? (corp.tool_roi_summary?.narrative || 'Decision-grade delivery telemetry anchored to quality guardrails.')
+          : (social.subtitle || `Anchored to a 1.0× self-baseline with ${Number(post.test_touching_pct || 0).toFixed(1)}% test-touching coverage.`));
+
+      // Landscape 2 fourth KPI (zero FTE claims in personal style!)
+      const land2Kpi4Val = style === 'personal'
+        ? (personal.sustainability_gauge?.status || 'BALANCED')
+        : (style === 'corporate'
+          ? (corp.overall_status || radar.overall_status || 'HEALTHY')
+          : (isBaselineOnly ? (radar.overall_status || 'HEALTHY') : `${DATA.benchmarks?.fte_range_low || 0}–${DATA.benchmarks?.fte_range_high || 0} FTE`));
+      const land2Kpi4Label = style === 'personal'
+        ? 'Sustainability'
+        : (style === 'corporate' ? 'QBR RAG Status' : (isBaselineOnly ? 'Quality Radar' : 'Team-Equiv Pace'));
+
+      // Build 6 Portrait Carousel Slides from social_story.cards (with safe fallback)
+      const fallbackCards = [
+        {
+          slide: 1,
+          id: 'headline_lift',
+          eyebrow: windowLabel,
+          title: 'Delivery Pace',
+          stat: isBaselineOnly ? `${Number(DATA.baseline?.rate_commits_per_active_day || 0).toFixed(1)}/day` : `${Number(inf.headline_multiplier || 1).toFixed(1)}×`,
+          copy: land1Sub,
+        },
+        {
+          slide: 2,
+          id: 'verified_volume',
+          eyebrow: 'Verified Output',
+          title: 'Software Shipped',
+          stat: `${fmtInt(l3.commits)} Updates`,
+          copy: `${fmtCompact(l3.programming_code_insertions)} strict programming lines added, backed by ${fmtCompact(live.programming_code_lines)} surviving live lines.`,
+        },
+        {
+          slide: 3,
+          id: 'quality_without_rot',
+          eyebrow: `Quality Radar · ${radar.overall_status || 'HEALTHY'}`,
+          title: 'Built-In Quality',
+          stat: `${Number(post.test_touching_pct || 0).toFixed(0)}% Tested`,
+          copy: `${Number(cx.vertical_slice_pct || 0).toFixed(0)}% of updates paired code and tests together, holding median diff at ${Number(post.median_diff_lines || 0).toFixed(0)} lines.`,
+        },
+        {
+          slide: 4,
+          id: 'parallel_capacity',
+          eyebrow: 'Concurrency',
+          title: useSubsystems ? 'Parallel Architecture' : 'Parallel Product Portfolio',
+          stat: `${concVal}/${useSubsystems ? 'wk' : 'mo'}`,
+          copy: `${concPhrase} without sacrificing verification discipline.`,
+        },
+        {
+          slide: 5,
+          id: 'workflow_leverage',
+          eyebrow: 'Workflow Leverage',
+          title: 'Verified Delivery Health',
+          stat: radar.overall_status || 'HEALTHY',
+          copy: `Quality Radar status is ${radar.overall_status || 'HEALTHY'} with ${Number(l3.co_authored_by_ai_pct || 0).toFixed(0)}% verified lower-bound AI share.`,
+        },
+        {
+          slide: 6,
+          id: 'stack_and_cadence',
+          eyebrow: windowLabel,
+          title: 'Stack & Cadence',
+          stat: `${DATA.half_life?.longest_streak?.days || 0}-Day Streak`,
+          copy: `Sustained across ${fmtInt(l3.active_days)} active shipping days with zero private repository leaks.`,
+        },
+      ];
+
+      const storyCards = Array.isArray(social.cards) && social.cards.length > 0 ? social.cards : fallbackCards;
+      const totalSlides = storyCards.length;
+
+      const cardKpisByIndex = [
+        [
+          { v: fmtInt(l3.commits), l: 'Shipped Updates', c: 'var(--brass-bright)' },
+          { v: fmtCompact(l3.programming_code_insertions), l: 'Strict Prog LOC' },
+          { v: `${Number(post.test_touching_pct || 0).toFixed(1)}%`, l: 'Tested Updates' },
+          { v: `${fmtInt(concVal)}`, l: concUnitShort, c: 'var(--teal)' },
+        ],
+        [
+          { v: fmtInt(l3.commits), l: 'Primary Commits', c: 'var(--brass-bright)' },
+          { v: fmtCompact(live.programming_code_lines), l: 'Live Source LOC' },
+          { v: fmtInt(l3.active_days), l: 'Active Days' },
+          { v: fmtInt(concScopeCount), l: concScopeLabel, c: 'var(--teal)' },
+        ],
+        [
+          { v: `${Number(post.test_touching_pct || 0).toFixed(1)}%`, l: 'Test Coverage', c: 'var(--brass-bright)' },
+          { v: `${Number(cx.vertical_slice_pct || 0).toFixed(0)}%`, l: 'Vertical Slices' },
+          { v: `${Number(post.median_diff_lines || 0).toFixed(0)}`, l: 'Median Lines' },
+          { v: `${Number(post.revert_rate_pct || 0).toFixed(2)}%`, l: 'Revert Rate', c: 'var(--teal)' },
+        ],
+        [
+          { v: `${fmtInt(concVal)}`, l: concUnitShort, c: 'var(--brass-bright)' },
+          { v: fmtInt(concScopeCount), l: concScopeLabel },
+          { v: `${Number(cx.cross_subsystem_2plus_pct || 0).toFixed(0)}%`, l: 'Multi-Module' },
+          { v: `${DATA.half_life?.longest_streak?.days || 0}d`, l: 'Longest Streak', c: 'var(--teal)' },
+        ],
+        [
+          { v: radar.overall_status || 'HEALTHY', l: 'Quality Radar', c: 'var(--brass-bright)' },
+          { v: `${Number(l3.co_authored_by_ai_pct || 0).toFixed(0)}%`, l: 'AI Share (LB)' },
+          { v: `${radar.alerts_count ?? 0}`, l: 'Active Alerts' },
+          { v: `${Number(post.revert_rate_pct || 0).toFixed(2)}%`, l: 'Revert Rate', c: 'var(--teal)' },
+        ],
+        [
+          { v: style === 'personal' ? (personal.sustainability_gauge?.status || 'BALANCED') : (isBaselineOnly ? (radar.overall_status || 'HEALTHY') : `${DATA.benchmarks?.fte_range_low || 0}–${DATA.benchmarks?.fte_range_high || 0} FTE`), l: style === 'personal' ? 'Sustainability' : (isBaselineOnly ? 'Health Radar' : 'Delivery Pace'), c: 'var(--brass-bright)' },
+          { v: fmtInt(concScopeCount), l: concScopeLabel },
+          { v: fmtCompact(live.programming_code_lines), l: 'Live Source LOC' },
+          { v: `${DATA.half_life?.longest_streak?.days || 0}d`, l: 'Best Streak', c: 'var(--teal)' },
+        ],
+      ];
+
+      const carouselHtml = storyCards
+        .map((card, i) => {
+          const slideNum = String(card.slide || i + 1).padStart(2, '0');
+          const totalPad = String(totalSlides).padStart(2, '0');
+          const safeId = String(card.id || `slide-${i + 1}`).replace(/[^a-zA-Z0-9]+/g, '-').toLowerCase();
+          const exportName = `carousel-${slideNum}-${safeId}`;
+          const kpis = cardKpisByIndex[i] || cardKpisByIndex[0];
+          const topRight = !publicShareSafe ? `${slideNum} / ${totalPad} · LOCAL ONLY` : `${slideNum} / ${totalPad} · ${windowLabel}`;
+          return `
+            <div class="plate-scroll plate-wrap--carousel">
+              <section class="export-plate plate-carousel" data-export-name="${esc(exportName)}" data-width="1080" data-height="1350" style="background:var(--obsidian, #090a0c);color:var(--ink-dark, #f4f0e6)">
+                ${geomDark}
+                <div class="plate-scrim-dark"></div>
+                <div class="plate-pad">
+                  <div class="p-top"><span>${esc(card.eyebrow || windowLabel)}</span><span>${esc(topRight)}</span></div>
+                  <div>
+                    <p class="p-hero-stat">${esc(card.stat || '')}</p>
+                    <h2 class="p-h1 p-h1--vert">${esc(card.title || '')}</h2>
+                    <p class="p-sub">${esc(card.copy || '')}</p>
+                  </div>
+                  <div>
+                    <div class="p-kpi-bar">
+                      ${kpis.map((k) => `<div><div class="p-kpi-v"${k.c ? ` style="color:${k.c}"` : ''}>${esc(k.v)}</div><div class="p-kpi-l">${esc(k.l)}</div></div>`).join('')}
+                    </div>
+                    ${trailerDark}
+                  </div>
+                </div>
+              </section>
+            </div>
+          `;
+        })
+        .join('');
 
       const mount = document.getElementById('plates-mount');
       mount.innerHTML = `
@@ -289,16 +541,14 @@
             ${geomDark}
             <div class="plate-scrim-dark"></div>
             <div class="plate-pad">
-              <div class="p-top"><span>${isBaselineOnly ? 'Delivery &amp; Quality Health Profile' : 'Verified Velocity Audit'}</span><span>${esc(DATA.meta?.date_range?.start || '')} → ${esc(DATA.meta?.date_range?.end || '')}</span></div>
+              <div class="p-top"><span>${esc(land1Top)}</span><span>${esc(DATA.meta?.date_range?.start || '')} → ${esc(DATA.meta?.date_range?.end || '')}</span></div>
               <div>
-                <h2 class="p-h1">${isBaselineOnly ? 'Delivery &amp; Quality Health Profile' : `${Number(inf.headline_multiplier || 1).toFixed(1)}× Sustained Delivery Step-Change`}</h2>
-                <p class="p-sub">${isBaselineOnly
-                  ? `Honest 1.0× baseline established at ${Number(DATA.baseline?.rate_commits_per_active_day || 0).toFixed(1)} updates/active-day with ${Number(post.test_touching_pct || 0).toFixed(1)}% test-touching coverage and Quality Radar status ${esc(radar.overall_status || 'HEALTHY')}.`
-                  : `Anchored to a 1.0× self-baseline (${Number(DATA.baseline?.rate_commits_per_active_day || 0).toFixed(1)} → ${Number(post.commits_per_active_day || 0).toFixed(1)} updates/active-day) with ${Number(post.test_touching_pct || 0).toFixed(1)}% test-touching coverage.`}</p>
+                <h2 class="p-h1">${esc(land1H1)}</h2>
+                <p class="p-sub">${esc(land1Sub)}</p>
               </div>
               <div>
                 <div class="p-kpi-bar">
-                  <div><div class="p-kpi-v" style="color:var(--brass)">${isBaselineOnly ? `${Number(DATA.baseline?.rate_commits_per_active_day || 0).toFixed(1)}/d` : `${Number(inf.headline_multiplier || 1).toFixed(1)}×`}</div><div class="p-kpi-l">${isBaselineOnly ? 'Baseline Pace' : 'Step-Change'}</div></div>
+                  <div><div class="p-kpi-v" style="color:var(--brass-bright)">${pc.has_comparison && pc.commits_per_active_day_ratio ? `${Number(pc.commits_per_active_day_ratio).toFixed(1)}×` : (isBaselineOnly ? `${Number(DATA.baseline?.rate_commits_per_active_day || 0).toFixed(1)}/d` : `${Number(inf.headline_multiplier || 1).toFixed(1)}×`)}</div><div class="p-kpi-l">${pc.has_comparison ? esc(pc.period_label || 'Period Lift') : (isBaselineOnly ? 'Baseline Pace' : 'Step-Change')}</div></div>
                   <div><div class="p-kpi-v">${esc(fmtInt(l3.commits))}</div><div class="p-kpi-l">Verified Updates</div></div>
                   <div><div class="p-kpi-v">${esc(fmtCompact(live.programming_code_lines))}</div><div class="p-kpi-l">Strict Live LOC</div></div>
                   <div><div class="p-kpi-v" style="color:var(--teal)">${Number(post.revert_rate_pct || 0).toFixed(2)}%</div><div class="p-kpi-l">Revert Rate</div></div>
@@ -314,17 +564,17 @@
             ${geomLight}
             <div class="plate-scrim-light"></div>
             <div class="plate-pad">
-              <div class="p-top p-top--light"><span>Executive Overview</span><span>4-Layer Reconciled</span></div>
+              <div class="p-top p-top--light"><span>${style === 'personal' ? 'Craft & Sustainability Overview' : 'Executive Overview'} · ${esc(windowLabel)}</span><span>4-Layer Reconciled</span></div>
               <div>
-                <h2 class="p-h1">${isBaselineOnly ? 'Measured Delivery With Quality Guardrails' : 'Workflow Architecture Beats Chat Prompting'}</h2>
-                <p class="p-sub p-sub--light">${esc(concPhrase)} with ${Number(post.test_touching_pct || 0).toFixed(1)}% test-touching rigor and zero private repo leaks.</p>
+                <h2 class="p-h1">${style === 'personal' ? `${esc(personal.archetype || 'Steady Craft Builder')} · ${esc(personal.sustainability_gauge?.status || 'BALANCED')}` : (isBaselineOnly ? 'Measured Delivery With Quality Guardrails' : 'Workflow Architecture Beats Chat Prompting')}</h2>
+                <p class="p-sub p-sub--light">${esc(concPhrase)} with ${Number(post.test_touching_pct || 0).toFixed(1)}% test-touching rigor and ${esc(radar.overall_status || 'HEALTHY')} quality status.</p>
               </div>
               <div>
                 <div class="p-kpi-bar p-kpi-bar--light">
                   <div><div class="p-kpi-v" style="color:var(--brass-dark)">${esc(fmtInt(concScopeCount))}</div><div class="p-kpi-l p-kpi-l--light">${esc(concScopeLabel)}</div></div>
                   <div><div class="p-kpi-v">${isBaselineOnly ? `${Number(post.test_touching_pct || 0).toFixed(0)}%` : `${Number(pre.test_touching_pct || 0).toFixed(0)}% → ${Number(post.test_touching_pct || 0).toFixed(0)}%`}</div><div class="p-kpi-l p-kpi-l--light">Test Coverage</div></div>
                   <div><div class="p-kpi-v">${esc(DATA.half_life?.longest_streak?.days || 0)}d</div><div class="p-kpi-l p-kpi-l--light">Longest Streak</div></div>
-                  <div><div class="p-kpi-v">${isBaselineOnly ? esc(radar.overall_status || 'HEALTHY') : `${esc(DATA.benchmarks?.fte_range_low || 0)}–${esc(DATA.benchmarks?.fte_range_high || 0)} FTE`}</div><div class="p-kpi-l p-kpi-l--light">${isBaselineOnly ? 'Quality Radar' : 'Team-Equiv Pace'}</div></div>
+                  <div><div class="p-kpi-v" style="color:var(--teal-dark)">${esc(land2Kpi4Val)}</div><div class="p-kpi-l p-kpi-l--light">${esc(land2Kpi4Label)}</div></div>
                 </div>
                 ${trailerLight}
               </div>
@@ -332,103 +582,7 @@
           </section>
         </div>
 
-        <div class="plate-scroll plate-wrap--carousel">
-          <section class="export-plate plate-carousel" data-export-name="carousel-01-hook" data-width="1080" data-height="1350" style="background:var(--obsidian, #090a0c);color:var(--ink-dark, #f4f0e6)">
-            ${geomDark}
-            <div class="plate-scrim-dark"></div>
-            <div class="plate-pad">
-              <div class="p-top"><span>01 / 04 · Engineering Health &amp; Velocity</span><span>1.0× Baseline</span></div>
-              <div>
-                <h2 class="p-h1 p-h1--vert">${isBaselineOnly ? 'Delivery &amp; Quality Health Profile' : `${Number(inf.headline_multiplier || 1).toFixed(1)}× Faster Delivery — With Higher Quality`}</h2>
-                <p class="p-sub">${isBaselineOnly
-                  ? 'Honest baseline engineering telemetry pairing delivery cadence with automated test discipline, atomic diff sizing, and complexity guardrails.'
-                  : 'What happens when you stop measuring AI chat seats and start engineering repeatable workflows and specialist AI teams.'}</p>
-              </div>
-              <div>
-                <div class="p-kpi-bar">
-                  <div><div class="p-kpi-v" style="color:var(--brass)">${esc(fmtInt(l3.commits))}</div><div class="p-kpi-l">Shipped Updates</div></div>
-                  <div><div class="p-kpi-v">${esc(fmtCompact(l3.programming_code_insertions))}</div><div class="p-kpi-l">Production Lines</div></div>
-                  <div><div class="p-kpi-v">${Number(post.test_touching_pct || 0).toFixed(1)}%</div><div class="p-kpi-l">Tested Updates</div></div>
-                  <div><div class="p-kpi-v" style="color:var(--teal)">${esc(fmtInt(concVal))}</div><div class="p-kpi-l">${esc(concUnitShort)}</div></div>
-                </div>
-                ${trailerDark}
-              </div>
-            </div>
-          </section>
-        </div>
-
-        <div class="plate-scroll plate-wrap--carousel">
-          <section class="export-plate plate-carousel" data-export-name="carousel-02-inflection" data-width="1080" data-height="1350" style="background:var(--obsidian, #090a0c);color:var(--ink-dark, #f4f0e6)">
-            ${geomDark}
-            <div class="plate-scrim-dark"></div>
-            <div class="plate-pad">
-              <div class="p-top"><span>02 / 04 · ${isBaselineOnly ? 'Baseline Cadence &amp; Architecture' : 'The Workflow Inflection'}</span><span>${esc(inf.date || 'Baseline')}</span></div>
-              <div>
-                <h2 class="p-h1 p-h1--vert">${isBaselineOnly
-                  ? `${Number(DATA.baseline?.rate_commits_per_active_day || 0).toFixed(1)} Updates / Active Day`
-                  : `${Number(DATA.baseline?.rate_commits_per_active_day || 0).toFixed(1)} → ${Number(post.commits_per_active_day || 0).toFixed(1)} Updates / Day`}</h2>
-                <p class="p-sub">${isBaselineOnly
-                  ? `Measured cleanly across ${esc(concPhrase)} without inventing a synthetic multiplier on short history.`
-                  : `Measured against a 1.0× baseline, workflow automation unlocked sustained execution across ${esc(concPhrase)}.`}</p>
-              </div>
-              <div>
-                <div class="p-kpi-bar">
-                  <div><div class="p-kpi-v" style="color:var(--brass)">${isBaselineOnly ? '1.0×' : `${Number(inf.headline_multiplier || 1).toFixed(1)}×`}</div><div class="p-kpi-l">${isBaselineOnly ? 'Honest Baseline' : 'Acceleration'}</div></div>
-                  <div><div class="p-kpi-v">${esc(fmtInt(concVal))}</div><div class="p-kpi-l">${esc(concUnitShort)}</div></div>
-                  <div><div class="p-kpi-v">${esc(DATA.benchmarks?.fte_range_low || 0)}–${esc(DATA.benchmarks?.fte_range_high || 0)} FTE</div><div class="p-kpi-l">Team-Equiv Pace</div></div>
-                  <div><div class="p-kpi-v" style="color:var(--teal)">${esc(DATA.half_life?.longest_streak?.days || 0)}d</div><div class="p-kpi-l">Longest Streak</div></div>
-                </div>
-                ${trailerDark}
-              </div>
-            </div>
-          </section>
-        </div>
-
-        <div class="plate-scroll plate-wrap--carousel">
-          <section class="export-plate plate-carousel" data-export-name="carousel-03-quality" data-width="1080" data-height="1350" style="background:var(--obsidian, #090a0c);color:var(--ink-dark, #f4f0e6)">
-            ${geomDark}
-            <div class="plate-scrim-dark"></div>
-            <div class="plate-pad">
-              <div class="p-top"><span>03 / 04 · Speed Without Shortcuts</span><span>Quality Radar · ${esc(radar.overall_status || 'HEALTHY')}</span></div>
-              <div>
-                <h2 class="p-h1 p-h1--vert">${Number(post.test_touching_pct || 0).toFixed(1)}% Automated Tests · ${Number(cx.vertical_slice_pct || 0).toFixed(0)}% Tested Slices</h2>
-                <p class="p-sub">Real cross-module engineering — not one-line config tweaks — pairing automated tests with smaller, cleaner increments and low rollback rates.</p>
-              </div>
-              <div>
-                <div class="p-kpi-bar">
-                  <div><div class="p-kpi-v" style="color:var(--brass)">${Number(post.test_touching_pct || 0).toFixed(1)}%</div><div class="p-kpi-l">Test Coverage</div></div>
-                  <div><div class="p-kpi-v">${Number(cx.cross_subsystem_2plus_pct || 0).toFixed(0)}%</div><div class="p-kpi-l">Multi-Module</div></div>
-                  <div><div class="p-kpi-v">${Number(post.median_diff_lines || 0).toFixed(0)}</div><div class="p-kpi-l">Median Lines</div></div>
-                  <div><div class="p-kpi-v" style="color:var(--teal)">${Number(post.revert_rate_pct || 0).toFixed(2)}%</div><div class="p-kpi-l">Revert Rate</div></div>
-                </div>
-                ${trailerDark}
-              </div>
-            </div>
-          </section>
-        </div>
-
-        <div class="plate-scroll plate-wrap--carousel">
-          <section class="export-plate plate-carousel" data-export-name="carousel-04-receipt" data-width="1080" data-height="1350" style="background:var(--obsidian, #090a0c);color:var(--ink-dark, #f4f0e6)">
-            ${geomDark}
-            <div class="plate-scrim-dark"></div>
-            <div class="plate-pad">
-              <div class="p-top"><span>04 / 04 · The Executive Takeaway</span><span>Built with Crew · PaceMaker</span></div>
-              <div>
-                <h2 class="p-h1 p-h1--vert">Stop Buying Chat Seats. Engineer the Workflow.</h2>
-                <p class="p-sub">The step-change never comes from handing out chat licenses — it comes from structured workflows, automated verification, and specialist AI teams.</p>
-              </div>
-              <div>
-                <div class="p-kpi-bar">
-                  <div><div class="p-kpi-v" style="color:var(--brass)">${isBaselineOnly ? esc(radar.overall_status || 'HEALTHY') : `${esc(DATA.benchmarks?.fte_range_low || 0)}–${esc(DATA.benchmarks?.fte_range_high || 0)} FTE`}</div><div class="p-kpi-l">${isBaselineOnly ? 'Health Radar' : 'Delivery Pace'}</div></div>
-                  <div><div class="p-kpi-v">${esc(fmtInt(concScopeCount))}</div><div class="p-kpi-l">${esc(concScopeLabel)}</div></div>
-                  <div><div class="p-kpi-v">${esc(fmtCompact(live.programming_code_lines))}</div><div class="p-kpi-l">Live Source LOC</div></div>
-                  <div><div class="p-kpi-v" style="color:var(--teal)">${esc(DATA.half_life?.longest_streak?.days || 0)}d</div><div class="p-kpi-l">Best Streak</div></div>
-                </div>
-                ${trailerDark}
-              </div>
-            </div>
-          </section>
-        </div>
+        ${carouselHtml}
       `;
     })();
   </script>

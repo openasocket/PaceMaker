@@ -1,18 +1,26 @@
 #!/usr/bin/env node
 /**
  * PaceMaker — Portable, Zero-Dependency Node.js + Chrome DevTools Protocol (CDP)
- * 2x DPR Visual Card & Verification Preview Exporter.
+ * Multi-Style 2x DPR Visual Card, Boardroom Deck, PDF & Verification Preview Exporter.
  *
  * Usage:
- *   node engine/render_exports.mjs --report-dir <dir> --out-dir <dir> [--dpr 2]
+ *   node engine/render_exports.mjs \
+ *     --report-dir <dir> [--out-dir <dir>] [--dpr 2] \
+ *     [--style auto|social|corporate|personal] [--chrome <path>] [--include-slideshow]
+ *
+ * Styles:
+ *   - social    : 2x DPR cards (1200x628 + 1080x1350), linkedin-slideshow.pdf (1080x1350), report & wrapped previews
+ *   - corporate : 2x DPR 16:9 boardroom slides (1920x1080), corporate-deck.pdf (16:9), corporate-report.pdf (Letter), previews
+ *   - personal  : desktop previews of index.html & wrapped.html (skips linkedin-slideshow.pdf unless --include-slideshow)
  *
  * Hardening guarantees:
  *   - Sibling-prefix-safe path traversal containment in the loopback HTTP server
+ *   - Automatic file:// fallback when sandbox blocks loopback TCP (net::ERR_ACCESS_DENIED)
  *   - Malformed percent-encoding guarded with try/catch -> 400 Bad Request
  *   - Memoized async cleanup() safe against concurrent SIGINT/SIGTERM + finally
  *   - JSON.stringify-escaped runtime expressions in evalJS (zero selector injection)
- *   - Exits non-zero on 2x DPR mismatch, card overflow, desktop/mobile horizontal overflow,
- *     broken images, console errors, page exceptions, or local network failures
+ *   - Exits non-zero on 2x DPR mismatch, PDF header/page-count mismatch, plate/slide overflow,
+ *     desktop/mobile horizontal overflow, broken images, console errors, page exceptions, or local network failures
  */
 
 import crypto from 'node:crypto';
@@ -22,6 +30,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
+
+const VALID_STYLES = Object.freeze(['auto', 'social', 'corporate', 'personal']);
+const CONCRETE_STYLES = Object.freeze(['social', 'corporate', 'personal']);
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -40,17 +51,33 @@ const MIME_TYPES = {
 };
 
 function parseArgs(argv) {
-  const opts = { reportDir: null, outDir: null, dpr: 2, help: false };
+  const opts = {
+    reportDir: null,
+    outDir: null,
+    dpr: 2,
+    style: 'auto',
+    chrome: null,
+    includeSlideshow: false,
+    help: false,
+  };
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
     if (a === '--help' || a === '-h') opts.help = true;
+    else if (a === '--include-slideshow') opts.includeSlideshow = true;
     else if (a === '--report-dir' && argv[i + 1]) opts.reportDir = path.resolve(argv[++i]);
     else if (a.startsWith('--report-dir=')) opts.reportDir = path.resolve(a.slice('--report-dir='.length));
     else if (a === '--out-dir' && argv[i + 1]) opts.outDir = path.resolve(argv[++i]);
     else if (a.startsWith('--out-dir=')) opts.outDir = path.resolve(a.slice('--out-dir='.length));
     else if (a === '--dpr' && argv[i + 1]) opts.dpr = Math.max(1, Math.min(4, Number(argv[++i]) || 2));
     else if (a.startsWith('--dpr=')) opts.dpr = Math.max(1, Math.min(4, Number(a.slice('--dpr='.length)) || 2));
+    else if (a === '--style' && argv[i + 1]) opts.style = argv[++i];
+    else if (a.startsWith('--style=')) opts.style = a.slice('--style='.length);
+    else if (a === '--chrome' && argv[i + 1]) opts.chrome = path.resolve(argv[++i]);
+    else if (a.startsWith('--chrome=')) opts.chrome = path.resolve(a.slice('--chrome='.length));
     else throw new Error(`Unknown option: ${a}`);
+  }
+  if (!VALID_STYLES.includes(opts.style)) {
+    throw new Error(`Invalid --style "${opts.style}". Expected one of: ${VALID_STYLES.join(', ')}`);
   }
   return opts;
 }
@@ -77,6 +104,104 @@ function formatBytes(bytes) {
   if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
   if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${bytes} B`;
+}
+
+/**
+ * Detect report output style and public_share_safe posture from embedded #telemetry-data JSON
+ * in index.html (or cards.html / corporate-deck.html), <html data-style="...">, or presence of corporate-deck.html.
+ */
+export function detectReportMeta(reportDir, explicitStyle = 'auto') {
+  if (explicitStyle && !VALID_STYLES.includes(explicitStyle)) {
+    throw new Error(`Invalid style "${explicitStyle}". Expected one of: ${VALID_STYLES.join(', ')}`);
+  }
+
+  let detectedStyle = null;
+  let publicShareSafe = true;
+  let privacyMode = null;
+
+  for (const candidate of ['index.html', 'cards.html', 'corporate-deck.html']) {
+    const filePath = path.join(reportDir, candidate);
+    if (!fs.existsSync(filePath)) continue;
+    try {
+      const html = fs.readFileSync(filePath, 'utf8');
+      const jsonMatch = html.match(/<script[^>]*id="telemetry-data"[^>]*>([\s\S]*?)<\/script>/i);
+      if (jsonMatch && jsonMatch[1]) {
+        const parsed = JSON.parse(jsonMatch[1]);
+        const meta = parsed?.meta || {};
+        const policy = meta.privacy_policy || parsed?.privacy_policy || {};
+        const rawMode = String(meta.privacy_mode || policy.privacy_mode || policy.mode || '').trim().toLowerCase();
+        if (rawMode) privacyMode = rawMode;
+
+        if (
+          meta.public_share_safe === false ||
+          policy.public_share_safe === false ||
+          privacyMode === 'local' ||
+          privacyMode === 'internal'
+        ) {
+          publicShareSafe = false;
+        }
+
+        const embeddedStyle = String(meta.style || '').trim().toLowerCase();
+        if (!detectedStyle && CONCRETE_STYLES.includes(embeddedStyle)) {
+          detectedStyle = embeddedStyle;
+        }
+        break;
+      }
+      if (!detectedStyle) {
+        const attrMatch = html.match(/<html\b[^>]*\bdata-style=["'](social|corporate|personal)["']/i);
+        if (attrMatch && attrMatch[1]) {
+          detectedStyle = attrMatch[1].toLowerCase();
+        }
+      }
+    } catch {
+      // fall through to next candidate / heuristic
+    }
+  }
+
+  if (!detectedStyle) {
+    detectedStyle = fs.existsSync(path.join(reportDir, 'corporate-deck.html')) ? 'corporate' : 'social';
+  }
+
+  const resolvedStyle = explicitStyle && explicitStyle !== 'auto' ? explicitStyle : detectedStyle;
+  return {
+    style: resolvedStyle,
+    detected_style: detectedStyle,
+    public_share_safe: publicShareSafe,
+    privacy_mode: privacyMode,
+  };
+}
+
+export function detectReportStyle(reportDir) {
+  return detectReportMeta(reportDir, 'auto').style;
+}
+
+export function sanitizeManifestUrl(rawUrl, reportDir) {
+  if (!rawUrl || typeof rawUrl !== 'string') return '';
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol === 'file:') {
+      const filePath = decodeURIComponent(parsed.pathname);
+      const rel = isPathWithinRoot(reportDir, filePath)
+        ? path.relative(path.resolve(reportDir), path.resolve(filePath))
+        : path.basename(filePath);
+      const normalized = rel.split(path.sep).join('/');
+      return `${normalized}${parsed.search || ''}`;
+    }
+    if (parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost') {
+      const cleanPath = decodeURIComponent(parsed.pathname).replace(/^\/+/, '') || 'index.html';
+      return `${cleanPath}${parsed.search || ''}`;
+    }
+    return rawUrl;
+  } catch {
+    return path.basename(rawUrl);
+  }
+}
+
+function toSafeRelPath(baseRoot, targetPath) {
+  const rel = isPathWithinRoot(baseRoot, targetPath)
+    ? path.relative(path.resolve(baseRoot), path.resolve(targetPath))
+    : path.basename(targetPath);
+  return rel.split(path.sep).join('/');
 }
 
 function findPlaywrightBinaries() {
@@ -131,14 +256,15 @@ function findPlaywrightBinaries() {
   return candidates;
 }
 
-function resolveBrowserBinary() {
-  if (process.env.CHROME_BIN) {
-    if (!fs.existsSync(process.env.CHROME_BIN)) {
-      throw new Error(`CHROME_BIN does not exist: ${process.env.CHROME_BIN}`);
+export function resolveBrowserBinary(chromePath = null) {
+  const explicit = chromePath || process.env.CHROME_BIN || null;
+  if (explicit) {
+    if (!fs.existsSync(explicit)) {
+      throw new Error(`Chrome binary does not exist: ${explicit}`);
     }
     return {
-      path: process.env.CHROME_BIN,
-      isHeadlessShell: path.basename(process.env.CHROME_BIN).includes('headless-shell'),
+      path: explicit,
+      isHeadlessShell: path.basename(explicit).includes('headless-shell'),
     };
   }
 
@@ -154,7 +280,7 @@ function resolveBrowserBinary() {
     if (fs.existsSync(cand.path)) return cand;
   }
 
-  throw new Error('No Chrome/Chromium binary found. Set CHROME_BIN or install Google Chrome / Playwright Chromium.');
+  throw new Error('No Chrome/Chromium binary found. Pass --chrome <path>, set CHROME_BIN, or install Google Chrome / Playwright Chromium.');
 }
 
 /**
@@ -470,7 +596,7 @@ async function waitForAssetsAndFonts(cdp, sessionId) {
   );
 }
 
-async function openPageSession(cdp, url, viewport) {
+async function openPageSession(cdp, url, viewport, reportDir) {
   const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank' });
   const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
   await cdp.send('Page.enable', {}, sessionId);
@@ -480,7 +606,7 @@ async function openPageSession(cdp, url, viewport) {
   await setViewport(cdp, sessionId, viewport);
 
   const health = {
-    url,
+    url: sanitizeManifestUrl(url, reportDir),
     console_errors: [],
     page_exceptions: [],
     local_network_failures: [],
@@ -495,7 +621,11 @@ async function openPageSession(cdp, url, viewport) {
     if (p.canceled) return;
     const reqUrl = reqUrls.get(p.requestId) || '(unknown)';
     const isLocal = reqUrl.startsWith('http://127.0.0.1') || reqUrl.startsWith('file://');
-    const entry = { url: reqUrl, type: p.type || 'unknown', errorText: p.errorText || 'loadingFailed' };
+    const entry = {
+      url: isLocal ? sanitizeManifestUrl(reqUrl, reportDir) : reqUrl,
+      type: p.type || 'unknown',
+      errorText: p.errorText || 'loadingFailed',
+    };
     if (isLocal) health.local_network_failures.push(entry);
     else health.external_network_warnings.push(entry);
   });
@@ -514,13 +644,33 @@ async function openPageSession(cdp, url, viewport) {
   if (navResult.errorText) {
     loadWait.cancel();
     await closePageSession(cdp, targetId);
-    const err = new Error(`Navigation failed for ${url}: ${navResult.errorText}`);
+    const err = new Error(`Navigation failed for ${sanitizeManifestUrl(url, reportDir)}: ${navResult.errorText}`);
     err.cdpErrorText = navResult.errorText;
     throw err;
   }
   await loadWait.promise;
   await waitForAssetsAndFonts(cdp, sessionId);
   return { targetId, sessionId, health };
+}
+
+async function openPageWithTransportFallback(cdp, transportState, reportDir, relUrlPath, viewport) {
+  const url = `${transportState.baseUrl}/${relUrlPath.replace(/^\/+/, '')}`;
+  try {
+    return await openPageSession(cdp, url, viewport, reportDir);
+  } catch (err) {
+    if (
+      transportState.transport === 'http-loopback' &&
+      (err.cdpErrorText === 'net::ERR_ACCESS_DENIED' ||
+        err.cdpErrorText === 'net::ERR_CONNECTION_REFUSED' ||
+        err.cdpErrorText === 'net::ERR_ADDRESS_UNREACHABLE')
+    ) {
+      transportState.baseUrl = pathToFileURL(reportDir).href.replace(/\/$/, '');
+      transportState.transport = 'file-url-fallback';
+      const fallbackUrl = `${transportState.baseUrl}/${relUrlPath.replace(/^\/+/, '')}`;
+      return await openPageSession(cdp, fallbackUrl, viewport, reportDir);
+    }
+    throw err;
+  }
 }
 
 async function closePageSession(cdp, targetId) {
@@ -555,7 +705,7 @@ async function capturePng(cdp, sessionId, outPath, baseRoot, options = {}) {
   fs.writeFileSync(outPath, buf);
   return {
     path: outPath,
-    relPath: path.relative(baseRoot, outPath),
+    relPath: toSafeRelPath(baseRoot, outPath),
     actual_px: readPngDimensions(buf),
     file_size_bytes: buf.length,
     file_size_fmt: formatBytes(buf.length),
@@ -563,96 +713,300 @@ async function capturePng(cdp, sessionId, outPath, baseRoot, options = {}) {
   };
 }
 
-async function renderCards(cdp, baseUrl, reportDir, exportsDir, dpr) {
-  const url = `${baseUrl}/cards.html`;
-  const { targetId, sessionId, health } = await openPageSession(cdp, url, {
-    width: 1500,
-    height: 1500,
-    deviceScaleFactor: dpr,
-    mobile: false,
-  });
+export function inspectPdfBuffer(buf) {
+  const headerOk = buf.length >= 8 && buf.subarray(0, 5).toString('ascii') === '%PDF-';
+  const rawLatin = buf.toString('latin1');
+  // Count PDF leaf page objects (/Type /Page but NOT /Type /Pages)
+  const pageMatches = rawLatin.match(/\/Type\s*\/Page\b(?!s)/g) || [];
+  const pagesCountMatches = [...rawLatin.matchAll(/\/Type\s*\/Pages\b[\s\S]{0,200}?\/Count\s+(\d+)/g)].map(
+    (m) => Number(m[1])
+  );
+  const maxCatalogCount = pagesCountMatches.length > 0 ? Math.max(...pagesCountMatches) : null;
+  const pageCount = pageMatches.length > 0 ? pageMatches.length : (maxCatalogCount ?? 0);
+  return {
+    pdf_header_verified: headerOk,
+    page_count: pageCount,
+  };
+}
+
+async function captureExportPlates(cdp, sessionId, reportDir, exportsDir, dpr, sourceLabel) {
+  const plates = await evalJS(
+    cdp,
+    sessionId,
+    `Array.from(document.querySelectorAll('[data-export-name]')).map((el) => {
+      const rect = el.getBoundingClientRect();
+      return {
+        name: el.getAttribute('data-export-name'),
+        expectedWidth: Number(el.getAttribute('data-width')) || Math.round(rect.width),
+        expectedHeight: Number(el.getAttribute('data-height')) || Math.round(rect.height),
+        overflow: {
+          hasHorizontalOverflow: el.scrollWidth > el.clientWidth + 1,
+          hasVerticalOverflow: el.scrollHeight > el.clientHeight + 1,
+        },
+      };
+    })`
+  );
+
+  if (!plates || plates.length === 0) {
+    throw new Error(`No [data-export-name] elements found on ${sourceLabel}`);
+  }
+
+  const results = [];
+  for (const plate of plates) {
+    const box = await evalJS(
+      cdp,
+      sessionId,
+      `((targetName) => {
+        const el = Array.from(document.querySelectorAll('[data-export-name]')).find(
+          (n) => n.getAttribute('data-export-name') === targetName
+        );
+        if (!el) throw new Error('Plate not found: ' + targetName);
+        el.scrollIntoView({ behavior: 'instant', block: 'start', inline: 'start' });
+        const r = el.getBoundingClientRect();
+        return { x: r.left + window.scrollX, y: r.top + window.scrollY };
+      })(${JSON.stringify(plate.name)})`
+    );
+    await sleep(60);
+
+    const safeName = String(plate.name).replace(/[^a-zA-Z0-9._-]/g, '_');
+    const shot = await capturePng(cdp, sessionId, path.join(exportsDir, `${safeName}.png`), reportDir, {
+      captureBeyondViewport: true,
+      clip: { x: box.x, y: box.y, width: plate.expectedWidth, height: plate.expectedHeight, scale: 1 },
+    });
+
+    const expectedPxW = plate.expectedWidth * dpr;
+    const expectedPxH = plate.expectedHeight * dpr;
+    results.push({
+      name: plate.name,
+      file: shot.relPath,
+      expected_css_px: { width: plate.expectedWidth, height: plate.expectedHeight },
+      expected_dpr_px: { width: expectedPxW, height: expectedPxH },
+      actual_px: shot.actual_px,
+      dpr_verified: shot.actual_px.width === expectedPxW && shot.actual_px.height === expectedPxH,
+      file_size_bytes: shot.file_size_bytes,
+      file_size_fmt: shot.file_size_fmt,
+      sha256: shot.sha256,
+      overflow_check: plate.overflow,
+    });
+  }
+  return results;
+}
+
+async function renderCards(cdp, transportState, reportDir, exportsDir, dpr) {
+  const { targetId, sessionId, health } = await openPageWithTransportFallback(
+    cdp,
+    transportState,
+    reportDir,
+    'cards.html',
+    { width: 1500, height: 1500, deviceScaleFactor: dpr, mobile: false }
+  );
 
   try {
     const imgAudit = await auditImages(cdp, sessionId);
     health.images_checked = imgAudit.total;
     health.images_broken = imgAudit.broken;
 
-    const plates = await evalJS(
-      cdp,
-      sessionId,
-      `Array.from(document.querySelectorAll('[data-export-name]')).map((el) => {
-        const rect = el.getBoundingClientRect();
-        return {
-          name: el.getAttribute('data-export-name'),
-          expectedWidth: Number(el.getAttribute('data-width')) || Math.round(rect.width),
-          expectedHeight: Number(el.getAttribute('data-height')) || Math.round(rect.height),
-          overflow: {
-            hasHorizontalOverflow: el.scrollWidth > el.clientWidth + 1,
-            hasVerticalOverflow: el.scrollHeight > el.clientHeight + 1,
-          },
-        };
-      })`
-    );
-
-    if (!plates || plates.length === 0) {
-      throw new Error(`No [data-export-name] elements found on ${url}`);
-    }
-
-    const results = [];
-    for (const plate of plates) {
-      const box = await evalJS(
-        cdp,
-        sessionId,
-        `((targetName) => {
-          const el = Array.from(document.querySelectorAll('[data-export-name]')).find(
-            (n) => n.getAttribute('data-export-name') === targetName
-          );
-          if (!el) throw new Error('Plate not found: ' + targetName);
-          el.scrollIntoView({ behavior: 'instant', block: 'start', inline: 'start' });
-          const r = el.getBoundingClientRect();
-          return { x: r.left + window.scrollX, y: r.top + window.scrollY };
-        })(${JSON.stringify(plate.name)})`
-      );
-      await sleep(60);
-
-      const safeName = String(plate.name).replace(/[^a-zA-Z0-9._-]/g, '_');
-      const shot = await capturePng(cdp, sessionId, path.join(exportsDir, `${safeName}.png`), reportDir, {
-        captureBeyondViewport: true,
-        clip: { x: box.x, y: box.y, width: plate.expectedWidth, height: plate.expectedHeight, scale: 1 },
-      });
-
-      const expectedPxW = plate.expectedWidth * dpr;
-      const expectedPxH = plate.expectedHeight * dpr;
-      results.push({
-        name: plate.name,
-        file: shot.relPath,
-        expected_css_px: { width: plate.expectedWidth, height: plate.expectedHeight },
-        expected_dpr_px: { width: expectedPxW, height: expectedPxH },
-        actual_px: shot.actual_px,
-        dpr_verified: shot.actual_px.width === expectedPxW && shot.actual_px.height === expectedPxH,
-        file_size_bytes: shot.file_size_bytes,
-        file_size_fmt: shot.file_size_fmt,
-        sha256: shot.sha256,
-        overflow_check: plate.overflow,
-      });
-    }
-    return { cards: results, health };
+    const cards = await captureExportPlates(cdp, sessionId, reportDir, exportsDir, dpr, 'cards.html');
+    return { cards, health };
   } finally {
     await closePageSession(cdp, targetId);
   }
 }
 
-async function renderReportPreviews(cdp, baseUrl, reportDir, previewsDir, dpr) {
-  const url = `${baseUrl}/index.html`;
+async function renderSlideshowPdf(cdp, transportState, reportDir, exportsDir, expectedPageCount) {
+  const session = await openPageWithTransportFallback(
+    cdp,
+    transportState,
+    reportDir,
+    'cards.html?mode=slideshow',
+    { width: 1080, height: 1350, deviceScaleFactor: 2, mobile: false }
+  );
+
+  try {
+    const imgAudit = await auditImages(cdp, session.sessionId);
+    session.health.images_checked = imgAudit.total;
+    session.health.images_broken = imgAudit.broken;
+
+    const slideCount = await evalJS(
+      cdp,
+      session.sessionId,
+      `document.querySelectorAll('[data-export-name^="carousel-"]').length || document.querySelectorAll('.plate-wrap--carousel [data-export-name]').length`
+    );
+    const targetPages = expectedPageCount || slideCount || 1;
+    const { data } = await cdp.send(
+      'Page.printToPDF',
+      {
+        paperWidth: 1080 / 96,
+        paperHeight: 1350 / 96,
+        marginTop: 0,
+        marginBottom: 0,
+        marginLeft: 0,
+        marginRight: 0,
+        printBackground: true,
+        preferCSSPageSize: true,
+        scale: 1,
+      },
+      session.sessionId,
+      45000
+    );
+    const buf = Buffer.from(data, 'base64');
+    const outPath = path.join(exportsDir, 'linkedin-slideshow.pdf');
+    fs.mkdirSync(path.dirname(outPath), { recursive: true });
+    fs.writeFileSync(outPath, buf);
+    const pdfCheck = inspectPdfBuffer(buf);
+    return {
+      pdf: {
+        file: toSafeRelPath(reportDir, outPath),
+        file_size_bytes: buf.length,
+        file_size_fmt: formatBytes(buf.length),
+        sha256: sha256(buf),
+        expected_page_count: targetPages,
+        page_count: pdfCheck.page_count,
+        pdf_header_verified: pdfCheck.pdf_header_verified,
+        exact_page_count_verified: pdfCheck.page_count === targetPages,
+      },
+      health: session.health,
+    };
+  } finally {
+    await closePageSession(cdp, session.targetId);
+  }
+}
+
+async function renderCorporateDeck(cdp, transportState, reportDir, exportsDir, dpr) {
+  const session = await openPageWithTransportFallback(
+    cdp,
+    transportState,
+    reportDir,
+    'corporate-deck.html?mode=slideshow',
+    { width: 1920, height: 1080, deviceScaleFactor: dpr, mobile: false }
+  );
+
+  try {
+    const imgAudit = await auditImages(cdp, session.sessionId);
+    session.health.images_checked = imgAudit.total;
+    session.health.images_broken = imgAudit.broken;
+
+    const slides = await captureExportPlates(
+      cdp,
+      session.sessionId,
+      reportDir,
+      exportsDir,
+      dpr,
+      'corporate-deck.html'
+    );
+
+    const { data } = await cdp.send(
+      'Page.printToPDF',
+      {
+        paperWidth: 1920 / 96,
+        paperHeight: 1080 / 96,
+        marginTop: 0,
+        marginBottom: 0,
+        marginLeft: 0,
+        marginRight: 0,
+        printBackground: true,
+        preferCSSPageSize: true,
+        scale: 1,
+      },
+      session.sessionId,
+      45000
+    );
+
+    const buf = Buffer.from(data, 'base64');
+    const outPath = path.join(exportsDir, 'corporate-deck.pdf');
+    fs.mkdirSync(path.dirname(outPath), { recursive: true });
+    fs.writeFileSync(outPath, buf);
+    const pdfCheck = inspectPdfBuffer(buf);
+    const targetPages = slides.length;
+
+    return {
+      slides,
+      pdf: {
+        file: toSafeRelPath(reportDir, outPath),
+        file_size_bytes: buf.length,
+        file_size_fmt: formatBytes(buf.length),
+        sha256: sha256(buf),
+        expected_page_count: targetPages,
+        page_count: pdfCheck.page_count,
+        pdf_header_verified: pdfCheck.pdf_header_verified,
+        exact_page_count_verified: pdfCheck.page_count === targetPages,
+      },
+      health: session.health,
+    };
+  } finally {
+    await closePageSession(cdp, session.targetId);
+  }
+}
+
+async function renderCorporateReportPdf(cdp, transportState, reportDir, exportsDir) {
+  const session = await openPageWithTransportFallback(
+    cdp,
+    transportState,
+    reportDir,
+    'index.html',
+    { width: 1280, height: 900, deviceScaleFactor: 2, mobile: false }
+  );
+
+  try {
+    const imgAudit = await auditImages(cdp, session.sessionId);
+    session.health.images_checked = imgAudit.total;
+    session.health.images_broken = imgAudit.broken;
+
+    const { data } = await cdp.send(
+      'Page.printToPDF',
+      {
+        paperWidth: 8.5,
+        paperHeight: 11,
+        marginTop: 0.45,
+        marginBottom: 0.45,
+        marginLeft: 0.45,
+        marginRight: 0.45,
+        printBackground: true,
+        preferCSSPageSize: false,
+      },
+      session.sessionId,
+      45000
+    );
+
+    const buf = Buffer.from(data, 'base64');
+    const outPath = path.join(exportsDir, 'corporate-report.pdf');
+    fs.mkdirSync(path.dirname(outPath), { recursive: true });
+    fs.writeFileSync(outPath, buf);
+    const pdfCheck = inspectPdfBuffer(buf);
+
+    return {
+      pdf: {
+        file: toSafeRelPath(reportDir, outPath),
+        file_size_bytes: buf.length,
+        file_size_fmt: formatBytes(buf.length),
+        sha256: sha256(buf),
+        page_count: pdfCheck.page_count,
+        pdf_header_verified: pdfCheck.pdf_header_verified,
+        min_pages_verified: pdfCheck.page_count >= 1,
+      },
+      health: session.health,
+    };
+  } finally {
+    await closePageSession(cdp, session.targetId);
+  }
+}
+
+async function renderReportPreviews(cdp, transportState, reportDir, previewsDir, dpr) {
   const previews = [];
 
-  const desktop = await openPageSession(cdp, url, { width: 1440, height: 900, deviceScaleFactor: dpr, mobile: false });
+  const desktop = await openPageWithTransportFallback(
+    cdp,
+    transportState,
+    reportDir,
+    'index.html',
+    { width: 1440, height: 900, deviceScaleFactor: dpr, mobile: false }
+  );
   try {
     const metrics = await evalJS(
       cdp,
       desktop.sessionId,
       `({
-        theme: document.documentElement.dataset.theme || '',
+        theme: document.documentElement.dataset.theme || 'dark',
         scrollWidth: document.documentElement.scrollWidth,
         scrollHeight: document.documentElement.scrollHeight,
       })`
@@ -662,30 +1016,60 @@ async function renderReportPreviews(cdp, baseUrl, reportDir, previewsDir, dpr) {
     desktop.health.images_broken = imgAudit.broken;
     desktop.health.desktop_1440_horizontal_overflow = metrics.scrollWidth > 1440;
 
-    const darkShot = await capturePng(cdp, desktop.sessionId, path.join(previewsDir, 'report-dark-1440.png'), reportDir);
-    previews.push({ name: 'report-dark-1440', file: darkShot.relPath, actual_px: darkShot.actual_px, sha256: darkShot.sha256 });
+    const firstTheme = metrics.theme === 'light' ? 'light' : 'dark';
+    const secondTheme = firstTheme === 'light' ? 'dark' : 'light';
+
+    const firstShot = await capturePng(
+      cdp,
+      desktop.sessionId,
+      path.join(previewsDir, `report-${firstTheme}-1440.png`),
+      reportDir
+    );
+    previews.push({
+      name: `report-${firstTheme}-1440`,
+      file: firstShot.relPath,
+      actual_px: firstShot.actual_px,
+      sha256: firstShot.sha256,
+    });
 
     await evalJS(
       cdp,
       desktop.sessionId,
-      `(async () => {
+      `(async (targetTheme) => {
         const btn = document.getElementById('theme-toggle');
-        if (btn && document.documentElement.dataset.theme !== 'light') btn.click();
+        if (btn && document.documentElement.dataset.theme !== targetTheme) btn.click();
         await new Promise((r) => setTimeout(r, 200));
-      })()`
+      })(${JSON.stringify(secondTheme)})`
     );
-    const lightShot = await capturePng(cdp, desktop.sessionId, path.join(previewsDir, 'report-light-1440.png'), reportDir);
-    previews.push({ name: 'report-light-1440', file: lightShot.relPath, actual_px: lightShot.actual_px, sha256: lightShot.sha256 });
+    const secondShot = await capturePng(
+      cdp,
+      desktop.sessionId,
+      path.join(previewsDir, `report-${secondTheme}-1440.png`),
+      reportDir
+    );
+    previews.push({
+      name: `report-${secondTheme}-1440`,
+      file: secondShot.relPath,
+      actual_px: secondShot.actual_px,
+      sha256: secondShot.sha256,
+    });
   } finally {
     await closePageSession(cdp, desktop.targetId);
   }
 
-  const mobile = await openPageSession(cdp, url, { width: 390, height: 844, deviceScaleFactor: dpr, mobile: true });
+  const mobile = await openPageWithTransportFallback(
+    cdp,
+    transportState,
+    reportDir,
+    'index.html',
+    { width: 390, height: 844, deviceScaleFactor: dpr, mobile: true }
+  );
   try {
     const mState = await evalJS(
       cdp,
       mobile.sessionId,
       `({
+        theme: document.documentElement.dataset.theme || 'dark',
         scrollWidth: document.documentElement.scrollWidth,
         horizontal_overflow: document.documentElement.scrollWidth > 390,
       })`
@@ -694,8 +1078,18 @@ async function renderReportPreviews(cdp, baseUrl, reportDir, previewsDir, dpr) {
     mobile.health.images_checked = mImg.total;
     mobile.health.images_broken = mImg.broken;
     mobile.health.mobile_390_horizontal_overflow = mState.horizontal_overflow;
-    const mobShot = await capturePng(cdp, mobile.sessionId, path.join(previewsDir, 'report-dark-390.png'), reportDir);
-    previews.push({ name: 'report-dark-390', file: mobShot.relPath, actual_px: mobShot.actual_px, sha256: mobShot.sha256 });
+    const mobShot = await capturePng(
+      cdp,
+      mobile.sessionId,
+      path.join(previewsDir, `report-${mState.theme === 'light' ? 'light' : 'dark'}-390.png`),
+      reportDir
+    );
+    previews.push({
+      name: `report-${mState.theme === 'light' ? 'light' : 'dark'}-390`,
+      file: mobShot.relPath,
+      actual_px: mobShot.actual_px,
+      sha256: mobShot.sha256,
+    });
   } finally {
     await closePageSession(cdp, mobile.targetId);
   }
@@ -703,9 +1097,14 @@ async function renderReportPreviews(cdp, baseUrl, reportDir, previewsDir, dpr) {
   return { previews, health: { index_desktop: desktop.health, index_mobile: mobile.health } };
 }
 
-async function renderWrappedPreviews(cdp, baseUrl, reportDir, previewsDir, dpr) {
-  const url = `${baseUrl}/wrapped.html`;
-  const session = await openPageSession(cdp, url, { width: 1440, height: 900, deviceScaleFactor: dpr, mobile: false });
+async function renderWrappedPreviews(cdp, transportState, reportDir, previewsDir, dpr) {
+  const session = await openPageWithTransportFallback(
+    cdp,
+    transportState,
+    reportDir,
+    'wrapped.html',
+    { width: 1440, height: 900, deviceScaleFactor: dpr, mobile: false }
+  );
   const previews = [];
   try {
     const imgAudit = await auditImages(cdp, session.sessionId);
@@ -735,79 +1134,122 @@ async function renderWrappedPreviews(cdp, baseUrl, reportDir, previewsDir, dpr) 
   }
 }
 
-export function inspectPdfBuffer(buf) {
-  const headerOk = buf.length >= 8 && buf.subarray(0, 5).toString('ascii') === '%PDF-';
-  const rawLatin = buf.toString('latin1');
-  // Count PDF page objects (/Type /Page but NOT /Type /Pages)
-  const pageMatches = rawLatin.match(/\/Type\s*\/Page\b(?!s)/g) || [];
-  return {
-    pdf_header_verified: headerOk,
-    page_count: pageMatches.length,
-  };
-}
+async function renderPersonalPreviews(cdp, transportState, reportDir, previewsDir, dpr) {
+  const previews = [];
+  const health = {};
 
-async function renderSlideshowPdf(cdp, baseUrl, reportDir, exportsDir, expectedPageCount) {
-  const url = `${baseUrl}/cards.html?mode=slideshow`;
-  const session = await openPageSession(cdp, url, {
-    width: 1080,
-    height: 1350,
-    deviceScaleFactor: 2,
-    mobile: false,
-  });
-
+  const journal = await openPageWithTransportFallback(
+    cdp,
+    transportState,
+    reportDir,
+    'index.html',
+    { width: 1440, height: 900, deviceScaleFactor: dpr, mobile: false }
+  );
   try {
-    const slideCount = await evalJS(
+    const metrics = await evalJS(
       cdp,
-      session.sessionId,
-      `document.querySelectorAll('.plate-wrap--carousel [data-export-name]').length`
+      journal.sessionId,
+      `({
+        scrollWidth: document.documentElement.scrollWidth,
+        bannerVisible: Boolean(document.getElementById('local-only-banner') && !document.getElementById('local-only-banner').hidden),
+      })`
     );
-    const targetPages = expectedPageCount || slideCount || 1;
-    const { data } = await cdp.send(
-      'Page.printToPDF',
-      {
-        paperWidth: 1080 / 96,
-        paperHeight: 1350 / 96,
-        marginTop: 0,
-        marginBottom: 0,
-        marginLeft: 0,
-        marginRight: 0,
-        printBackground: true,
-        preferCSSPageSize: true,
-      },
-      session.sessionId,
-      45000
+    const imgAudit = await auditImages(cdp, journal.sessionId);
+    journal.health.images_checked = imgAudit.total;
+    journal.health.images_broken = imgAudit.broken;
+    journal.health.desktop_1440_horizontal_overflow = metrics.scrollWidth > 1440;
+    journal.health.local_only_banner_visible = metrics.bannerVisible;
+
+    const shot = await capturePng(
+      cdp,
+      journal.sessionId,
+      path.join(previewsDir, 'personal-journal-preview.png'),
+      reportDir
     );
-    const buf = Buffer.from(data, 'base64');
-    const outPath = path.join(exportsDir, 'linkedin-slideshow.pdf');
-    fs.mkdirSync(path.dirname(outPath), { recursive: true });
-    fs.writeFileSync(outPath, buf);
-    const pdfCheck = inspectPdfBuffer(buf);
-    return {
-      pdf: {
-        file: path.relative(reportDir, outPath),
-        file_size_bytes: buf.length,
-        file_size_fmt: formatBytes(buf.length),
-        sha256: sha256(buf),
-        expected_page_count: targetPages,
-        page_count: pdfCheck.page_count,
-        pdf_header_verified: pdfCheck.pdf_header_verified,
-        exact_page_count_verified: pdfCheck.page_count === targetPages,
-      },
-      health: session.health,
-    };
+    previews.push({
+      name: 'personal-journal-preview',
+      file: shot.relPath,
+      actual_px: shot.actual_px,
+      file_size_bytes: shot.file_size_bytes,
+      file_size_fmt: shot.file_size_fmt,
+      sha256: shot.sha256,
+    });
+    health.personal_journal = journal.health;
   } finally {
-    await closePageSession(cdp, session.targetId);
+    await closePageSession(cdp, journal.targetId);
   }
+
+  if (fs.existsSync(path.join(reportDir, 'wrapped.html'))) {
+    const wrapped = await openPageWithTransportFallback(
+      cdp,
+      transportState,
+      reportDir,
+      'wrapped.html',
+      { width: 1440, height: 900, deviceScaleFactor: dpr, mobile: false }
+    );
+    try {
+      await evalJS(
+        cdp,
+        wrapped.sessionId,
+        `(() => {
+          const pauseBtn = document.getElementById('play-pause-btn');
+          if (pauseBtn && pauseBtn.textContent.trim().toLowerCase().includes('pause')) pauseBtn.click();
+        })()`
+      );
+      const metrics = await evalJS(
+        cdp,
+        wrapped.sessionId,
+        `({ scrollWidth: document.documentElement.scrollWidth })`
+      );
+      const imgAudit = await auditImages(cdp, wrapped.sessionId);
+      wrapped.health.images_checked = imgAudit.total;
+      wrapped.health.images_broken = imgAudit.broken;
+      wrapped.health.desktop_1440_horizontal_overflow = metrics.scrollWidth > 1440;
+
+      const shot = await capturePng(
+        cdp,
+        wrapped.sessionId,
+        path.join(previewsDir, 'personal-wrapped-preview.png'),
+        reportDir
+      );
+      previews.push({
+        name: 'personal-wrapped-preview',
+        file: shot.relPath,
+        actual_px: shot.actual_px,
+        file_size_bytes: shot.file_size_bytes,
+        file_size_fmt: shot.file_size_fmt,
+        sha256: shot.sha256,
+      });
+      health.personal_wrapped = wrapped.health;
+    } finally {
+      await closePageSession(cdp, wrapped.targetId);
+    }
+  }
+
+  return { previews, health };
 }
 
-export async function runExports({ reportDir, outDir, dpr = 2 }) {
+export async function runExports({
+  reportDir,
+  outDir,
+  dpr = 2,
+  style = 'auto',
+  chrome = null,
+  includeSlideshow = false,
+}) {
+  if (!VALID_STYLES.includes(style)) {
+    throw new Error(`Invalid style "${style}". Expected one of: ${VALID_STYLES.join(', ')}`);
+  }
+
+  const reportMeta = detectReportMeta(reportDir, style);
+  const resolvedStyle = reportMeta.style;
   const exportsDir = outDir || path.join(reportDir, 'exports');
   const previewsDir = path.join(exportsDir, 'previews');
   const manifestPath = path.join(exportsDir, 'export_manifest.json');
   fs.mkdirSync(exportsDir, { recursive: true });
   fs.mkdirSync(previewsDir, { recursive: true });
 
-  const browserInfo = resolveBrowserBinary();
+  const browserInfo = resolveBrowserBinary(chrome);
   const tmpBase = process.env.CREW_TMP_DIR || os.tmpdir();
   fs.mkdirSync(tmpBase, { recursive: true });
   const userDataDir = fs.mkdtempSync(path.join(tmpBase, 'pacemaker-export-chrome-'));
@@ -847,16 +1289,15 @@ export async function runExports({ reportDir, outDir, dpr = 2 }) {
   process.once('SIGTERM', () => onSignal('SIGTERM'));
 
   try {
-    let baseUrl = '';
-    let transport = '';
+    const transportState = { baseUrl: '', transport: '' };
     try {
       serverObj = await startStaticServer(reportDir);
-      baseUrl = serverObj.baseUrl;
-      transport = serverObj.transport;
+      transportState.baseUrl = serverObj.baseUrl;
+      transportState.transport = serverObj.transport;
     } catch (err) {
       if (err && (err.code === 'EPERM' || err.code === 'EACCES')) {
-        baseUrl = pathToFileURL(reportDir).href.replace(/\/$/, '');
-        transport = 'file-url-fallback';
+        transportState.baseUrl = pathToFileURL(reportDir).href.replace(/\/$/, '');
+        transportState.transport = 'file-url-fallback';
       } else {
         throw err;
       }
@@ -865,41 +1306,93 @@ export async function runExports({ reportDir, outDir, dpr = 2 }) {
     cdp = launchBrowser(browserInfo, userDataDir);
     const versionInfo = await cdp.send('Browser.getVersion');
 
-    let cardRun;
-    try {
-      cardRun = await renderCards(cdp, baseUrl, reportDir, exportsDir, dpr);
-    } catch (err) {
-      if (
-        transport === 'http-loopback' &&
-        (err.cdpErrorText === 'net::ERR_ACCESS_DENIED' ||
-          err.cdpErrorText === 'net::ERR_CONNECTION_REFUSED' ||
-          err.cdpErrorText === 'net::ERR_ADDRESS_UNREACHABLE')
-      ) {
-        baseUrl = pathToFileURL(reportDir).href.replace(/\/$/, '');
-        transport = 'file-url-fallback';
-        cardRun = await renderCards(cdp, baseUrl, reportDir, exportsDir, dpr);
+    let cards = [];
+    let corporateSlides = [];
+    let previews = [];
+    let linkedinSlideshowPdf = null;
+    let linkedinSlideshowSkippedReason = null;
+    let corporateDeckPdf = null;
+    let corporateReportPdf = null;
+    const allHealth = {};
+
+    const slideshowBlockedByPrivacy =
+      (resolvedStyle === 'personal' || reportMeta.public_share_safe === false) && !includeSlideshow;
+
+    if (resolvedStyle === 'social') {
+      const cardRun = await renderCards(cdp, transportState, reportDir, exportsDir, dpr);
+      cards = cardRun.cards;
+      allHealth.cards = cardRun.health;
+
+      if (slideshowBlockedByPrivacy) {
+        linkedinSlideshowSkippedReason =
+          'skipped: report is marked public_share_safe=false (re-run with --style social --privacy strict or pass --include-slideshow)';
+        console.warn(`[render_exports] ${linkedinSlideshowSkippedReason}`);
       } else {
-        throw err;
+        const carouselCount = cards.filter((c) => String(c.name || '').startsWith('carousel-')).length;
+        const portraitCount = carouselCount > 0
+          ? carouselCount
+          : cards.filter((c) => c.expected_css_px?.width === 1080 && c.expected_css_px?.height === 1350).length;
+
+        const pdfRun = await renderSlideshowPdf(cdp, transportState, reportDir, exportsDir, portraitCount);
+        linkedinSlideshowPdf = pdfRun.pdf;
+        allHealth.slideshow_pdf = pdfRun.health;
+      }
+
+      if (fs.existsSync(path.join(reportDir, 'index.html'))) {
+        const reportRun = await renderReportPreviews(cdp, transportState, reportDir, previewsDir, dpr);
+        previews.push(...reportRun.previews);
+        allHealth.index_desktop = reportRun.health.index_desktop;
+        allHealth.index_mobile = reportRun.health.index_mobile;
+      }
+      if (fs.existsSync(path.join(reportDir, 'wrapped.html'))) {
+        const wrappedRun = await renderWrappedPreviews(cdp, transportState, reportDir, previewsDir, dpr);
+        previews.push(...wrappedRun.previews);
+        allHealth.wrapped = wrappedRun.health;
+      }
+    } else if (resolvedStyle === 'corporate') {
+      if (fs.existsSync(path.join(reportDir, 'corporate-deck.html'))) {
+        const deckRun = await renderCorporateDeck(cdp, transportState, reportDir, exportsDir, dpr);
+        corporateSlides = deckRun.slides;
+        corporateDeckPdf = deckRun.pdf;
+        allHealth.corporate_deck = deckRun.health;
+      }
+      if (fs.existsSync(path.join(reportDir, 'index.html'))) {
+        const corpReportRun = await renderCorporateReportPdf(cdp, transportState, reportDir, exportsDir);
+        corporateReportPdf = corpReportRun.pdf;
+        allHealth.corporate_report_pdf = corpReportRun.health;
+
+        const reportRun = await renderReportPreviews(cdp, transportState, reportDir, previewsDir, dpr);
+        previews.push(...reportRun.previews);
+        allHealth.index_desktop = reportRun.health.index_desktop;
+        allHealth.index_mobile = reportRun.health.index_mobile;
+      }
+    } else if (resolvedStyle === 'personal') {
+      const personalRun = await renderPersonalPreviews(cdp, transportState, reportDir, previewsDir, dpr);
+      previews.push(...personalRun.previews);
+      Object.assign(allHealth, personalRun.health);
+
+      if (slideshowBlockedByPrivacy) {
+        linkedinSlideshowSkippedReason =
+          reportMeta.public_share_safe === false
+            ? 'skipped: report is marked public_share_safe=false (re-run with --style social --privacy strict or pass --include-slideshow)'
+            : 'skipped: personal style omits linkedin-slideshow.pdf by default (pass --include-slideshow to force)';
+        console.warn(`[render_exports] ${linkedinSlideshowSkippedReason}`);
+      } else if (includeSlideshow && fs.existsSync(path.join(reportDir, 'cards.html'))) {
+        const cardRun = await renderCards(cdp, transportState, reportDir, exportsDir, dpr);
+        cards = cardRun.cards;
+        allHealth.cards = cardRun.health;
+        const carouselCount = cards.filter((c) => String(c.name || '').startsWith('carousel-')).length;
+        const portraitCount = carouselCount > 0
+          ? carouselCount
+          : cards.filter((c) => c.expected_css_px?.width === 1080 && c.expected_css_px?.height === 1350).length;
+        const pdfRun = await renderSlideshowPdf(cdp, transportState, reportDir, exportsDir, portraitCount);
+        linkedinSlideshowPdf = pdfRun.pdf;
+        allHealth.slideshow_pdf = pdfRun.health;
       }
     }
 
-    const portraitCount = cardRun.cards.filter(
-      (c) => c.expected_css_px?.width === 1080 && c.expected_css_px?.height === 1350
-    ).length;
-    const pdfRun = await renderSlideshowPdf(cdp, baseUrl, reportDir, exportsDir, portraitCount);
-    const reportRun = await renderReportPreviews(cdp, baseUrl, reportDir, previewsDir, dpr);
-    const wrappedRun = await renderWrappedPreviews(cdp, baseUrl, reportDir, previewsDir, dpr);
-
-    const allHealth = {
-      cards: cardRun.health,
-      slideshow_pdf: pdfRun.health,
-      index_desktop: reportRun.health.index_desktop,
-      index_mobile: reportRun.health.index_mobile,
-      wrapped: wrappedRun.health,
-    };
-
     const totalConsoleErrors = Object.values(allHealth).reduce(
-      (sum, h) => sum + h.console_errors.length + h.page_exceptions.length,
+      (sum, h) => sum + (h.console_errors?.length || 0) + (h.page_exceptions?.length || 0),
       0
     );
     const totalBrokenImages = Object.values(allHealth).reduce(
@@ -910,18 +1403,32 @@ export async function runExports({ reportDir, outDir, dpr = 2 }) {
       (sum, h) => sum + (h.local_network_failures?.length || 0),
       0
     );
-    const allCardsDprValid = cardRun.cards.every((c) => c.dpr_verified);
-    const cardOverflows = cardRun.cards.filter(
+
+    const allExportedPlates = [...cards, ...corporateSlides];
+    const allPlatesDprValid = allExportedPlates.every((c) => c.dpr_verified);
+    const plateOverflows = allExportedPlates.filter(
       (c) => c.overflow_check.hasHorizontalOverflow || c.overflow_check.hasVerticalOverflow
     );
-    const hasDesktopOverflow = Boolean(allHealth.index_desktop.desktop_1440_horizontal_overflow);
-    const hasMobileOverflow = Boolean(allHealth.index_mobile.mobile_390_horizontal_overflow);
-    const pdfValid = Boolean(pdfRun.pdf.pdf_header_verified && pdfRun.pdf.exact_page_count_verified);
+
+    const hasDesktopOverflow = Object.values(allHealth).some((h) => Boolean(h.desktop_1440_horizontal_overflow));
+    const hasMobileOverflow = Object.values(allHealth).some((h) => Boolean(h.mobile_390_horizontal_overflow));
+
+    const linkedinPdfValid = linkedinSlideshowPdf
+      ? Boolean(linkedinSlideshowPdf.pdf_header_verified && linkedinSlideshowPdf.exact_page_count_verified)
+      : true;
+    const corporateDeckPdfValid = corporateDeckPdf
+      ? Boolean(corporateDeckPdf.pdf_header_verified && corporateDeckPdf.exact_page_count_verified)
+      : true;
+    const corporateReportPdfValid = corporateReportPdf
+      ? Boolean(corporateReportPdf.pdf_header_verified && corporateReportPdf.min_pages_verified)
+      : true;
 
     const status =
-      allCardsDprValid &&
-      pdfValid &&
-      cardOverflows.length === 0 &&
+      allPlatesDprValid &&
+      linkedinPdfValid &&
+      corporateDeckPdfValid &&
+      corporateReportPdfValid &&
+      plateOverflows.length === 0 &&
       !hasDesktopOverflow &&
       !hasMobileOverflow &&
       totalConsoleErrors === 0 &&
@@ -934,19 +1441,32 @@ export async function runExports({ reportDir, outDir, dpr = 2 }) {
       generated_at_utc: new Date().toISOString(),
       node_version: process.version,
       browser_product: versionInfo.product || 'unknown',
-      transport,
+      transport: transportState.transport,
+      style: resolvedStyle,
+      public_share_safe: reportMeta.public_share_safe,
       dpr,
-      cards: cardRun.cards,
-      linkedin_slideshow_pdf: pdfRun.pdf,
-      previews: [...reportRun.previews, ...wrappedRun.previews],
+      cards,
+      corporate_slides: corporateSlides,
+      linkedin_slideshow_pdf: linkedinSlideshowPdf,
+      corporate_deck_pdf: corporateDeckPdf,
+      corporate_report_pdf: corporateReportPdf,
+      previews,
       health: allHealth,
       summary: {
-        cards_count: cardRun.cards.length,
-        previews_count: reportRun.previews.length + wrappedRun.previews.length,
-        all_cards_2x_dpr_verified: allCardsDprValid,
-        linkedin_slideshow_pdf_verified: pdfValid,
-        linkedin_slideshow_pdf_pages: pdfRun.pdf.page_count,
-        card_overflow_count: cardOverflows.length,
+        style: resolvedStyle,
+        public_share_safe: reportMeta.public_share_safe,
+        cards_count: cards.length,
+        corporate_slides_count: corporateSlides.length,
+        previews_count: previews.length,
+        all_cards_2x_dpr_verified: allPlatesDprValid,
+        linkedin_slideshow_pdf_verified: linkedinSlideshowPdf ? linkedinPdfValid : null,
+        linkedin_slideshow_pdf_pages: linkedinSlideshowPdf ? linkedinSlideshowPdf.page_count : 0,
+        linkedin_slideshow_pdf_skipped_reason: linkedinSlideshowSkippedReason,
+        corporate_deck_pdf_verified: corporateDeckPdf ? corporateDeckPdfValid : null,
+        corporate_deck_pdf_pages: corporateDeckPdf ? corporateDeckPdf.page_count : 0,
+        corporate_report_pdf_verified: corporateReportPdf ? corporateReportPdfValid : null,
+        corporate_report_pdf_pages: corporateReportPdf ? corporateReportPdf.page_count : 0,
+        card_overflow_count: plateOverflows.length,
         desktop_horizontal_overflow: hasDesktopOverflow,
         mobile_390_horizontal_overflow: hasMobileOverflow,
         console_errors_and_exceptions: totalConsoleErrors,
@@ -973,12 +1493,27 @@ if (isMain) {
     process.exit(2);
   }
   if (opts.help || !opts.reportDir) {
-    console.log('Usage: node engine/render_exports.mjs --report-dir <dir> [--out-dir <dir>] [--dpr 2]');
+    console.log(
+      'Usage: node engine/render_exports.mjs --report-dir <dir> [--out-dir <dir>] [--dpr 2] [--style auto|social|corporate|personal] [--chrome <path>] [--include-slideshow]'
+    );
     process.exit(opts.help ? 0 : 2);
   }
   runExports(opts)
     .then(({ manifest, manifestPath }) => {
-      console.log(`PaceMaker Export Pipeline: ${manifest.summary.status} (${manifest.summary.cards_count} cards, ${manifest.summary.previews_count} previews) -> ${manifestPath}`);
+      console.log(
+        JSON.stringify(
+          {
+            status: manifest.summary.status,
+            style: manifest.style,
+            public_share_safe: manifest.public_share_safe,
+            transport: manifest.transport,
+            manifestPath: toSafeRelPath(opts.reportDir, manifestPath),
+            ...manifest.summary,
+          },
+          null,
+          2
+        )
+      );
       if (manifest.summary.status !== 'PASS') process.exitCode = 1;
     })
     .catch((err) => {

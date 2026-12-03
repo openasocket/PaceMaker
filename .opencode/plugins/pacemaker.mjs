@@ -71,7 +71,7 @@ export default {
         registry.add({
           name: 'pacemaker',
           description:
-            'Configure PaceMaker level (lite|full|paranoid|off), Cadence Carl/Clara persona, audience (executive|technical), and privacy mode',
+            'Configure PaceMaker level (lite|full|paranoid|off), Cadence Carl/Clara persona, output style (social|corporate|personal), review window, audience, and privacy mode',
           execute: async ({ prompt } = {}) => {
             const rawText = (prompt && prompt.text) || '';
             const parsed = parseCommand(`/pacemaker ${rawText}`.trim());

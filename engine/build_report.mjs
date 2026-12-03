@@ -1,22 +1,26 @@
 #!/usr/bin/env node
 /**
- * PaceMaker — Portable Static Report, Year-in-Review Wrapped & LinkedIn Card Hydrator.
+ * PaceMaker — Portable Static Report, Boardroom Deck, Year-in-Review Wrapped & Visual Card Hydrator.
  *
  * Features:
+ *   - 3 distinct output styles (--style social | corporate | personal) with smart style-default themes
  *   - 4 curated zero-purple themes (--theme obsidian-brass | alabaster-editorial | blueprint-cobalt | forest-copper)
  *   - Custom CSS theme injection (--theme-css <custom.css>) & custom photography (--images-dir / --photos <dir>)
- *   - Built-in `Built with Crew · PaceMaker` branding trailer (controllable via --no-branding)
+ *   - Conditional `Built with Crew · PaceMaker + Maestro` (runmaestro.ai) branding when Maestro is detected
+ *     or --brand-maestro is passed (controllable via --no-branding)
+ *   - 5-slide 16:9 (1920x1080) Corporate Boardroom Deck (corporate-deck.html) emitted for --style corporate
  *   - First-class Hipster persona detection (detectHipster) for full visual theme & art-direction overhauls
  *
  * Usage:
  *   node engine/build_report.mjs \
  *     --metrics <metrics_story.json> \
  *     --out <output-dir> \
+ *     [--style social|corporate|personal] \
  *     [--audience executive|technical] \
  *     [--theme obsidian-brass|alabaster-editorial|blueprint-cobalt|forest-copper] \
  *     [--theme-css <custom.css>] \
  *     [--images-dir <dir>] [--photos <dir>] \
- *     [--no-branding] \
+ *     [--brand-maestro] [--no-branding] \
  *     [--title "Custom Report Title"]
  */
 
@@ -28,6 +32,15 @@ import { fileURLToPath } from 'node:url';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const TEMPLATES_DIR = path.join(__dirname, 'templates');
+
+export const MAESTRO_URL = 'https://runmaestro.ai';
+export const OUTPUT_STYLES = Object.freeze(['social', 'corporate', 'personal']);
+
+export const STYLE_DEFAULT_THEMES = Object.freeze({
+  social: 'obsidian-brass',
+  corporate: 'alabaster-editorial',
+  personal: 'obsidian-brass',
+});
 
 export const CURATED_THEMES = Object.freeze({
   'obsidian-brass': {
@@ -42,9 +55,11 @@ export const CURATED_THEMES = Object.freeze({
   --bg: light-dark(#f8f4ec, #121110);
   --bg-elevated: light-dark(#efe8da, #1a1816);
   --bg-card: light-dark(#fffdf8, #1d1b19);
+  --bg-inset: light-dark(#e8e0d0, #151311);
   --accent: light-dark(#7c4314, #d99b4e);
   --accent-bright: light-dark(#64340e, #e8b36b);
   --teal: light-dark(#245952, #5eb2ab);
+  --copper: light-dark(#923f1c, #df8358);
   --obsidian: #151311;
   --alabaster: #f8f4ec;
   --brass: #d99b4e;
@@ -84,6 +99,7 @@ export const CURATED_THEMES = Object.freeze({
   --accent: light-dark(#8c431d, #dc8552);
   --accent-bright: light-dark(#723515, #ea9d6e);
   --teal: light-dark(#245f4f, #5db398);
+  --copper: light-dark(#923f1c, #df8358);
   --obsidian: #0a100d;
   --alabaster: #f4f5ef;
   --brass: #dc8552;
@@ -170,11 +186,13 @@ function parseArgs(argv) {
   const opts = {
     metrics: null,
     out: null,
+    style: null,
     audience: null,
-    theme: 'obsidian-brass',
+    theme: null,
     themeCss: null,
     photos: null,
     branding: true,
+    brandMaestro: false,
     title: null,
     help: false,
   };
@@ -182,10 +200,13 @@ function parseArgs(argv) {
     const a = argv[i];
     if (a === '--help' || a === '-h') opts.help = true;
     else if (a === '--no-branding') opts.branding = false;
+    else if (a === '--brand-maestro') opts.brandMaestro = true;
     else if (a === '--metrics' && argv[i + 1]) opts.metrics = path.resolve(argv[++i]);
     else if (a.startsWith('--metrics=')) opts.metrics = path.resolve(a.slice('--metrics='.length));
     else if (a === '--out' && argv[i + 1]) opts.out = path.resolve(argv[++i]);
     else if (a.startsWith('--out=')) opts.out = path.resolve(a.slice('--out='.length));
+    else if (a === '--style' && argv[i + 1]) opts.style = argv[++i];
+    else if (a.startsWith('--style=')) opts.style = a.slice('--style='.length);
     else if (a === '--audience' && argv[i + 1]) opts.audience = argv[++i];
     else if (a.startsWith('--audience=')) opts.audience = a.slice('--audience='.length);
     else if (a === '--theme' && argv[i + 1]) opts.theme = argv[++i];
@@ -219,32 +240,108 @@ function escapeHtml(str) {
     .replace(/"/g, '&quot;');
 }
 
+function buildBrandingHtml({ branding, maestroEnabled, maestroUrl, variant }) {
+  if (!branding) {
+    return variant === 'wrapped' ? '<span></span>' : '';
+  }
+  const safeUrl = escapeHtml(maestroUrl || MAESTRO_URL);
+  if (maestroEnabled) {
+    if (variant === 'wrapped') {
+      return `<span class="branding-wrapped">Built with Crew · PaceMaker + Maestro · <a class="branding-link" href="${safeUrl}" target="_blank" rel="noopener noreferrer">runmaestro.ai</a></span>`;
+    }
+    return `<span class="branding-trailer mono">Built with Crew · PaceMaker + Maestro · <a class="branding-link" href="${safeUrl}" target="_blank" rel="noopener noreferrer">runmaestro.ai</a></span>`;
+  }
+  if (variant === 'wrapped') {
+    return `<span class="branding-wrapped">Built with Crew · PaceMaker</span>`;
+  }
+  return `<span class="branding-trailer mono">Built with Crew · PaceMaker</span>`;
+}
+
+function defaultReportTitle(style, audience, windowLabel) {
+  const suffix = windowLabel && windowLabel !== 'All-Time' ? ` (${windowLabel})` : '';
+  if (style === 'corporate') {
+    return `PaceMaker — Corporate Engineering QBR & KPI Briefing${suffix}`;
+  }
+  if (style === 'personal') {
+    return `PaceMaker — Personal Engineering Craft Journal${suffix}`;
+  }
+  return audience === 'executive'
+    ? `PaceMaker — Executive Engineering Velocity Briefing${suffix}`
+    : `PaceMaker — Technical Git Velocity & Inflection Audit${suffix}`;
+}
+
 export function buildReport({
   metricsPath,
   outDir,
+  style = null,
   audience = null,
-  theme = 'obsidian-brass',
+  theme = null,
   themeCssPath = null,
   photosDir = null,
   branding = true,
+  brandMaestro = false,
   title = null,
   env = process.env,
 }) {
-  const themeSpec = CURATED_THEMES[theme];
-  if (!themeSpec) {
-    throw new Error(`Unknown --theme "${theme}". Valid themes: ${Object.keys(CURATED_THEMES).join(', ')}`);
+  const rawStory = JSON.parse(fs.readFileSync(metricsPath, 'utf8'));
+  const story = structuredClone(rawStory);
+
+  const effectiveStyle = style || story.meta?.style || 'social';
+  if (!OUTPUT_STYLES.includes(effectiveStyle)) {
+    throw new Error(`Unknown --style "${effectiveStyle}". Valid styles: ${OUTPUT_STYLES.join(', ')}`);
   }
 
-  const story = JSON.parse(fs.readFileSync(metricsPath, 'utf8'));
+  const resolvedThemeId = theme || STYLE_DEFAULT_THEMES[effectiveStyle] || 'obsidian-brass';
+  const themeSpec = CURATED_THEMES[resolvedThemeId];
+  if (!themeSpec) {
+    throw new Error(`Unknown --theme "${resolvedThemeId}". Valid themes: ${Object.keys(CURATED_THEMES).join(', ')}`);
+  }
+
   const effectiveAudience = audience === 'executive' || audience === 'technical'
     ? audience
-    : (story.meta?.audience || 'executive');
+    : (story.meta?.audience || (effectiveStyle === 'corporate' ? 'technical' : 'executive'));
+
+  const maestroDetected = Boolean(brandMaestro || story.meta?.maestro_detected === true);
+  const maestroUrl = maestroDetected ? (story.meta?.maestro_url || MAESTRO_URL) : null;
+  const brandingLabel = maestroDetected
+    ? 'Built with Crew · PaceMaker + Maestro'
+    : 'Built with Crew · PaceMaker';
+  const windowLabel = story.meta?.window_label || 'All-Time';
+  const publicShareSafe = story.meta?.public_share_safe !== undefined
+    ? Boolean(story.meta.public_share_safe)
+    : true;
+
   story.meta = {
     ...(story.meta || {}),
+    style: effectiveStyle,
     audience: effectiveAudience,
+    window_label: windowLabel,
+    maestro_detected: maestroDetected,
+    public_share_safe: publicShareSafe,
     theme: themeSpec.id,
     branding: Boolean(branding),
+    branding_label: branding ? brandingLabel : '',
+    maestro_url: branding ? maestroUrl : null,
   };
+
+  if (story.social_story && typeof story.social_story === 'object') {
+    story.social_story = {
+      ...story.social_story,
+      branding_label: branding ? brandingLabel : '',
+      maestro_url: branding ? maestroUrl : null,
+      cards: Array.isArray(story.social_story.cards)
+        ? story.social_story.cards.map((card) => {
+            if (!branding && typeof card.eyebrow === 'string' && card.eyebrow.includes('Built with Crew')) {
+              return { ...card, eyebrow: 'Stack & Cadence' };
+            }
+            if (branding && typeof card.eyebrow === 'string' && card.eyebrow.includes('Built with Crew')) {
+              return { ...card, eyebrow: brandingLabel };
+            }
+            return card;
+          })
+        : [],
+    };
+  }
 
   fs.mkdirSync(outDir, { recursive: true });
 
@@ -283,18 +380,27 @@ export function buildReport({
     }
   }
 
-  const brandingFooterHtml = branding
-    ? `<span class="mono" style="font-size:0.78rem;letter-spacing:0.06em;text-transform:uppercase;color:var(--accent)">Built with Crew · PaceMaker</span>`
-    : '';
-  const brandingWrappedHtml = branding
-    ? `<span style="font-family:var(--font-mono);font-size:0.74rem;letter-spacing:0.08em;text-transform:uppercase;color:var(--ink-muted)">Built with Crew · PaceMaker</span>`
-    : '<span></span>';
+  const brandingFooterHtml = buildBrandingHtml({
+    branding: Boolean(branding),
+    maestroEnabled: maestroDetected,
+    maestroUrl,
+    variant: 'footer',
+  });
+  const brandingWrappedHtml = buildBrandingHtml({
+    branding: Boolean(branding),
+    maestroEnabled: maestroDetected,
+    maestroUrl,
+    variant: 'wrapped',
+  });
 
-  const reportTitle = title || (effectiveAudience === 'executive'
-    ? 'PaceMaker — Executive Engineering Velocity Briefing'
-    : 'PaceMaker — Technical Git Velocity & Inflection Audit');
-  const wrappedTitle = `${reportTitle} — Year in Review`;
+  const reportTitle = title || defaultReportTitle(effectiveStyle, effectiveAudience, windowLabel);
+  const wrappedTitle = `${reportTitle} — ${windowLabel !== 'All-Time' ? windowLabel : 'Year in Review'}`;
   const cardsTitle = `${reportTitle} — Visual Cards`;
+  const deckTitle = `${reportTitle} — Boardroom Deck (16:9)`;
+
+  const corporateDeckNav = effectiveStyle === 'corporate'
+    ? '<a class="nav-pill nav-pill--accent" href="corporate-deck.html">Boardroom Deck</a>'
+    : '';
 
   const embeddedJson = safeJsonForScriptTag(story);
 
@@ -306,6 +412,8 @@ export function buildReport({
     .replaceAll('__REPORT_TITLE__', escapeHtml(reportTitle))
     .replaceAll('__INITIAL_THEME__', themeSpec.initialScheme)
     .replaceAll('__THEME_ID__', themeSpec.id)
+    .replaceAll('__STYLE__', effectiveStyle)
+    .replace('__CORPORATE_DECK_NAV__', corporateDeckNav)
     .replace('__THEME_CSS__', themeStyleTag)
     .replace('__HERO_MEDIA__', heroMediaHtml)
     .replace('__BRANDING_FOOTER__', brandingFooterHtml)
@@ -314,6 +422,8 @@ export function buildReport({
   const wrappedHtml = wrappedTpl
     .replaceAll('__WRAPPED_TITLE__', escapeHtml(wrappedTitle))
     .replaceAll('__INITIAL_THEME__', themeSpec.initialScheme)
+    .replaceAll('__THEME_ID__', themeSpec.id)
+    .replaceAll('__STYLE__', effectiveStyle)
     .replace('__THEME_CSS__', themeStyleTag)
     .replace('__WRAPPED_BG__', wrappedBgHtml)
     .replace('__BRANDING_WRAPPED__', brandingWrappedHtml)
@@ -322,6 +432,7 @@ export function buildReport({
   const cardsHtml = cardsTpl
     .replaceAll('__CARDS_TITLE__', escapeHtml(cardsTitle))
     .replaceAll('__THEME_ID__', themeSpec.id)
+    .replaceAll('__STYLE__', effectiveStyle)
     .replace('__THEME_CSS__', themeStyleTag)
     .replace('__TELEMETRY_JSON__', embeddedJson);
 
@@ -331,17 +442,37 @@ export function buildReport({
   fs.copyFileSync(path.join(TEMPLATES_DIR, 'styles.css'), path.join(outDir, 'styles.css'));
   fs.copyFileSync(path.join(TEMPLATES_DIR, 'app.js'), path.join(outDir, 'app.js'));
 
+  const generatedFiles = ['index.html', 'styles.css', 'app.js', 'wrapped.html', 'cards.html'];
+
+  if (effectiveStyle === 'corporate') {
+    const deckTpl = fs.readFileSync(path.join(TEMPLATES_DIR, 'corporate-deck.html'), 'utf8');
+    const deckHtml = deckTpl
+      .replaceAll('__DECK_TITLE__', escapeHtml(deckTitle))
+      .replaceAll('__THEME_ID__', themeSpec.id)
+      .replaceAll('__STYLE__', effectiveStyle)
+      .replace('__THEME_CSS__', themeStyleTag)
+      .replace('__TELEMETRY_JSON__', embeddedJson);
+    fs.writeFileSync(path.join(outDir, 'corporate-deck.html'), deckHtml, 'utf8');
+    generatedFiles.push('corporate-deck.html');
+  }
+
   const hipster = detectHipster(env);
 
   return {
     outDir,
+    style: effectiveStyle,
     audience: effectiveAudience,
+    window_label: windowLabel,
     scope_profile: story.meta?.scope_profile || 'multi-repo-portfolio',
     quality_radar_status: story.quality_radar?.overall_status || 'HEALTHY',
     theme: themeSpec.id,
     branding: Boolean(branding),
+    maestro_detected: maestroDetected,
+    branding_label: branding ? brandingLabel : '',
+    maestro_url: branding ? maestroUrl : null,
+    public_share_safe: publicShareSafe,
     hipster,
-    files: ['index.html', 'styles.css', 'app.js', 'wrapped.html', 'cards.html'],
+    files: generatedFiles,
     metrics_story_sha256: story.meta?.metrics_story_sha256 || '',
   };
 }
@@ -357,18 +488,20 @@ if (isMain) {
   }
   if (opts.help || !opts.metrics || !opts.out) {
     console.log(
-      `Usage: node engine/build_report.mjs --metrics <metrics_story.json> --out <dir> [--audience executive|technical] [--theme ${Object.keys(CURATED_THEMES).join('|')}] [--theme-css <file.css>] [--images-dir <dir>] [--no-branding]`
+      `Usage: node engine/build_report.mjs --metrics <metrics_story.json> --out <dir> [--style ${OUTPUT_STYLES.join('|')}] [--audience executive|technical] [--theme ${Object.keys(CURATED_THEMES).join('|')}] [--theme-css <file.css>] [--images-dir <dir>] [--brand-maestro] [--no-branding] [--title "Title"]`
     );
     process.exit(opts.help ? 0 : 2);
   }
   const res = buildReport({
     metricsPath: opts.metrics,
     outDir: opts.out,
+    style: opts.style,
     audience: opts.audience,
     theme: opts.theme,
     themeCssPath: opts.themeCss,
     photosDir: opts.photos,
     branding: opts.branding,
+    brandMaestro: opts.brandMaestro,
     title: opts.title,
   });
   console.log(JSON.stringify({ status: 'PASS', ...res }, null, 2));

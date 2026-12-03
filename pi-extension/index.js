@@ -29,14 +29,14 @@ export default function registerPaceMakerPi(host) {
     }
     const store = readStore(process.cwd());
     const persona = (store && store.persona) || defaultPersona();
-    const audience = (store && store.audience) || 'executive';
+    const style = (store && store.style) || 'social';
     const dot = agentBusy ? '●' : '○';
-    ui.setStatus('pacemaker', `${dot} pacemaker(${persona}): ${activeLevel.toUpperCase()} · ${audience}`);
+    ui.setStatus('pacemaker', `${dot} pacemaker(${persona}): ${activeLevel.toUpperCase()} · ${style}`);
   }
 
   const commandSpec = {
     description:
-      'Configure PaceMaker level (lite|full|paranoid|off), Cadence Carl/Clara persona, audience (executive|technical), or privacy gate',
+      'Configure PaceMaker level (lite|full|paranoid|off), Cadence Carl/Clara persona, output style (social|corporate|personal), review window, audience, or privacy gate',
     getArgumentCompletions: (prefix) => {
       const p = String(prefix || '').trimStart();
       return [
@@ -46,11 +46,21 @@ export default function registerPaceMakerPi(host) {
         'status',
         'persona carl',
         'persona clara',
+        'style social',
+        'style corporate',
+        'style personal',
+        'window all-time',
+        'window annual',
+        'window quarterly',
+        'window monthly',
+        'window sprint',
+        'window custom',
         'audience executive',
         'audience technical',
         'privacy auto',
         'privacy strict',
-        'privacy open',
+        'privacy internal',
+        'privacy local',
       ]
         .filter((opt) => opt.startsWith(p))
         .map((value) => ({ value, label: value }));
