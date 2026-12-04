@@ -1,0 +1,2458 @@
+<!DOCTYPE html>
+<html lang="en" data-palette="__THEME_ID__" data-style="__STYLE__">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>__VIDEO_TITLE__</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --ui-bg: #0c0e12;
+      --ui-panel: #151922;
+      --ui-border: rgba(244, 240, 230, 0.14);
+      --ui-ink: #f4f0e6;
+      --ui-sub: #b7b1a5;
+      --ui-accent: #e8b36b;
+      --ui-teal: #5eb2ab;
+      --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", system-ui, sans-serif;
+      --font-mono: "SF Mono", ui-monospace, "JetBrains Mono", Menlo, monospace;
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      min-height: 100dvh;
+      background: var(--ui-bg);
+      color: var(--ui-ink);
+      font-family: var(--font-sans);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 20px 24px 36px;
+      gap: 18px;
+    }
+
+    .player-header {
+      width: min(1160px, 100%);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 16px;
+      flex-wrap: wrap;
+      padding-bottom: 14px;
+      border-bottom: 1px solid var(--ui-border);
+    }
+
+    .player-title {
+      margin: 0;
+      font-size: 1.15rem;
+      font-weight: 600;
+    }
+
+    .player-meta {
+      margin: 4px 0 0;
+      font-family: var(--font-mono);
+      font-size: 0.78rem;
+      color: var(--ui-sub);
+    }
+
+    .player-nav {
+      display: flex;
+      gap: 14px;
+      align-items: center;
+      flex-wrap: wrap;
+      font-family: var(--font-mono);
+      font-size: 0.8rem;
+    }
+
+    .player-nav a {
+      color: var(--ui-sub);
+      text-decoration: none;
+    }
+    .player-nav a:hover { color: var(--ui-accent); }
+
+    .stage-shell {
+      width: min(1160px, 100%);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 16px;
+    }
+
+    .canvas-frame {
+      position: relative;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      border-radius: 18px;
+      overflow: hidden;
+      border: 1px solid var(--ui-border);
+      box-shadow: 0 24px 70px rgba(0, 0, 0, 0.55);
+      background: #090a0c;
+      max-width: 100%;
+    }
+
+    #pacemaker-video-canvas {
+      display: block;
+      max-height: 76dvh;
+      max-width: 100%;
+      width: auto;
+      height: auto;
+    }
+
+    .controls-bar {
+      width: min(920px, 100%);
+      background: var(--ui-panel);
+      border: 1px solid var(--ui-border);
+      border-radius: 14px;
+      padding: 14px 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .controls-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+
+    .btn-group {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    button {
+      font-family: var(--font-mono);
+      font-size: 0.8rem;
+      font-weight: 600;
+      padding: 8px 14px;
+      border-radius: 9px;
+      border: 1px solid var(--ui-border);
+      background: rgba(255, 255, 255, 0.05);
+      color: var(--ui-ink);
+      cursor: pointer;
+      transition: background-color 0.16s ease, border-color 0.16s ease;
+    }
+
+    button:hover {
+      background: rgba(255, 255, 255, 0.11);
+      border-color: rgba(232, 179, 107, 0.45);
+    }
+
+    button:focus-visible {
+      outline: 2px solid var(--ui-accent);
+      outline-offset: 2px;
+    }
+
+    button.btn-primary {
+      background: var(--ui-accent);
+      color: #090a0c;
+      border-color: transparent;
+    }
+
+    button.btn-primary:hover { background: #f2c37c; }
+
+    .time-readout {
+      font-family: var(--font-mono);
+      font-size: 0.8rem;
+      color: var(--ui-sub);
+    }
+
+    .scrubber {
+      width: 100%;
+      accent-color: var(--ui-accent);
+      cursor: pointer;
+    }
+
+    .scene-pills {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .scene-pill {
+      font-size: 0.72rem;
+      padding: 5px 10px;
+      border-radius: 999px;
+    }
+
+    .scene-pill[data-active="true"] {
+      background: rgba(232, 179, 107, 0.2);
+      border-color: var(--ui-accent);
+      color: var(--ui-accent);
+    }
+
+    .status-line {
+      font-family: var(--font-mono);
+      font-size: 0.75rem;
+      color: var(--ui-teal);
+      min-height: 1.1em;
+    }
+
+    /* Record mode (?mode=record): edge-to-edge native canvas only */
+    html.record-mode,
+    html.record-mode body {
+      margin: 0;
+      padding: 0;
+      background: #000;
+      overflow: hidden;
+      width: 100%;
+      height: 100%;
+    }
+
+    html.record-mode .player-header,
+    html.record-mode .controls-bar {
+      display: none !important;
+    }
+
+    html.record-mode .stage-shell,
+    html.record-mode .canvas-frame {
+      width: auto;
+      max-width: none;
+      border: none;
+      border-radius: 0;
+      box-shadow: none;
+      margin: 0;
+      padding: 0;
+    }
+
+    html.record-mode #pacemaker-video-canvas {
+      max-width: none;
+      max-height: none;
+    }
+  </style>
+</head>
+<body>
+  <header class="player-header">
+    <div>
+      <h1 class="player-title" id="ui-title">PaceMaker Animated Video Studio</h1>
+      <p class="player-meta" id="ui-meta">Model-independent motion engine + hybrid creative direction</p>
+    </div>
+    <nav class="player-nav">
+      <a href="cards.html">Visual Cards</a>
+      <a href="wrapped.html">Year in Review</a>
+      <a href="index.html">← Full Report</a>
+    </nav>
+  </header>
+
+  <main class="stage-shell">
+    <div class="canvas-frame">
+      <canvas id="pacemaker-video-canvas" aria-label="Animated PaceMaker engineering summary video"></canvas>
+    </div>
+
+    <section class="controls-bar" aria-label="Video playback controls">
+      <div class="controls-row">
+        <div class="btn-group">
+          <button type="button" id="btn-play" class="btn-primary">Pause</button>
+          <button type="button" id="btn-restart">Restart</button>
+          <button type="button" id="btn-shuffle" title="Generate a fresh procedural look from a new seed">Shuffle Look</button>
+          <button type="button" id="btn-download">Record &amp; Download Video</button>
+        </div>
+        <span class="time-readout" id="ui-time">00:00 / 00:00</span>
+      </div>
+      <input type="range" id="ui-scrub" class="scrubber" min="0" max="1000" value="0" aria-label="Seek video timeline">
+      <div class="scene-pills" id="ui-scenes"></div>
+      <div class="status-line" id="ui-status" role="status" aria-live="polite"></div>
+    </section>
+  </main>
+
+  <script type="application/json" id="telemetry-data">__TELEMETRY_JSON__</script>
+  <script type="application/json" id="video-spec-data">__VIDEO_SPEC_JSON__</script>
+  <script>
+    (() => {
+      'use strict';
+      const params = new URLSearchParams(window.location.search);
+      const isRecordMode = params.get('mode') === 'record';
+      if (isRecordMode) {
+        document.documentElement.classList.add('record-mode');
+      }
+
+      const DATA = JSON.parse(document.getElementById('telemetry-data').textContent || '{}');
+      let SPEC = JSON.parse(document.getElementById('video-spec-data').textContent || '{}');
+
+      const style = DATA.meta?.style || SPEC.style || 'social';
+      const windowLabel = DATA.meta?.window_label || 'All-Time';
+      const showBranding = DATA.meta?.branding !== false;
+      const brandingLabel = DATA.meta?.branding_label || '';
+      const crewUrl = DATA.meta?.crew_url || null;
+      const maestroUrl = DATA.meta?.maestro_url || null;
+      const publicShareSafe = DATA.meta?.public_share_safe !== false;
+      const crewHost = crewUrl ? (() => { try { return new URL(crewUrl).host; } catch { return ''; } })() : '';
+      const maestroHost = maestroUrl ? (() => { try { return new URL(maestroUrl).host; } catch { return ''; } })() : '';
+      const brandHosts = [crewHost, maestroHost].filter(Boolean);
+      const brandTrailerText = brandHosts.length > 0
+        ? `${brandingLabel.toUpperCase()} · ${brandHosts.map((h) => h.toUpperCase()).join(' · ')}`
+        : brandingLabel.toUpperCase();
+
+      const cards = Array.isArray(DATA.social_story?.cards) ? DATA.social_story.cards : [];
+      const canvas = document.getElementById('pacemaker-video-canvas');
+      const ctx = canvas.getContext('2d', { alpha: false });
+
+      // Offscreen scene buffers for flicker-free scene transitions
+      const offA = document.createElement('canvas');
+      const ctxA = offA.getContext('2d', { alpha: false });
+      const offB = document.createElement('canvas');
+      const ctxB = offB.getContext('2d', { alpha: false });
+
+      // Procedural shuffle palettes & backdrops for browser "Shuffle Look" button
+      const SHUFFLE_PALETTES_DARK = [
+        { id: 'obsidian-brass', mode: 'dark', bg: '#090a0c', bgSecondary: '#111419', panel: 'rgba(18,21,27,0.90)', tile: 'rgba(26,30,38,0.94)', border: 'rgba(244,240,230,0.14)', ink: '#f4f0e6', inkSub: '#c2bcb0', inkMuted: '#8d877b', accent: '#e8b36b', accentSoft: 'rgba(232,179,107,0.18)', secondary: '#5eb2ab', secondarySoft: 'rgba(94,178,171,0.16)', tertiary: '#df8358', sand: '#c4b393', slate: '#7c8591', ctaText: '#090a0c' },
+        { id: 'midnight-copper', mode: 'dark', bg: '#0b0e12', bgSecondary: '#131922', panel: 'rgba(17,23,32,0.90)', tile: 'rgba(25,33,45,0.94)', border: 'rgba(236,240,244,0.14)', ink: '#f1f4f7', inkSub: '#b8c3cf', inkMuted: '#8391a0', accent: '#e6905c', accentSoft: 'rgba(230,144,92,0.18)', secondary: '#52b7a8', secondarySoft: 'rgba(82,183,168,0.16)', tertiary: '#e3bd6d', sand: '#c6baa3', slate: '#768596', ctaText: '#0b0e12' },
+        { id: 'deep-forest-gold', mode: 'dark', bg: '#08100d', bgSecondary: '#101d17', panel: 'rgba(14,26,21,0.90)', tile: 'rgba(21,36,29,0.94)', border: 'rgba(236,242,232,0.14)', ink: '#eff3ea', inkSub: '#b5c2b6', inkMuted: '#7f9183', accent: '#e4b760', accentSoft: 'rgba(228,183,96,0.18)', secondary: '#5ec09c', secondarySoft: 'rgba(94,192,156,0.16)', tertiary: '#de7f54', sand: '#c7bd9f', slate: '#73877e', ctaText: '#08100d' },
+        { id: 'cobalt-amber', mode: 'dark', bg: '#08111c', bgSecondary: '#101e31', panel: 'rgba(15,27,44,0.90)', tile: 'rgba(21,37,58,0.94)', border: 'rgba(232,240,250,0.15)', ink: '#eef4fc', inkSub: '#b1c2d8', inkMuted: '#7c92ad', accent: '#f0b65a', accentSoft: 'rgba(240,182,90,0.18)', secondary: '#5cb5e6', secondarySoft: 'rgba(92,181,230,0.16)', tertiary: '#e27d58', sand: '#c9bfab', slate: '#73859c', ctaText: '#08111c' },
+        { id: 'slate-terracotta', mode: 'dark', bg: '#101214', bgSecondary: '#191d20', panel: 'rgba(24,28,32,0.91)', tile: 'rgba(33,38,43,0.94)', border: 'rgba(244,239,232,0.14)', ink: '#f5f0e8', inkSub: '#c3bdb4', inkMuted: '#8d8880', accent: '#e5885c', accentSoft: 'rgba(229,136,92,0.18)', secondary: '#6bb8a9', secondarySoft: 'rgba(107,184,169,0.16)', tertiary: '#dfb96e', sand: '#cabda7', slate: '#808890', ctaText: '#101214' },
+      ];
+      const SHUFFLE_PALETTES_LIGHT = [
+        { id: 'alabaster-editorial', mode: 'light', bg: '#f6f3ec', bgSecondary: '#ede6d8', panel: 'rgba(255,253,248,0.95)', tile: '#f5f0e5', border: 'rgba(22,21,19,0.15)', ink: '#161513', inkSub: '#4a463f', inkMuted: '#6d675c', accent: '#7d4b10', accentSoft: 'rgba(125,75,16,0.12)', secondary: '#1f534c', secondarySoft: 'rgba(31,83,76,0.12)', tertiary: '#9a431d', sand: '#7a684b', slate: '#5b6470', ctaText: '#fffdf8' },
+        { id: 'ivory-slate-teal', mode: 'light', bg: '#f3f6f7', bgSecondary: '#e5ecee', panel: 'rgba(252,254,254,0.95)', tile: '#edf2f4', border: 'rgba(16,28,34,0.14)', ink: '#101c22', inkSub: '#3d4f58', inkMuted: '#60737c', accent: '#185952', accentSoft: 'rgba(24,89,82,0.12)', secondary: '#17527c', secondarySoft: 'rgba(23,82,124,0.12)', tertiary: '#9e4d20', sand: '#746652', slate: '#566770', ctaText: '#fcfeff' },
+        { id: 'warm-vellum-copper', mode: 'light', bg: '#f7f2e9', bgSecondary: '#ece2d1', panel: 'rgba(255,252,246,0.95)', tile: '#f3eadc', border: 'rgba(30,22,16,0.14)', ink: '#1e1610', inkSub: '#514338', inkMuted: '#756457', accent: '#94431d', accentSoft: 'rgba(148,67,29,0.12)', secondary: '#22594a', secondarySoft: 'rgba(34,89,74,0.12)', tertiary: '#7d5212', sand: '#7b6851', slate: '#60666c', ctaText: '#fffcf6' },
+      ];
+      const SHUFFLE_BACKDROPS = [
+        'topographic-contours',
+        'orbital-telemetry',
+        'isometric-pulse-grid',
+        'kinetic-beams',
+        'horizon-waveform',
+        'editorial-rings',
+      ];
+      const SHUFFLE_TRANSITIONS = ['slide-fade', 'wipe-push', 'iris-reveal', 'zoom-settle'];
+
+      const DENSE_VISUAL_TYPES = new Set([
+        'kpi_table',
+        'improvement_areas',
+        'executive_scorecard',
+        'value_metrics',
+        'habit_breakdown',
+        'chronotype_rhythm',
+        'governance_posture',
+      ]);
+
+      // Build ordered timeline scenes: Intro + 7 style-differentiated slides (density-aware dwell) + Outro
+      function buildScenes() {
+        const list = [];
+        let cursor = 0;
+        const introMs = Number(SPEC.introMs || 3200);
+        const sceneMs = Number(SPEC.sceneMs || 6500);
+        const denseBonusMs = Number(SPEC.denseSceneBonusMs ?? 1000);
+        const outroMs = Number(SPEC.outroMs || 4000);
+
+        list.push({
+          kind: 'intro',
+          id: 'intro',
+          label: 'Intro',
+          startMs: cursor,
+          durationMs: introMs,
+        });
+        cursor += introMs;
+
+        for (let i = 0; i < cards.length; i += 1) {
+          const card = cards[i];
+          const ovDur = SPEC.sceneOverrides?.[card.id]?.durationMs;
+          const isDense = DENSE_VISUAL_TYPES.has(card?.visual?.type || '');
+          const dur = Number.isFinite(Number(ovDur))
+            ? Number(ovDur)
+            : (sceneMs + (isDense ? denseBonusMs : 0));
+          list.push({
+            kind: 'slide',
+            id: card.id || `slide-${i + 1}`,
+            label: `${String(i + 1).padStart(2, '0')}`,
+            slideIndex: i,
+            card,
+            startMs: cursor,
+            durationMs: dur,
+          });
+          cursor += dur;
+        }
+
+        list.push({
+          kind: 'outro',
+          id: 'outro',
+          label: 'Outro',
+          startMs: cursor,
+          durationMs: outroMs,
+        });
+        cursor += outroMs;
+        return { scenes: list, totalDurationMs: cursor };
+      }
+
+      let timeline = buildScenes();
+
+      function syncCanvasSize() {
+        const w = Number(SPEC.width || 1920);
+        const h = Number(SPEC.height || 1080);
+        canvas.width = w;
+        canvas.height = h;
+        offA.width = w;
+        offA.height = h;
+        offB.width = w;
+        offB.height = h;
+      }
+      syncCanvasSize();
+
+      // Easing utilities
+      const clamp01 = (v) => Math.max(0, Math.min(1, v));
+      const lerp = (a, b, t) => a + (b - a) * t;
+      const easeCubicOut = (t) => 1 - Math.pow(1 - clamp01(t), 3);
+      const easeQuartOut = (t) => 1 - Math.pow(1 - clamp01(t), 4);
+      const easeExpoOut = (t) => (t >= 1 ? 1 : 1 - Math.pow(2, -10 * clamp01(t)));
+      const easeBackOut = (t) => {
+        const x = clamp01(t);
+        const c1 = 1.35;
+        const c3 = c1 + 1;
+        return 1 + c3 * Math.pow(x - 1, 3) + c1 * Math.pow(x - 1, 2);
+      };
+      const easeInOut = (t) => {
+        const x = clamp01(t);
+        return x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2;
+      };
+      function easeByName(name, t) {
+        if (name === 'backOut') return easeBackOut(t);
+        if (name === 'quartOut') return easeQuartOut(t);
+        if (name === 'expoOut') return easeExpoOut(t);
+        return easeCubicOut(t);
+      }
+
+      function tokenColor(pal, token) {
+        if (token === 'brass' || token === 'accent') return pal.accent;
+        if (token === 'teal' || token === 'secondary') return pal.secondary;
+        if (token === 'copper' || token === 'tertiary') return pal.tertiary;
+        if (token === 'sand') return pal.sand;
+        if (token === 'slate' || token === 'muted') return pal.slate;
+        if (token === 'ink') return pal.ink;
+        return pal.accent;
+      }
+
+      // Smoothly animate numeric values inside stat strings (skipping clock times like "12 AM – 4 AM")
+      function animateNumericString(raw, progress) {
+        const str = String(raw ?? '');
+        if (progress >= 0.995) return str;
+        if (/\b(?:AM|PM)\b/i.test(str) || /\d{4}-\d{2}-\d{2}/.test(str)) return str;
+        const p = easeCubicOut(progress);
+        return str.replace(/([+-−]?)(\d[\d,]*(?:\.\d+)?)/g, (match, sign, numPart) => {
+          const hasComma = numPart.includes(',');
+          const dotIdx = numPart.indexOf('.');
+          const decimals = dotIdx >= 0 ? numPart.length - dotIdx - 1 : 0;
+          const target = Number(numPart.replace(/,/g, ''));
+          if (!Number.isFinite(target)) return match;
+          const val = target * p;
+          let formatted = decimals > 0 ? val.toFixed(decimals) : String(Math.round(val));
+          if (hasComma) {
+            const parts = formatted.split('.');
+            parts[0] = Number(parts[0]).toLocaleString('en-US');
+            formatted = parts.join('.');
+          }
+          return `${sign}${formatted}`;
+        });
+      }
+
+      function roundRectPath(c, x, y, w, h, r) {
+        const radius = Math.min(r, w / 2, h / 2);
+        c.beginPath();
+        c.moveTo(x + radius, y);
+        c.arcTo(x + w, y, x + w, y + h, radius);
+        c.arcTo(x + w, y + h, x, y + h, radius);
+        c.arcTo(x, y + h, x, y, radius);
+        c.arcTo(x, y, x + w, y, radius);
+        c.closePath();
+      }
+
+      function fillRounded(c, x, y, w, h, r, fill, stroke = null, lineWidth = 1) {
+        roundRectPath(c, x, y, w, h, r);
+        if (fill) {
+          c.fillStyle = fill;
+          c.fill();
+        }
+        if (stroke) {
+          c.strokeStyle = stroke;
+          c.lineWidth = lineWidth;
+          c.stroke();
+        }
+      }
+
+      function drawWrappedText(c, text, x, y, maxWidth, lineHeight, maxLines = 3) {
+        const words = String(text ?? '').split(/\s+/).filter(Boolean);
+        let line = '';
+        let drawn = 0;
+        let curY = y;
+        for (let i = 0; i < words.length; i += 1) {
+          const test = line ? `${line} ${words[i]}` : words[i];
+          if (c.measureText(test).width > maxWidth && line) {
+            drawn += 1;
+            if (drawn >= maxLines) {
+              let clipped = line;
+              while (c.measureText(`${clipped}…`).width > maxWidth && clipped.length > 4) {
+                clipped = clipped.slice(0, -1).trim();
+              }
+              c.fillText(`${clipped}…`, x, curY);
+              return curY + lineHeight;
+            }
+            c.fillText(line, x, curY);
+            line = words[i];
+            curY += lineHeight;
+          } else {
+            line = test;
+          }
+        }
+        if (line) {
+          c.fillText(line, x, curY);
+          curY += lineHeight;
+        }
+        return curY;
+      }
+
+      function drawPill(c, text, x, y, { bg, border, fg, font, align = 'left', padX = 14, height = 32 }) {
+        c.save();
+        c.font = font;
+        const tw = c.measureText(text).width;
+        const w = tw + padX * 2;
+        const px = align === 'right' ? x - w : (align === 'center' ? x - w / 2 : x);
+        fillRounded(c, px, y, w, height, height / 2, bg, border, 1);
+        c.fillStyle = fg;
+        c.textAlign = 'center';
+        c.textBaseline = 'middle';
+        c.fillText(text, px + w / 2, y + height / 2 + 0.5);
+        c.restore();
+        return w;
+      }
+
+      // 6 Generative Procedural Backdrops + optional custom vector motifs from capable-model video_spec.json
+      function drawBackdrop(c, w, h, tSec, pal, backdropTypeOverride = null) {
+        const bd = SPEC.backdrop || {};
+        const type = backdropTypeOverride || bd.type || 'orbital-telemetry';
+        const speed = Number(bd.speed || 0.85);
+        const density = Number(bd.density || 1.0);
+        const angleRad = ((Number(bd.glowAngleDeg || 45) + tSec * 6 * speed) * Math.PI) / 180;
+
+        // Base gradient
+        const grad = c.createLinearGradient(0, 0, w * 0.4, h);
+        grad.addColorStop(0, pal.bg);
+        grad.addColorStop(1, pal.bgSecondary || pal.bg);
+        c.fillStyle = grad;
+        c.fillRect(0, 0, w, h);
+
+        // Ambient drifting radial glows
+        const gx1 = w * (0.78 + Math.cos(angleRad) * 0.08);
+        const gy1 = h * (0.16 + Math.sin(angleRad) * 0.06);
+        const rad1 = c.createRadialGradient(gx1, gy1, 10, gx1, gy1, Math.max(w, h) * 0.52);
+        rad1.addColorStop(0, pal.accentSoft);
+        rad1.addColorStop(1, 'rgba(0,0,0,0)');
+        c.fillStyle = rad1;
+        c.fillRect(0, 0, w, h);
+
+        const gx2 = w * (0.18 + Math.sin(angleRad * 0.7) * 0.07);
+        const gy2 = h * (0.84 + Math.cos(angleRad * 0.7) * 0.05);
+        const rad2 = c.createRadialGradient(gx2, gy2, 10, gx2, gy2, Math.max(w, h) * 0.45);
+        rad2.addColorStop(0, pal.secondarySoft);
+        rad2.addColorStop(1, 'rgba(0,0,0,0)');
+        c.fillStyle = rad2;
+        c.fillRect(0, 0, w, h);
+
+        c.save();
+        const strokeAlpha = pal.mode === 'light' ? 0.10 : 0.11;
+
+        if (type === 'topographic-contours') {
+          const lines = Math.round(8 * density);
+          for (let i = 0; i < lines; i += 1) {
+            c.beginPath();
+            const baseY = (h / (lines + 1)) * (i + 1);
+            for (let x = -40; x <= w + 40; x += 36) {
+              const wave =
+                Math.sin(x * 0.004 + tSec * 0.45 * speed + i * 0.7) * 34 +
+                Math.cos(x * 0.009 - tSec * 0.3 * speed + i * 1.1) * 16;
+              if (x === -40) c.moveTo(x, baseY + wave);
+              else c.lineTo(x, baseY + wave);
+            }
+            c.strokeStyle = i % 2 === 0 ? pal.accent : pal.secondary;
+            c.globalAlpha = strokeAlpha * (0.65 + (i % 3) * 0.2);
+            c.lineWidth = 1.4;
+            c.stroke();
+          }
+        } else if (type === 'orbital-telemetry') {
+          const cx = w * 0.84;
+          const cy = h * 0.16;
+          const count = Math.max(4, Math.round(5 * density));
+          for (let i = 0; i < count; i += 1) {
+            const r = Math.min(w, h) * (0.16 + i * 0.11);
+            c.save();
+            c.translate(cx, cy);
+            c.rotate(tSec * (i % 2 === 0 ? 0.08 : -0.06) * speed + i);
+            c.beginPath();
+            c.arc(0, 0, r, 0, Math.PI * 2);
+            c.setLineDash(i % 2 === 1 ? [10, 14] : []);
+            c.strokeStyle = i % 2 === 0 ? pal.accent : pal.secondary;
+            c.globalAlpha = strokeAlpha;
+            c.lineWidth = 1.3;
+            c.stroke();
+            c.setLineDash([]);
+            // Orbiting satellite dot
+            c.beginPath();
+            c.arc(r, 0, 4.2, 0, Math.PI * 2);
+            c.fillStyle = i % 2 === 0 ? pal.accent : pal.secondary;
+            c.globalAlpha = strokeAlpha * 3.2;
+            c.fill();
+            c.restore();
+          }
+        } else if (type === 'isometric-pulse-grid') {
+          const step = Math.round(72 / Math.max(0.7, Math.min(1.4, density)));
+          for (let gx = step / 2; gx < w; gx += step) {
+            for (let gy = step / 2; gy < h; gy += step) {
+              const dist = Math.hypot(gx - w * 0.5, gy - h * 0.48);
+              const pulse = 0.5 + 0.5 * Math.sin(dist * 0.012 - tSec * 1.6 * speed);
+              c.beginPath();
+              c.arc(gx, gy, 1.4 + pulse * 2.1, 0, Math.PI * 2);
+              c.fillStyle = pulse > 0.65 ? pal.accent : pal.secondary;
+              c.globalAlpha = strokeAlpha * (0.45 + pulse * 1.15);
+              c.fill();
+            }
+          }
+        } else if (type === 'kinetic-beams') {
+          const beamCount = Math.max(4, Math.round(6 * density));
+          for (let i = 0; i < beamCount; i += 1) {
+            const drift = ((tSec * 24 * speed + i * 240) % (w + h)) - h * 0.4;
+            c.beginPath();
+            c.moveTo(drift, 0);
+            c.lineTo(drift - h * 0.48, h);
+            c.strokeStyle = i % 2 === 0 ? pal.accent : pal.secondary;
+            c.globalAlpha = strokeAlpha * 0.9;
+            c.lineWidth = i % 3 === 0 ? 2.2 : 1.0;
+            c.stroke();
+          }
+        } else if (type === 'horizon-waveform') {
+          for (let layer = 0; layer < 4; layer += 1) {
+            c.beginPath();
+            const baseY = h * (0.28 + layer * 0.19);
+            for (let x = 0; x <= w; x += 24) {
+              const y =
+                baseY +
+                Math.sin(x * 0.0055 + tSec * (0.7 + layer * 0.15) * speed) * (28 + layer * 8) +
+                Math.sin(x * 0.014 - tSec * 0.4 * speed + layer) * 10;
+              if (x === 0) c.moveTo(x, y);
+              else c.lineTo(x, y);
+            }
+            c.strokeStyle = layer % 2 === 0 ? pal.secondary : pal.accent;
+            c.globalAlpha = strokeAlpha * 1.1;
+            c.lineWidth = 2;
+            c.stroke();
+          }
+        } else {
+          // editorial-rings
+          const cx = w * 0.16;
+          const cy = h * 0.86;
+          for (let i = 0; i < 4; i += 1) {
+            const r = Math.min(w, h) * (0.22 + i * 0.13);
+            c.beginPath();
+            const start = tSec * 0.14 * speed * (i % 2 === 0 ? 1 : -1) + i;
+            c.arc(cx, cy, r, start, start + Math.PI * 1.2);
+            c.strokeStyle = i % 2 === 0 ? pal.accent : pal.secondary;
+            c.globalAlpha = strokeAlpha * 1.15;
+            c.lineWidth = 1.6;
+            c.stroke();
+          }
+          // Subtle diagonal editorial hairline
+          c.beginPath();
+          c.moveTo(0, h * 0.82);
+          c.lineTo(w, h * 0.16);
+          c.strokeStyle = pal.secondary;
+          c.globalAlpha = strokeAlpha * 0.7;
+          c.lineWidth = 1.2;
+          c.stroke();
+        }
+        c.restore();
+
+        // Optional bespoke declarative vector motifs authored by a capable model / Hipster persona
+        const motifs = Array.isArray(SPEC.motifs) ? SPEC.motifs : [];
+        for (const m of motifs) {
+          c.save();
+          const mx = m.x * w;
+          const my = m.y * h;
+          const ms = m.size * Math.min(w, h);
+          const col = tokenColor(pal, m.colorToken || 'accent');
+          c.strokeStyle = col;
+          c.fillStyle = col;
+          c.globalAlpha = Number(m.opacity || 0.12);
+          if (m.type === 'ring') {
+            c.translate(mx, my);
+            c.rotate(tSec * (m.speed || 0.25));
+            c.beginPath();
+            c.arc(0, 0, ms * 0.5, 0, Math.PI * 2);
+            c.setLineDash([8, 10]);
+            c.lineWidth = 1.6;
+            c.stroke();
+          } else if (m.type === 'arc') {
+            c.translate(mx, my);
+            c.rotate(tSec * (m.speed || 0.35));
+            c.beginPath();
+            c.arc(0, 0, ms * 0.5, 0, Math.PI * 1.15);
+            c.lineWidth = 2.4;
+            c.stroke();
+          } else if (m.type === 'beam') {
+            c.translate(mx, my);
+            c.rotate((m.speed || 0.4) * 0.4 + Math.sin(tSec * 0.35) * 0.06);
+            c.fillRect(-ms, -1.5, ms * 2, 3);
+          } else if (m.type === 'dots') {
+            const cols = 5;
+            const gap = ms / cols;
+            for (let rx = 0; rx < cols; rx += 1) {
+              for (let ry = 0; ry < cols; ry += 1) {
+                const wave = 0.5 + 0.5 * Math.sin(tSec * 1.4 * (m.speed || 1) + rx + ry);
+                c.beginPath();
+                c.arc(mx - ms / 2 + rx * gap, my - ms / 2 + ry * gap, 2 + wave * 2, 0, Math.PI * 2);
+                c.fill();
+              }
+            }
+          } else if (m.type === 'grid') {
+            const cells = 4;
+            const step = ms / cells;
+            c.lineWidth = 1;
+            for (let g = 0; g <= cells; g += 1) {
+              c.beginPath();
+              c.moveTo(mx - ms / 2 + g * step, my - ms / 2);
+              c.lineTo(mx - ms / 2 + g * step, my + ms / 2);
+              c.stroke();
+              c.beginPath();
+              c.moveTo(mx - ms / 2, my - ms / 2 + g * step);
+              c.lineTo(mx + ms / 2, my - ms / 2 + g * step);
+              c.stroke();
+            }
+          } else if (m.type === 'polyline' && Array.isArray(m.points) && m.points.length >= 2) {
+            c.beginPath();
+            m.points.forEach(([px, py], idx) => {
+              const x = px * w;
+              const y = py * h + Math.sin(tSec * (m.speed || 0.6) + idx) * 6;
+              if (idx === 0) c.moveTo(x, y);
+              else c.lineTo(x, y);
+            });
+            c.lineWidth = 2;
+            c.stroke();
+          } else if (m.type === 'badge-seal') {
+            c.translate(mx, my);
+            c.rotate(tSec * (m.speed || 0.2));
+            c.beginPath();
+            c.arc(0, 0, ms * 0.42, 0, Math.PI * 2);
+            c.lineWidth = 1.5;
+            c.stroke();
+            c.beginPath();
+            c.arc(0, 0, ms * 0.32, 0, Math.PI * 1.5);
+            c.lineWidth = 1;
+            c.stroke();
+          }
+          c.restore();
+        }
+      }
+
+      // Draw Intro Title Scene
+      function drawIntroScene(c, w, h, localMs, durationMs, tSec, pal) {
+        drawBackdrop(c, w, h, tSec, pal);
+        const p = clamp01(localMs / Math.min(1200, durationMs));
+        const e1 = easeExpoOut(clamp01(localMs / 650));
+        const e2 = easeCubicOut(clamp01((localMs - 180) / 700));
+        const e3 = easeCubicOut(clamp01((localMs - 360) / 700));
+
+        const padX = w > h ? 120 : 72;
+        const centerY = h * 0.45;
+        const serif = SPEC.typography?.display || 'Georgia, serif';
+        const sans = SPEC.typography?.sans || 'system-ui, sans-serif';
+        const mono = SPEC.typography?.mono || 'monospace';
+
+        // Accent vertical bar on left
+        c.save();
+        const barH = 220 * e1;
+        c.fillStyle = pal.accent;
+        c.fillRect(padX, centerY - barH * 0.62, 6, barH);
+        c.restore();
+
+        // Kicker pill
+        c.save();
+        c.globalAlpha = e1;
+        drawPill(c, (SPEC.intro?.kicker || windowLabel).toUpperCase(), padX + 28, centerY - 148 + (1 - e1) * 16, {
+          bg: pal.accentSoft,
+          border: pal.accent,
+          fg: pal.accent,
+          font: `700 15px ${mono}`,
+          height: 36,
+          padX: 18,
+        });
+        c.restore();
+
+        // Headline
+        c.save();
+        c.globalAlpha = e2;
+        c.fillStyle = pal.ink;
+        const headSize = w > h ? 76 : 64;
+        c.font = `600 ${headSize}px ${serif}`;
+        c.textAlign = 'left';
+        c.textBaseline = 'top';
+        const afterY = drawWrappedText(
+          c,
+          SPEC.intro?.headline || DATA.social_story?.headline || windowLabel,
+          padX + 28,
+          centerY - 88 + (1 - e2) * 26,
+          w - padX * 2 - 40,
+          headSize * 1.15,
+          3
+        );
+        c.restore();
+
+        // Subline
+        c.save();
+        c.globalAlpha = e3;
+        c.fillStyle = pal.inkSub;
+        const subSize = w > h ? 26 : 24;
+        c.font = `400 ${subSize}px ${sans}`;
+        c.textAlign = 'left';
+        c.textBaseline = 'top';
+        drawWrappedText(
+          c,
+          SPEC.intro?.subline || DATA.social_story?.subtitle || '',
+          padX + 28,
+          afterY + 18 + (1 - e3) * 18,
+          w - padX * 2 - 40,
+          subSize * 1.45,
+          3
+        );
+        c.restore();
+
+        // Bottom subtle branding & timeline cue
+        c.save();
+        c.globalAlpha = e3 * 0.9;
+        c.font = `700 14px ${mono}`;
+        c.fillStyle = pal.accent;
+        c.textAlign = 'left';
+        c.textBaseline = 'bottom';
+        if (showBranding && brandingLabel) {
+          c.fillText(brandTrailerText, padX, h - 54);
+        }
+        c.fillStyle = pal.inkMuted;
+        c.textAlign = 'right';
+        c.fillText(publicShareSafe ? '4-LAYER RECONCILED · PRIVACY-CLOSED' : 'LOCAL PERSONAL COPY', w - padX, h - 54);
+        c.restore();
+
+        // Subtle top accent line sweeping across
+        c.fillStyle = pal.accent;
+        c.fillRect(0, 0, w * p, 5);
+      }
+
+      // Draw Outro CTA Scene
+      function drawOutroScene(c, w, h, localMs, durationMs, tSec, pal) {
+        drawBackdrop(c, w, h, tSec, pal);
+        const e1 = easeExpoOut(clamp01(localMs / 650));
+        const e2 = easeCubicOut(clamp01((localMs - 200) / 700));
+        const e3 = easeBackOut(clamp01((localMs - 420) / 700));
+
+        const serif = SPEC.typography?.display || 'Georgia, serif';
+        const sans = SPEC.typography?.sans || 'system-ui, sans-serif';
+        const mono = SPEC.typography?.mono || 'monospace';
+        const padX = w > h ? 120 : 72;
+        const cy = h * 0.42;
+
+        c.save();
+        c.globalAlpha = e1;
+        drawPill(c, `${windowLabel.toUpperCase()} · AUDITED TELEMETRY`, w / 2, cy - 150 + (1 - e1) * 16, {
+          bg: pal.secondarySoft,
+          border: pal.secondary,
+          fg: pal.secondary,
+          font: `700 15px ${mono}`,
+          align: 'center',
+          height: 36,
+          padX: 18,
+        });
+
+        c.fillStyle = pal.ink;
+        const headSize = w > h ? 72 : 60;
+        c.font = `600 ${headSize}px ${serif}`;
+        c.textAlign = 'center';
+        c.textBaseline = 'top';
+        // Center-wrapped headline
+        const words = String(SPEC.outro?.headline || 'Verified Engineering Delivery').split(/\s+/);
+        const lines = [];
+        let cur = '';
+        for (const wd of words) {
+          const test = cur ? `${cur} ${wd}` : wd;
+          if (c.measureText(test).width > w - padX * 2 && cur) {
+            lines.push(cur);
+            cur = wd;
+          } else cur = test;
+        }
+        if (cur) lines.push(cur);
+        let yCursor = cy - 84 + (1 - e1) * 20;
+        for (const ln of lines.slice(0, 3)) {
+          c.fillText(ln, w / 2, yCursor);
+          yCursor += headSize * 1.14;
+        }
+        c.restore();
+
+        c.save();
+        c.globalAlpha = e2;
+        c.fillStyle = pal.inkSub;
+        c.font = `400 22px ${sans}`;
+        c.textAlign = 'center';
+        c.textBaseline = 'top';
+        c.fillText(SPEC.outro?.subline || '4-Layer Reconciled · Fail-Closed Privacy', w / 2, yCursor + 14);
+        c.restore();
+
+        // CTA Card (shows active branding host pills)
+        if (showBranding && brandingLabel) {
+          c.save();
+          c.globalAlpha = clamp01(e3);
+          const cardW = Math.min(w - padX * 2, 860);
+          const cardH = brandHosts.length >= 2 ? 128 : 96;
+          const cardX = (w - cardW) / 2;
+          const cardY = yCursor + 68 + (1 - e3) * 22;
+          fillRounded(c, cardX, cardY, cardW, cardH, 18, pal.panel, pal.accent, 1.8);
+          c.fillStyle = pal.accent;
+          c.font = `700 17px ${mono}`;
+          if (brandHosts.length >= 2) {
+            c.textAlign = 'center';
+            c.textBaseline = 'top';
+            c.fillText(brandingLabel.toUpperCase(), cardX + cardW / 2, cardY + 22);
+            const pillGap = 16;
+            const p1Text = `${brandHosts[0]} →`;
+            const p2Text = `${brandHosts[1]} →`;
+            c.font = `700 16px ${mono}`;
+            const p1W = c.measureText(p1Text).width + 40;
+            const p2W = c.measureText(p2Text).width + 40;
+            const startX = cardX + (cardW - (p1W + p2W + pillGap)) / 2;
+            const pillY = cardY + 62;
+            drawPill(c, p1Text, startX, pillY, {
+              bg: pal.accent,
+              border: pal.accent,
+              fg: pal.ctaText,
+              font: `700 16px ${mono}`,
+              align: 'left',
+              height: 42,
+              padX: 20,
+            });
+            drawPill(c, p2Text, startX + p1W + pillGap, pillY, {
+              bg: pal.secondary,
+              border: pal.secondary,
+              fg: pal.ctaText,
+              font: `700 16px ${mono}`,
+              align: 'left',
+              height: 42,
+              padX: 20,
+            });
+          } else {
+            c.textAlign = 'left';
+            c.textBaseline = 'middle';
+            c.fillText(brandingLabel.toUpperCase(), cardX + 28, cardY + cardH / 2);
+            if (brandHosts.length === 1) {
+              drawPill(c, `${brandHosts[0]} →`, cardX + cardW - 24, cardY + (cardH - 42) / 2, {
+                bg: pal.accent,
+                border: pal.accent,
+                fg: pal.ctaText,
+                font: `700 16px ${mono}`,
+                align: 'right',
+                height: 42,
+                padX: 20,
+              });
+            }
+          }
+          c.restore();
+        }
+
+        // Full progress bar at top
+        c.fillStyle = pal.accent;
+        c.fillRect(0, 0, w, 5);
+      }
+
+      // Draw Central Visual Panel for each of the 12 PaceMaker slide visual types
+      function drawVisualContent(c, card, box, localMs, pal) {
+        const v = card.visual || {};
+        const type = v.type || '';
+        const { x, y, w, h } = box;
+        const sans = SPEC.typography?.sans || 'system-ui, sans-serif';
+        const mono = SPEC.typography?.mono || 'monospace';
+        const serif = SPEC.typography?.display || 'Georgia, serif';
+        const choreo = SPEC.choreography || {};
+        const stagger = Number(choreo.staggerMs || 85);
+        const easingName = choreo.easing || 'cubicOut';
+        const pPanel = easeCubicOut(clamp01((localMs - 140) / 520));
+
+        // Panel shell
+        c.save();
+        c.globalAlpha = pPanel;
+        fillRounded(c, x, y, w, h, 22, pal.panel, pal.border, 1.3);
+
+        const px = x + 28;
+        const py = y + 24;
+        const pw = w - 56;
+        const ph = h - 48;
+
+        // Visual panel header row
+        const headerCaption = String(v.caption || v.basis_label || card.title || '').toUpperCase();
+        c.fillStyle = pal.inkSub;
+        c.font = `600 13px ${mono}`;
+        c.textAlign = 'left';
+        c.textBaseline = 'middle';
+        const headerY = py + 15;
+        let maxCapW = pw - 190;
+        let capText = headerCaption;
+        while (c.measureText(capText).width > maxCapW && capText.length > 8) {
+          capText = capText.slice(0, -1);
+        }
+        if (capText !== headerCaption) capText = `${capText.trim()}…`;
+        c.fillText(capText, px, headerY);
+
+        const rightBadge =
+          v.delta_badge ||
+          v.badge ||
+          v.dna_badge ||
+          (v.focus_window_label ? `Peak 4h: ${v.focus_window_label}` : null) ||
+          (v.typed_share_pct != null ? `${Number(v.typed_share_pct).toFixed(1)}% Typed` : null) ||
+          card.stat ||
+          '';
+        if (rightBadge) {
+          drawPill(c, String(rightBadge), px + pw, py, {
+            bg: pal.accentSoft,
+            border: pal.accent,
+            fg: pal.accent,
+            font: `700 13px ${mono}`,
+            align: 'right',
+            height: 30,
+            padX: 13,
+          });
+        }
+
+        const innerY = py + 44;
+        const innerH = ph - 44;
+
+        // 1. monthly_sparkline
+        if (type === 'monthly_sparkline') {
+          const stripH = 74;
+          fillRounded(c, px, innerY, pw, stripH, 14, pal.tile, pal.border, 1);
+          const pStrip = easeCubicOut(clamp01((localMs - 220) / 600));
+          c.textBaseline = 'top';
+          c.textAlign = 'left';
+          c.font = `600 12px ${mono}`;
+          c.fillStyle = pal.inkMuted;
+          c.fillText(String(v.before_label || 'PRIOR').toUpperCase(), px + 20, innerY + 13);
+          c.font = `700 24px ${mono}`;
+          c.fillStyle = pal.inkSub;
+          c.fillText(animateNumericString(v.before_value || '', pStrip), px + 20, innerY + 34);
+
+          c.fillStyle = pal.accent;
+          c.font = `700 24px ${mono}`;
+          c.textAlign = 'center';
+          c.fillText('→', px + pw * 0.34, innerY + 34);
+
+          c.textAlign = 'left';
+          c.font = `600 12px ${mono}`;
+          c.fillStyle = pal.inkMuted;
+          c.fillText(String(v.after_label || 'CURRENT').toUpperCase(), px + pw * 0.42, innerY + 13);
+          c.font = `700 24px ${mono}`;
+          c.fillStyle = pal.accent;
+          c.fillText(animateNumericString(v.after_value || '', pStrip), px + pw * 0.42, innerY + 34);
+
+          c.textAlign = 'right';
+          c.font = `600 12px ${mono}`;
+          c.fillStyle = pal.inkMuted;
+          c.fillText('VERIFIED LIFT', px + pw - 20, innerY + 13);
+          c.font = `700 24px ${mono}`;
+          c.fillStyle = pal.secondary;
+          c.fillText(animateNumericString(card.stat || '', pStrip), px + pw - 20, innerY + 34);
+
+          // Chart area
+          const cy0 = innerY + stripH + 22;
+          const ch = innerH - stripH - 22;
+          const pts = Array.isArray(v.series) && v.series.length > 0
+            ? v.series
+            : [{ label: 'Now', pace: 10, is_post: true }];
+          const maxPace = Math.max(1, ...pts.map((p) => Number(p.pace) || 0)) * 1.2;
+          const padL = 44;
+          const padB = 34;
+          const padT = 26;
+          const cw = pw - padL - 12;
+          const chartH = ch - padT - padB;
+
+          // Grid lines
+          c.font = `500 12px ${mono}`;
+          c.textAlign = 'right';
+          c.textBaseline = 'middle';
+          for (const frac of [0, 0.5, 1]) {
+            const gy = cy0 + padT + chartH * (1 - frac);
+            c.beginPath();
+            c.moveTo(px + padL, gy);
+            c.lineTo(px + pw - 8, gy);
+            c.strokeStyle = pal.border;
+            c.lineWidth = 1;
+            c.setLineDash(frac === 0 ? [] : [4, 5]);
+            c.stroke();
+            c.setLineDash([]);
+            c.fillStyle = pal.inkMuted;
+            c.fillText(String(Math.round(maxPace * frac)), px + padL - 10, gy);
+          }
+
+          const slotW = cw / Math.max(1, pts.length);
+          const barW = Math.max(18, Math.min(48, slotW * 0.58));
+          const coords = [];
+          pts.forEach((pt, idx) => {
+            const bp = easeByName(easingName, clamp01((localMs - 260 - idx * 45) / 680));
+            const val = Number(pt.pace) || 0;
+            const bh = Math.max(4, (val / maxPace) * chartH * bp);
+            const cx = px + padL + slotW * idx + slotW / 2;
+            const bx = cx - barW / 2;
+            const by = cy0 + padT + chartH - bh;
+            coords.push({ x: cx, y: by, val, isPost: Boolean(pt.is_post) });
+            fillRounded(c, bx, by, barW, bh, 6, pt.is_post ? pal.accent : pal.secondary);
+            c.fillStyle = pal.inkSub;
+            c.font = `600 12px ${mono}`;
+            c.textAlign = 'center';
+            c.textBaseline = 'top';
+            c.fillText(String(pt.label || ''), cx, cy0 + padT + chartH + 10);
+            if (bp > 0.7) {
+              c.fillStyle = pt.is_post ? pal.accent : pal.inkSub;
+              c.textBaseline = 'bottom';
+              c.fillText(String(Math.round(val)), cx, by - 8);
+            }
+          });
+
+          // Animated trendline drawing left-to-right
+          const lineProg = easeCubicOut(clamp01((localMs - 520) / 850));
+          if (coords.length >= 2 && lineProg > 0) {
+            const maxSeg = (coords.length - 1) * lineProg;
+            c.save();
+            c.beginPath();
+            c.moveTo(coords[0].x, coords[0].y);
+            for (let i = 1; i < coords.length; i += 1) {
+              if (i <= maxSeg) {
+                c.lineTo(coords[i].x, coords[i].y);
+              } else {
+                const frac = maxSeg - (i - 1);
+                if (frac > 0) {
+                  c.lineTo(
+                    lerp(coords[i - 1].x, coords[i].x, frac),
+                    lerp(coords[i - 1].y, coords[i].y, frac)
+                  );
+                }
+                break;
+              }
+            }
+            c.strokeStyle = pal.secondary;
+            c.lineWidth = 3;
+            c.lineCap = 'round';
+            c.lineJoin = 'round';
+            c.stroke();
+            c.restore();
+          }
+        }
+
+        // 2. comparison_bars
+        else if (type === 'comparison_bars') {
+          const rows = Array.isArray(v.rows) ? v.rows : [];
+          const gap = 16;
+          const rowH = Math.min(168, (innerH - gap * Math.max(0, rows.length - 1)) / Math.max(1, rows.length));
+          rows.forEach((r, idx) => {
+            const rp = easeByName(easingName, clamp01((localMs - 200 - idx * stagger) / 720));
+            const ry = innerY + idx * (rowH + gap);
+            c.save();
+            c.globalAlpha = clamp01(rp * 1.4);
+            fillRounded(c, px, ry, pw, rowH, 14, pal.tile, pal.border, 1);
+            c.fillStyle = pal.ink;
+            c.font = `600 17px ${sans}`;
+            c.textAlign = 'left';
+            c.textBaseline = 'top';
+            c.fillText(String(r.label || ''), px + 18, ry + 14);
+            drawPill(c, String(r.delta_badge || ''), px + pw - 16, ry + 10, {
+              bg: pal.accentSoft,
+              border: pal.accent,
+              fg: pal.accent,
+              font: `700 13px ${mono}`,
+              align: 'right',
+              height: 26,
+              padX: 11,
+            });
+            const pVal = Math.max(0, Number(r.prior_val) || 0);
+            const cVal = Math.max(0, Number(r.current_val) || 0);
+            const maxV = Math.max(1, pVal, cVal);
+            const trackX = px + 132;
+            const trackW = pw - 252;
+
+            // Prior row
+            const y1 = ry + rowH * 0.48;
+            c.font = `500 13px ${mono}`;
+            c.fillStyle = pal.inkMuted;
+            c.textAlign = 'left';
+            c.textBaseline = 'middle';
+            c.fillText(String(v.prior_legend || 'Prior').slice(0, 12), px + 18, y1 + 7);
+            fillRounded(c, trackX, y1, trackW, 14, 7, pal.border);
+            fillRounded(c, trackX, y1, Math.max(10, trackW * (pVal / maxV) * rp), 14, 7, pal.slate);
+            c.textAlign = 'right';
+            c.fillStyle = pal.inkSub;
+            c.fillText(String(r.prior_str || ''), px + pw - 18, y1 + 7);
+
+            // Current row
+            const y2 = ry + rowH * 0.72;
+            c.textAlign = 'left';
+            c.fillStyle = pal.ink;
+            c.fillText(String(v.current_legend || 'Current').slice(0, 12), px + 18, y2 + 7);
+            fillRounded(c, trackX, y2, trackW, 14, 7, pal.border);
+            fillRounded(c, trackX, y2, Math.max(10, trackW * (cVal / maxV) * rp), 14, 7, pal.accent);
+            c.textAlign = 'right';
+            c.font = `700 14px ${mono}`;
+            c.fillStyle = pal.accent;
+            c.fillText(String(r.current_str || ''), px + pw - 18, y2 + 7);
+            c.restore();
+          });
+        }
+
+        // 3. proof_grid_2x2
+        else if (type === 'proof_grid_2x2') {
+          const items = Array.isArray(v.items) ? v.items.slice(0, 4) : [];
+          const gap = 16;
+          const cw = (pw - gap) / 2;
+          const ch = (innerH - gap) / 2;
+          items.forEach((item, idx) => {
+            const rp = easeByName(easingName, clamp01((localMs - 200 - idx * stagger) / 680));
+            const col = idx % 2;
+            const row = Math.floor(idx / 2);
+            const cx = px + col * (cw + gap);
+            const cy = innerY + row * (ch + gap) + (1 - rp) * 18;
+            c.save();
+            c.globalAlpha = clamp01(rp * 1.3);
+            fillRounded(c, cx, cy, cw, ch, 16, pal.tile, pal.border, 1);
+            c.fillStyle = pal.inkSub;
+            c.font = `700 13px ${mono}`;
+            c.textAlign = 'left';
+            c.textBaseline = 'top';
+            c.fillText(String(item.title || '').toUpperCase(), cx + 20, cy + 20);
+            drawPill(c, String(item.delta_badge || ''), cx + cw - 18, cy + 14, {
+              bg: item.tone === 'neutral' ? pal.accentSoft : pal.secondarySoft,
+              border: item.tone === 'neutral' ? pal.accent : pal.secondary,
+              fg: item.tone === 'neutral' ? pal.accent : pal.secondary,
+              font: `700 13px ${mono}`,
+              align: 'right',
+              height: 28,
+              padX: 11,
+            });
+
+            const valY = cy + ch * 0.44;
+            if (item.before) {
+              c.font = `600 20px ${mono}`;
+              c.fillStyle = pal.inkMuted;
+              c.fillText(`${item.before} →`, cx + 20, valY - 26);
+            }
+            c.font = `700 38px ${mono}`;
+            c.fillStyle = idx % 2 === 0 ? pal.accent : pal.secondary;
+            c.fillText(animateNumericString(item.after || '', rp), cx + 20, valY + 4);
+
+            c.font = `400 14px ${sans}`;
+            c.fillStyle = pal.inkSub;
+            drawWrappedText(c, item.detail || '', cx + 20, cy + ch - 48, cw - 40, 20, 2);
+            c.restore();
+          });
+        }
+
+        // 4. chronotype_rhythm (24h bars + 4 block pills + 7 weekday equalizer bars)
+        else if (type === 'chronotype_rhythm') {
+          const histH = innerH * 0.48;
+          const byHour = Array.from({ length: 24 }, (_, hr) => {
+            const f = (v.by_hour || []).find((r) => Number(r.hour) === hr);
+            return { hour: hr, commits: Number(f?.commits || 0) };
+          });
+          const focusSet = new Set((v.focus_window_hours || []).map(Number));
+          const maxHr = Math.max(1, ...byHour.map((r) => r.commits)) * 1.15;
+          const slotW = pw / 24;
+          const barW = Math.max(10, slotW * 0.68);
+          byHour.forEach((row, idx) => {
+            const hp = easeCubicOut(clamp01((localMs - 180 - idx * 24) / 620));
+            const bh = Math.max(4, (row.commits / maxHr) * (histH - 42) * hp);
+            const bx = px + idx * slotW + (slotW - barW) / 2;
+            const by = innerY + histH - 26 - bh;
+            const inFocus = focusSet.has(row.hour);
+            const isPeak = row.hour === Number(v.peak_hour);
+            fillRounded(c, bx, by, barW, bh, 4, isPeak ? pal.accent : (inFocus ? pal.accent : pal.secondary));
+            if (isPeak && hp > 0.7) {
+              c.fillStyle = pal.accent;
+              c.font = `700 11px ${mono}`;
+              c.textAlign = 'center';
+              c.textBaseline = 'bottom';
+              c.fillText('PEAK', bx + barW / 2, by - 6);
+            }
+            if ([0, 6, 12, 18, 23].includes(row.hour)) {
+              const tick = row.hour === 0 ? '12a' : (row.hour === 6 ? '6a' : (row.hour === 12 ? '12p' : (row.hour === 18 ? '6p' : '11p')));
+              c.fillStyle = inFocus ? pal.accent : pal.inkMuted;
+              c.font = `600 11px ${mono}`;
+              c.textAlign = 'center';
+              c.textBaseline = 'top';
+              c.fillText(tick, bx + barW / 2, innerY + histH - 18);
+            }
+          });
+
+          // 4 block pills
+          const blocks = Array.isArray(v.blocks) ? v.blocks.slice(0, 4) : [];
+          const blockY = innerY + histH + 14;
+          const blockH = 54;
+          const bGap = 12;
+          const bw = (pw - bGap * 3) / 4;
+          blocks.forEach((b, idx) => {
+            const bp = easeCubicOut(clamp01((localMs - 450 - idx * 70) / 500));
+            const bx = px + idx * (bw + bGap);
+            c.save();
+            c.globalAlpha = bp;
+            fillRounded(c, bx, blockY, bw, blockH, 12, pal.tile, pal.border, 1);
+            c.font = `600 12px ${mono}`;
+            c.fillStyle = pal.inkSub;
+            c.textAlign = 'left';
+            c.textBaseline = 'middle';
+            c.fillText(String(b.label || '').toUpperCase(), bx + 14, blockY + blockH / 2);
+            c.font = `700 20px ${mono}`;
+            c.fillStyle = tokenColor(pal, b.accent);
+            c.textAlign = 'right';
+            c.fillText(`${Math.round(Number(b.pct || 0) * bp)}%`, bx + bw - 14, blockY + blockH / 2);
+            c.restore();
+          });
+
+          // 7 Weekday bars
+          const wdY = blockY + blockH + 14;
+          const wdH = innerH - (wdY - innerY);
+          fillRounded(c, px, wdY, pw, wdH, 14, pal.tile, pal.border, 1);
+          const weekdays = Array.isArray(v.by_weekday) ? v.by_weekday.slice(0, 7) : [];
+          const maxWd = Math.max(1, ...weekdays.map((d) => Number(d.commits) || 0));
+          const wdSlot = (pw - 32) / Math.max(1, weekdays.length);
+          weekdays.forEach((d, idx) => {
+            const wp = easeCubicOut(clamp01((localMs - 580 - idx * 55) / 560));
+            const isPeak = d.weekday === v.peak_weekday;
+            const wx = px + 16 + idx * wdSlot + 6;
+            const ww = wdSlot - 12;
+            const maxBar = Math.max(16, wdH - 58);
+            const bh = Math.max(8, ((Number(d.commits) || 0) / maxWd) * maxBar * wp);
+            fillRounded(c, wx, wdY + wdH - 28 - bh, ww, bh, 6, isPeak ? pal.accent : pal.secondary);
+            c.fillStyle = isPeak ? pal.accent : pal.inkMuted;
+            c.font = `700 12px ${mono}`;
+            c.textAlign = 'center';
+            c.textBaseline = 'top';
+            c.fillText(String(d.weekday || '').toUpperCase(), wx + ww / 2, wdY + wdH - 20);
+          });
+        }
+
+        // 5. habit_breakdown (Focus vs Context-Switch stacked bar + 3 day cards + 3 habit meters + note)
+        else if (type === 'habit_breakdown') {
+          const segs = Array.isArray(v.segments) ? v.segments : [];
+          const habits = Array.isArray(v.habits) ? v.habits : [];
+          const barP = easeCubicOut(clamp01((localMs - 180) / 700));
+          const barH = 44;
+          fillRounded(c, px, innerY, pw, barH, 12, pal.border);
+          let sx = px + 4;
+          const usableW = (pw - 8) * barP;
+          segs.forEach((seg) => {
+            const sw = Math.max(10, (Number(seg.pct || 0) / 100) * usableW - 4);
+            fillRounded(c, sx, innerY + 4, sw, barH - 8, 8, tokenColor(pal, seg.color));
+            sx += sw + 4;
+          });
+
+          // 3 focus tiles
+          const tileY = innerY + barH + 16;
+          const tileH = 104;
+          const tGap = 12;
+          const tw = (pw - tGap * 2) / 3;
+          segs.slice(0, 3).forEach((seg, idx) => {
+            const tp = easeCubicOut(clamp01((localMs - 320 - idx * stagger) / 560));
+            const tx = px + idx * (tw + tGap);
+            c.save();
+            c.globalAlpha = tp;
+            fillRounded(c, tx, tileY, tw, tileH, 14, pal.tile, pal.border, 1);
+            c.fillStyle = pal.inkSub;
+            c.font = `600 13px ${sans}`;
+            c.textAlign = 'left';
+            c.textBaseline = 'top';
+            c.fillText(String(seg.label || ''), tx + 16, tileY + 14);
+            c.fillStyle = tokenColor(pal, seg.color);
+            c.font = `700 32px ${mono}`;
+            c.fillText(`${Math.round(Number(seg.pct || 0) * tp)}%`, tx + 16, tileY + 38);
+            c.fillStyle = pal.inkMuted;
+            c.font = `500 12px ${mono}`;
+            c.fillText(`${Number(seg.days || 0)} active day(s)`, tx + 16, tileY + 78);
+            c.restore();
+          });
+
+          // 3 horizontal habit meter rows
+          const meterY0 = tileY + tileH + 16;
+          const noteH = v.note ? 56 : 0;
+          const availH = innerH - (meterY0 - innerY) - noteH - (v.note ? 14 : 0);
+          const mGap = 14;
+          const mH = Math.min(126, (availH - mGap * Math.max(0, habits.length - 1)) / Math.max(1, habits.length));
+          habits.slice(0, 3).forEach((hRow, idx) => {
+            const hp = easeCubicOut(clamp01((localMs - 520 - idx * stagger) / 680));
+            const my = meterY0 + idx * (mH + mGap);
+            const col = tokenColor(pal, hRow.accent);
+            c.save();
+            c.globalAlpha = clamp01(hp * 1.4);
+            fillRounded(c, px, my, pw, mH, 14, pal.tile, pal.border, 1);
+            c.fillStyle = pal.ink;
+            c.font = `600 16px ${sans}`;
+            c.textAlign = 'left';
+            c.textBaseline = 'top';
+            c.fillText(String(hRow.title || ''), px + 18, my + 12);
+            c.fillStyle = col;
+            c.font = `700 20px ${mono}`;
+            c.textAlign = 'right';
+            c.fillText(animateNumericString(hRow.value || '', hp), px + pw - 18, my + 10);
+            fillRounded(c, px + 18, my + 40, pw - 36, 12, 6, pal.border);
+            const pct = clamp01((Number(hRow.pct ?? 50) / 100)) * hp;
+            fillRounded(c, px + 18, my + 40, Math.max(10, (pw - 36) * pct), 12, 6, col);
+            c.fillStyle = pal.inkMuted;
+            c.font = `400 13px ${sans}`;
+            c.textAlign = 'left';
+            c.fillText(String(hRow.detail || ''), px + 18, my + 60);
+            c.restore();
+          });
+
+          if (v.note) {
+            const ny = innerY + innerH - noteH;
+            fillRounded(c, px, ny, pw, noteH, 10, pal.secondarySoft);
+            c.fillStyle = pal.secondary;
+            c.fillRect(px, ny, 4, noteH);
+            c.fillStyle = pal.ink;
+            c.font = `500 14px ${sans}`;
+            c.textAlign = 'left';
+            c.textBaseline = 'middle';
+            drawWrappedText(c, v.note, px + 18, ny + 18, pw - 34, 20, 2);
+          }
+        }
+
+        // 6. bests_and_dna
+        else if (type === 'bests_and_dna') {
+          const recs = Array.isArray(v.records) ? v.records.slice(0, 3) : [];
+          const rGap = 12;
+          const rw = (pw - rGap * 2) / 3;
+          const rH = 148;
+          recs.forEach((r, idx) => {
+            const rp = easeCubicOut(clamp01((localMs - 200 - idx * stagger) / 600));
+            const rx = px + idx * (rw + rGap);
+            c.save();
+            c.globalAlpha = rp;
+            fillRounded(c, rx, innerY + (1 - rp) * 14, rw, rH, 14, pal.tile, pal.border, 1);
+            c.fillStyle = pal.inkMuted;
+            c.font = `700 12px ${mono}`;
+            c.textAlign = 'left';
+            c.textBaseline = 'top';
+            c.fillText(String(r.kicker || '').toUpperCase().slice(0, 22), rx + 16, innerY + 16);
+            c.fillStyle = tokenColor(pal, r.accent);
+            c.font = `700 24px ${mono}`;
+            c.fillText(animateNumericString(r.value || '', rp), rx + 16, innerY + 48);
+            c.fillStyle = pal.inkSub;
+            c.font = `400 13px ${sans}`;
+            drawWrappedText(c, r.detail || '', rx + 16, innerY + 90, rw - 32, 18, 2);
+            c.restore();
+          });
+
+          const dnaY = innerY + rH + 18;
+          const dnaH = innerH - rH - 18;
+          fillRounded(c, px, dnaY, pw, dnaH, 16, pal.tile, pal.border, 1);
+          c.fillStyle = pal.inkSub;
+          c.font = `700 13px ${mono}`;
+          c.textAlign = 'left';
+          c.textBaseline = 'top';
+          c.fillText('CHANGE SIZING DISTRIBUTION (LINES PER UPDATE)', px + 22, dnaY + 20);
+
+          const buckets = Array.isArray(v.size_buckets) ? v.size_buckets : [];
+          const barP = easeCubicOut(clamp01((localMs - 480) / 760));
+          const bY = dnaY + 56;
+          fillRounded(c, px + 22, bY, pw - 44, 48, 12, pal.border);
+          let bx = px + 26;
+          const availW = (pw - 52) * barP;
+          buckets.forEach((b) => {
+            const bw = Math.max(8, (Number(b.pct || 0) / 100) * availW - 4);
+            fillRounded(c, bx, bY + 4, bw, 40, 8, tokenColor(pal, b.color));
+            bx += bw + 4;
+          });
+
+          const legY = bY + 72;
+          const colW = (pw - 44) / Math.max(1, buckets.length);
+          buckets.forEach((b, idx) => {
+            const lx = px + 22 + idx * colW;
+            c.fillStyle = tokenColor(pal, b.color);
+            c.fillRect(lx, legY + 3, 10, 10);
+            c.fillStyle = pal.inkSub;
+            c.font = `600 12px ${mono}`;
+            c.fillText(String(b.label || ''), lx + 16, legY);
+            c.fillStyle = tokenColor(pal, b.color);
+            c.font = `700 26px ${mono}`;
+            c.fillText(`${Math.round(Number(b.pct || 0) * barP)}%`, lx, legY + 24);
+          });
+
+          if (v.dna_note) {
+            const ny = dnaY + dnaH - 64;
+            fillRounded(c, px + 22, ny, pw - 44, 46, 10, pal.secondarySoft);
+            c.fillStyle = pal.ink;
+            c.font = `400 14px ${sans}`;
+            drawWrappedText(c, v.dna_note, px + 36, ny + 14, pw - 72, 19, 2);
+          }
+        }
+
+        // 7. wins_showcase & value_metrics (2x2 high-impact cards + bottom ribbon/footnote)
+        else if (type === 'wins_showcase' || type === 'value_metrics') {
+          const items = Array.isArray(v.wins || v.metrics) ? (v.wins || v.metrics).slice(0, 4) : [];
+          const footText = v.highlight_strip || v.footnote || '';
+          const footH = footText ? 60 : 0;
+          const gap = 16;
+          const cw = (pw - gap) / 2;
+          const ch = (innerH - footH - (footH ? 16 : 0) - gap) / 2;
+
+          items.forEach((it, idx) => {
+            const rp = easeByName(easingName, clamp01((localMs - 200 - idx * stagger) / 680));
+            const col = idx % 2;
+            const row = Math.floor(idx / 2);
+            const cx = px + col * (cw + gap);
+            const cy = innerY + row * (ch + gap) + (1 - rp) * 18;
+            const colTok = tokenColor(pal, it.accent);
+            c.save();
+            c.globalAlpha = clamp01(rp * 1.3);
+            fillRounded(c, cx, cy, cw, ch, 16, pal.tile, pal.border, 1);
+            c.fillStyle = pal.inkSub;
+            c.font = `700 12px ${mono}`;
+            c.textAlign = 'left';
+            c.textBaseline = 'top';
+            drawWrappedText(c, String(it.kicker || it.title || '').toUpperCase(), cx + 20, cy + 18, cw - 150, 16, 2);
+            if (it.badge) {
+              drawPill(c, String(it.badge), cx + cw - 16, cy + 14, {
+                bg: it.accent === 'teal' ? pal.secondarySoft : pal.accentSoft,
+                border: colTok,
+                fg: colTok,
+                font: `700 12px ${mono}`,
+                align: 'right',
+                height: 26,
+                padX: 10,
+              });
+            }
+            c.fillStyle = colTok;
+            c.font = `700 34px ${mono}`;
+            c.fillText(animateNumericString(it.value || '', rp), cx + 20, cy + ch * 0.44);
+            c.fillStyle = pal.inkSub;
+            c.font = `400 14px ${sans}`;
+            drawWrappedText(c, it.detail || '', cx + 20, cy + ch - 48, cw - 40, 19, 2);
+            c.restore();
+          });
+
+          if (footText) {
+            const fy = innerY + innerH - footH;
+            fillRounded(c, px, fy, pw, footH, 10, type === 'value_metrics' ? pal.accentSoft : pal.secondarySoft);
+            c.fillStyle = type === 'value_metrics' ? pal.accent : pal.secondary;
+            c.fillRect(px, fy, 4, footH);
+            c.fillStyle = pal.ink;
+            c.font = `500 13px ${sans}`;
+            c.textAlign = 'left';
+            c.textBaseline = 'top';
+            drawWrappedText(c, footText, px + 18, fy + 13, pw - 34, 18, 2);
+          }
+        }
+
+        // 8. improvement_areas (3 numbered coaching cards + note)
+        else if (type === 'improvement_areas') {
+          const areas = Array.isArray(v.areas) ? v.areas.slice(0, 3) : [];
+          const noteH = v.note ? 54 : 0;
+          const gap = 16;
+          const cH = (innerH - noteH - (noteH ? 16 : 0) - gap * 2) / 3;
+          areas.forEach((a, idx) => {
+            const ap = easeByName(easingName, clamp01((localMs - 220 - idx * 140) / 680));
+            const ay = innerY + idx * (cH + gap);
+            const col = tokenColor(pal, a.accent);
+            c.save();
+            c.globalAlpha = clamp01(ap * 1.4);
+            const slideX = (1 - ap) * 28;
+            fillRounded(c, px + slideX, ay, pw, cH, 16, pal.tile, pal.border, 1);
+            c.fillStyle = col;
+            c.fillRect(px + slideX, ay + 10, 5, cH - 20);
+            fillRounded(c, px + slideX + 20, ay + 18, 34, 34, 9, pal.accentSoft);
+            c.fillStyle = col;
+            c.font = `700 14px ${mono}`;
+            c.textAlign = 'center';
+            c.textBaseline = 'middle';
+            c.fillText(String(a.priority || `0${idx + 1}`), px + slideX + 37, ay + 35);
+
+            c.fillStyle = pal.ink;
+            c.font = `700 19px ${sans}`;
+            c.textAlign = 'left';
+            c.textBaseline = 'middle';
+            c.fillText(String(a.title || ''), px + slideX + 66, ay + 35);
+
+            if (a.metric) {
+              drawPill(c, String(a.metric), px + slideX + pw - 18, ay + 20, {
+                bg: a.accent === 'teal' ? pal.secondarySoft : pal.accentSoft,
+                border: col,
+                fg: col,
+                font: `700 12px ${mono}`,
+                align: 'right',
+                height: 28,
+                padX: 11,
+              });
+            }
+
+            c.fillStyle = pal.inkSub;
+            c.font = `400 15px ${sans}`;
+            c.textAlign = 'left';
+            c.textBaseline = 'top';
+            drawWrappedText(c, a.action || '', px + slideX + 22, ay + 66, pw - 44, 21, 3);
+            c.restore();
+          });
+
+          if (v.note) {
+            const ny = innerY + innerH - noteH;
+            fillRounded(c, px, ny, pw, noteH, 10, pal.secondarySoft);
+            c.fillStyle = pal.secondary;
+            c.fillRect(px, ny, 4, noteH);
+            c.fillStyle = pal.ink;
+            c.font = `400 13px ${sans}`;
+            c.textAlign = 'left';
+            c.textBaseline = 'top';
+            drawWrappedText(c, v.note, px + 18, ny + 12, pw - 34, 18, 2);
+          }
+        }
+
+        // 9. kpi_table (5-row boardroom KPI table)
+        else if (type === 'kpi_table') {
+          const rows = Array.isArray(v.rows) ? v.rows : [];
+          const headH = 34;
+          c.fillStyle = pal.inkMuted;
+          c.font = `700 12px ${mono}`;
+          c.textBaseline = 'middle';
+          c.textAlign = 'left';
+          c.fillText('METRIC', px + 18, innerY + 14);
+          c.fillText(String(v.prior_header || 'PRIOR').toUpperCase(), px + pw * 0.48, innerY + 14);
+          c.fillText(String(v.current_header || 'CURRENT').toUpperCase(), px + pw * 0.66, innerY + 14);
+          c.textAlign = 'right';
+          c.fillText('CHANGE', px + pw - 18, innerY + 14);
+
+          const gap = 12;
+          const rH = Math.min(92, (innerH - headH - gap * Math.max(0, rows.length - 1)) / Math.max(1, rows.length));
+          rows.forEach((r, idx) => {
+            const rp = easeByName(easingName, clamp01((localMs - 200 - idx * stagger) / 600));
+            const ry = innerY + headH + idx * (rH + gap);
+            c.save();
+            c.globalAlpha = clamp01(rp * 1.4);
+            fillRounded(c, px, ry, pw, rH, 14, pal.tile, pal.border, 1);
+            c.textBaseline = 'middle';
+            c.textAlign = 'left';
+            c.fillStyle = pal.ink;
+            c.font = `600 17px ${sans}`;
+            c.fillText(String(r.kpi || ''), px + 18, ry + rH / 2);
+            c.fillStyle = pal.inkSub;
+            c.font = `500 16px ${mono}`;
+            c.fillText(String(r.prior || '—'), px + pw * 0.48, ry + rH / 2);
+            c.fillStyle = pal.ink;
+            c.font = `700 19px ${mono}`;
+            c.fillText(animateNumericString(r.current || '', rp), px + pw * 0.66, ry + rH / 2);
+            drawPill(c, String(r.delta || ''), px + pw - 16, ry + (rH - 28) / 2, {
+              bg: r.tone === 'neutral' ? pal.accentSoft : pal.secondarySoft,
+              border: r.tone === 'neutral' ? pal.accent : pal.secondary,
+              fg: r.tone === 'neutral' ? pal.accent : pal.secondary,
+              font: `700 13px ${mono}`,
+              align: 'right',
+              height: 28,
+              padX: 12,
+            });
+            c.restore();
+          });
+        }
+
+        // 10. stage_bars & concurrency_bars
+        else if (type === 'stage_bars' || type === 'concurrency_bars') {
+          const list = Array.isArray(v.stages || v.rows) ? (v.stages || v.rows) : [];
+          const tiles = Array.isArray(v.proof_cards || v.callouts) ? (v.proof_cards || v.callouts) : [];
+          const tileH = tiles.length > 0 ? 128 : 0;
+          const barsH = innerH - tileH - (tileH ? 18 : 0);
+          const gap = 14;
+          const rH = Math.min(112, (barsH - gap * Math.max(0, list.length - 1)) / Math.max(1, list.length));
+          const maxV = Math.max(1, ...list.map((s) => Number(s.pace ?? s.value) || 0));
+
+          list.forEach((st, idx) => {
+            const sp = easeByName(easingName, clamp01((localMs - 200 - idx * stagger) / 700));
+            const ry = innerY + idx * (rH + gap);
+            const col = tokenColor(pal, st.accent);
+            c.save();
+            c.globalAlpha = clamp01(sp * 1.4);
+            fillRounded(c, px, ry, pw, rH, 14, pal.tile, pal.border, 1);
+            c.fillStyle = pal.ink;
+            c.font = `600 17px ${sans}`;
+            c.textAlign = 'left';
+            c.textBaseline = 'top';
+            c.fillText(String(st.label || ''), px + 18, ry + 16);
+
+            const valStr = String(st.pace_str || st.value_str || '');
+            c.fillStyle = col;
+            c.font = `700 20px ${mono}`;
+            c.textAlign = 'right';
+            c.fillText(valStr, px + pw - (st.mult_str ? 96 : 18), ry + 15);
+            if (st.mult_str) {
+              drawPill(c, String(st.mult_str), px + pw - 16, ry + 12, {
+                bg: st.accent === 'brass' ? pal.accentSoft : pal.secondarySoft,
+                border: col,
+                fg: col,
+                font: `700 13px ${mono}`,
+                align: 'right',
+                height: 26,
+                padX: 10,
+              });
+            }
+
+            const barW = (pw - 36) * clamp01((Number(st.pace ?? st.value) || 0) / maxV) * sp;
+            fillRounded(c, px + 18, ry + rH - 34, pw - 36, 18, 9, pal.border);
+            fillRounded(c, px + 18, ry + rH - 34, Math.max(14, barW), 18, 9, col);
+            c.restore();
+          });
+
+          if (tiles.length > 0) {
+            const ty = innerY + innerH - tileH;
+            const tw = (pw - 16) / 2;
+            tiles.slice(0, 2).forEach((t, idx) => {
+              const tp = easeCubicOut(clamp01((localMs - 580 - idx * 100) / 560));
+              const tx = px + idx * (tw + 16);
+              const col = tokenColor(pal, t.accent || (idx === 0 ? 'brass' : 'teal'));
+              c.save();
+              c.globalAlpha = tp;
+              fillRounded(c, tx, ty, tw, tileH, 14, pal.tile, pal.border, 1);
+              c.fillStyle = pal.inkMuted;
+              c.font = `700 12px ${mono}`;
+              c.textAlign = 'left';
+              c.textBaseline = 'top';
+              c.fillText(String(t.title || t.label || '').toUpperCase(), tx + 18, ty + 16);
+              c.fillStyle = col;
+              c.font = `700 26px ${mono}`;
+              c.fillText(animateNumericString(t.value || '', tp), tx + 18, ty + 42);
+              if (t.detail) {
+                c.fillStyle = pal.inkSub;
+                c.font = `400 13px ${sans}`;
+                drawWrappedText(c, t.detail, tx + 18, ty + 80, tw - 36, 18, 2);
+              }
+              c.restore();
+            });
+          }
+        }
+
+        // 11. governance_posture & language_stack
+        else if (type === 'governance_posture' || type === 'language_stack') {
+          const segs = Array.isArray(v.segments) ? v.segments : [];
+          const barP = easeCubicOut(clamp01((localMs - 180) / 720));
+          fillRounded(c, px, innerY, pw, 44, 12, pal.border);
+          let sx = px + 4;
+          const avail = (pw - 8) * barP;
+          segs.forEach((seg) => {
+            const sw = Math.max(8, (Number(seg.share_pct || 0) / 100) * avail - 3);
+            fillRounded(c, sx, innerY + 4, sw, 36, 8, tokenColor(pal, seg.color));
+            sx += sw + 3;
+          });
+
+          const chipY = innerY + 58;
+          const chipH = 76;
+          const cGap = 10;
+          const cw = (pw - cGap * 3) / 4;
+          segs.slice(0, 4).forEach((seg, idx) => {
+            const cp = easeCubicOut(clamp01((localMs - 320 - idx * 65) / 520));
+            const cx = px + idx * (cw + cGap);
+            c.save();
+            c.globalAlpha = cp;
+            fillRounded(c, cx, chipY, cw, chipH, 12, pal.tile, pal.border, 1);
+            c.fillStyle = tokenColor(pal, seg.color);
+            c.fillRect(cx + 14, chipY + 16, 10, 10);
+            c.fillStyle = pal.ink;
+            c.font = `600 14px ${sans}`;
+            c.textAlign = 'left';
+            c.textBaseline = 'top';
+            c.fillText(String(seg.language || ''), cx + 30, chipY + 13);
+            c.fillStyle = tokenColor(pal, seg.color);
+            c.font = `700 22px ${mono}`;
+            c.fillText(`${(Number(seg.share_pct || 0) * cp).toFixed(1)}%`, cx + 14, chipY + 40);
+            c.restore();
+          });
+
+          const bodyY = chipY + chipH + 18;
+          const bodyH = innerH - (bodyY - innerY);
+          if (type === 'governance_posture') {
+            const hcs = Array.isArray(v.health_cards) ? v.health_cards.slice(0, 3) : [];
+            const gap = 12;
+            const rH = (bodyH - gap * Math.max(0, hcs.length - 1)) / Math.max(1, hcs.length);
+            hcs.forEach((hc, idx) => {
+              const hp = easeCubicOut(clamp01((localMs - 500 - idx * 100) / 680));
+              const ry = bodyY + idx * (rH + gap);
+              const col = tokenColor(pal, hc.accent);
+              c.save();
+              c.globalAlpha = clamp01(hp * 1.4);
+              fillRounded(c, px, ry, pw, rH, 14, pal.tile, pal.border, 1);
+              c.fillStyle = pal.ink;
+              c.font = `600 16px ${sans}`;
+              c.textAlign = 'left';
+              c.textBaseline = 'top';
+              c.fillText(String(hc.title || ''), px + 18, ry + 14);
+              c.fillStyle = col;
+              c.font = `700 18px ${mono}`;
+              c.textAlign = 'right';
+              c.fillText(String(hc.value || ''), px + pw - 18, ry + 13);
+              fillRounded(c, px + 18, ry + 44, pw - 36, 12, 6, pal.border);
+              fillRounded(c, px + 18, ry + 44, Math.max(10, (pw - 36) * clamp01((Number(hc.pct ?? 60) / 100)) * hp), 12, 6, col);
+              c.fillStyle = pal.inkSub;
+              c.font = `400 13px ${sans}`;
+              c.textAlign = 'left';
+              c.fillText(String(hc.detail || ''), px + 18, ry + 64);
+              c.restore();
+            });
+          } else {
+            // language_stack: 3 callout tiles at bottom + detail lines
+            const callouts = Array.isArray(v.callouts) ? v.callouts.slice(0, 3) : [];
+            const cW3 = (pw - 24) / 3;
+            const tileH = Math.min(130, bodyH - 20);
+            const ty = bodyY + (bodyH - tileH) / 2;
+            callouts.forEach((co, idx) => {
+              const cp = easeCubicOut(clamp01((localMs - 540 - idx * 100) / 580));
+              const cx = px + idx * (cW3 + 12);
+              const col = tokenColor(pal, co.accent);
+              c.save();
+              c.globalAlpha = cp;
+              fillRounded(c, cx, ty, cW3, tileH, 14, pal.tile, pal.border, 1);
+              c.fillStyle = col;
+              c.font = `700 32px ${mono}`;
+              c.textAlign = 'left';
+              c.textBaseline = 'top';
+              c.fillText(animateNumericString(co.value || '', cp), cx + 18, ty + 24);
+              c.fillStyle = pal.inkSub;
+              c.font = `500 15px ${sans}`;
+              drawWrappedText(c, co.label || '', cx + 18, ty + 74, cW3 - 36, 20, 2);
+              c.restore();
+            });
+          }
+        }
+
+        // 12. executive_scorecard
+        else if (type === 'executive_scorecard') {
+          const rows = Array.isArray(v.rows) ? v.rows.slice(0, 4) : [];
+          const ctaH = showBranding && (v.cta_label || brandingLabel) ? 56 : 0;
+          const quoteH = 88;
+          const rowsAreaH = innerH - quoteH - ctaH - (ctaH ? 28 : 16);
+          const gap = 10;
+          const rH = Math.min(72, (rowsAreaH - gap * Math.max(0, rows.length - 1)) / Math.max(1, rows.length));
+          rows.forEach((r, idx) => {
+            const rp = easeByName(easingName, clamp01((localMs - 180 - idx * stagger) / 580));
+            const ry = innerY + idx * (rH + gap);
+            c.save();
+            c.globalAlpha = clamp01(rp * 1.4);
+            fillRounded(c, px, ry, pw, rH, 12, pal.tile, pal.border, 1);
+            c.textBaseline = 'middle';
+            c.textAlign = 'left';
+            c.fillStyle = pal.inkMuted;
+            c.font = `700 12px ${mono}`;
+            c.fillText(String(r.dimension || '').toUpperCase(), px + 16, ry + rH / 2);
+            c.fillStyle = pal.accent;
+            c.font = `700 18px ${mono}`;
+            c.fillText(String(r.metric || ''), px + 180, ry + rH / 2);
+            c.fillStyle = pal.inkSub;
+            c.font = `400 14px ${sans}`;
+            drawWrappedText(c, r.proof || '', px + 390, ry + rH / 2 - 9, pw - 406, 18, 2);
+            c.restore();
+          });
+
+          const qY = innerY + rowsAreaH + 14;
+          const qp = easeCubicOut(clamp01((localMs - 580) / 600));
+          c.save();
+          c.globalAlpha = qp;
+          fillRounded(c, px, qY, pw, quoteH, 12, pal.accentSoft);
+          c.fillStyle = pal.accent;
+          c.fillRect(px, qY, 4, quoteH);
+          c.fillStyle = pal.ink;
+          c.font = `500 20px ${serif}`;
+          c.textAlign = 'left';
+          c.textBaseline = 'top';
+          drawWrappedText(c, v.takeaway || card.copy || '', px + 20, qY + 18, pw - 36, 26, 2);
+          c.restore();
+
+          if (ctaH > 0) {
+            const cY = qY + quoteH + 12;
+            fillRounded(c, px, cY, pw, ctaH, 12, pal.tile, pal.accent, 1.4);
+            c.fillStyle = pal.accent;
+            c.font = `700 13px ${mono}`;
+            c.textAlign = 'left';
+            c.textBaseline = 'middle';
+            c.fillText(String(v.cta_label || brandingLabel).toUpperCase(), px + 18, cY + ctaH / 2);
+            let rightEdge = px + pw - 14;
+            for (let bIdx = brandHosts.length - 1; bIdx >= 0; bIdx -= 1) {
+              const hostTxt = `${brandHosts[bIdx]} →`;
+              const isSecondary = bIdx === 1;
+              const pillW = drawPill(c, hostTxt, rightEdge, cY + (ctaH - 32) / 2, {
+                bg: isSecondary ? pal.secondary : pal.accent,
+                border: isSecondary ? pal.secondary : pal.accent,
+                fg: pal.ctaText,
+                font: `700 12px ${mono}`,
+                align: 'right',
+                height: 32,
+                padX: 12,
+              });
+              rightEdge -= pillW + 8;
+            }
+          }
+        }
+
+        c.restore();
+      }
+
+      // Draw a full Slide Scene (adaptive for Portrait 4:5, Reels 9:16, and Landscape 16:9)
+      function drawSlideScene(c, scene, w, h, localMs, tSec, pal) {
+        const card = scene.card;
+        const ov = (SPEC.sceneOverrides && SPEC.sceneOverrides[card.id]) || {};
+        drawBackdrop(c, w, h, tSec, pal, ov.backdrop || null);
+
+        const isLandscape = w > h;
+        const padX = isLandscape ? 72 : 58;
+        const padTop = isLandscape ? 46 : 48;
+        const serif = SPEC.typography?.display || 'Georgia, serif';
+        const sans = SPEC.typography?.sans || 'system-ui, sans-serif';
+        const mono = SPEC.typography?.mono || 'monospace';
+
+        const eHead = easeExpoOut(clamp01(localMs / 560));
+        const eSub = easeCubicOut(clamp01((localMs - 140) / 560));
+        const eStat = easeCubicOut(clamp01((localMs - 60) / Number(SPEC.choreography?.counterDurationMs || 950)));
+        const eKpi = easeCubicOut(clamp01((localMs - 360) / 620));
+
+        // Top Eyebrow + Counter
+        c.save();
+        c.fillStyle = pal.accent;
+        c.font = `700 14px ${mono}`;
+        c.textAlign = 'left';
+        c.textBaseline = 'top';
+        const eyebrowTxt = (ov.kickerNote || card.eyebrow || windowLabel).toUpperCase();
+        c.fillText(eyebrowTxt, padX, padTop);
+
+        const slideNum = String(card.slide || scene.slideIndex + 1).padStart(2, '0');
+        const totalPad = String(cards.length).padStart(2, '0');
+        c.textAlign = 'right';
+        c.fillText(`${slideNum} / ${totalPad} · ${windowLabel.toUpperCase()}`, w - padX, padTop);
+        c.restore();
+
+        // Bottom Brand Trailer + Footer KPIs
+        const trailerH = showBranding && brandingLabel ? 42 : 0;
+        const kpis = Array.isArray(card.kpis) ? card.kpis.slice(0, 4) : [];
+
+        if (isLandscape) {
+          // Widescreen 16:9 (1920x1080) split layout: Left 38% narrative + 2x2 KPIs, Right 62% animated visual
+          const leftW = Math.round((w - padX * 2 - 48) * 0.375);
+          const rightX = padX + leftW + 48;
+          const rightW = w - padX - rightX;
+
+          c.save();
+          c.globalAlpha = eHead;
+          c.fillStyle = pal.accent;
+          const statText = animateNumericString(card.stat || '', eStat);
+          let statSize = 68;
+          c.font = `700 ${statSize}px ${mono}`;
+          while (c.measureText(statText).width > leftW && statSize > 42) {
+            statSize -= 2;
+            c.font = `700 ${statSize}px ${mono}`;
+          }
+          c.textAlign = 'left';
+          c.textBaseline = 'top';
+          c.fillText(statText, padX, padTop + 56 + (1 - eHead) * 18);
+
+          c.fillStyle = pal.ink;
+          c.font = `600 46px ${serif}`;
+          const afterTitle = drawWrappedText(c, card.title || '', padX, padTop + 146 + (1 - eHead) * 18, leftW, 56, 3);
+          c.restore();
+
+          c.save();
+          c.globalAlpha = eSub;
+          c.fillStyle = pal.inkSub;
+          c.font = `400 22px ${sans}`;
+          drawWrappedText(c, card.copy || '', padX, afterTitle + 16, leftW, 32, 4);
+          c.restore();
+
+          // 2x2 KPI grid on bottom-left
+          const kY = h - trailerH - 236;
+          const kW = (leftW - 16) / 2;
+          kpis.forEach((k, idx) => {
+            const col = idx % 2;
+            const row = Math.floor(idx / 2);
+            const kx = padX + col * (kW + 16);
+            const ky = kY + row * 102;
+            c.save();
+            c.globalAlpha = eKpi;
+            fillRounded(c, kx, ky, kW, 88, 14, pal.tile, pal.border, 1);
+            c.fillStyle = k.accent ? tokenColor(pal, k.accent) : pal.ink;
+            const kVal = animateNumericString(k.value || '', eStat);
+            let kSize = 26;
+            c.font = `700 ${kSize}px ${mono}`;
+            while (c.measureText(kVal).width > kW - 28 && kSize > 18) {
+              kSize -= 1;
+              c.font = `700 ${kSize}px ${mono}`;
+            }
+            c.textAlign = 'left';
+            c.textBaseline = 'top';
+            c.fillText(kVal, kx + 16, ky + 16);
+            c.fillStyle = pal.inkSub;
+            c.font = `400 14px ${sans}`;
+            c.fillText(String(k.label || ''), kx + 16, ky + 52);
+            c.restore();
+          });
+
+          drawVisualContent(c, card, {
+            x: rightX,
+            y: padTop + 42,
+            w: rightW,
+            h: h - padTop - 42 - trailerH - 28,
+          }, localMs, pal);
+        } else {
+          // Portrait (4:5 1080x1350) & Reels (9:16 1080x1920) vertical editorial layout
+          const heroY = padTop + 40;
+          c.save();
+          c.globalAlpha = eHead;
+          c.fillStyle = pal.accent;
+          c.font = `700 66px ${mono}`;
+          c.textAlign = 'left';
+          c.textBaseline = 'top';
+          c.fillText(animateNumericString(card.stat || '', eStat), padX, heroY + (1 - eHead) * 18);
+
+          c.fillStyle = pal.ink;
+          c.font = `600 44px ${serif}`;
+          const afterTitle = drawWrappedText(c, card.title || '', padX, heroY + 80 + (1 - eHead) * 16, w - padX * 2, 56, 2);
+          c.restore();
+
+          c.save();
+          c.globalAlpha = eSub;
+          c.fillStyle = pal.inkSub;
+          c.font = `400 20px ${sans}`;
+          const afterCopy = drawWrappedText(c, card.copy || '', padX, afterTitle + 12, w - padX * 2, 28, 3);
+          c.restore();
+
+          const kpiBarH = 82;
+          const vizY = Math.max(heroY + 216, afterCopy + 18);
+          const vizH = h - vizY - kpiBarH - trailerH - 34;
+
+          drawVisualContent(c, card, {
+            x: padX,
+            y: vizY,
+            w: w - padX * 2,
+            h: vizH,
+          }, localMs, pal);
+
+          // Bottom 4-column KPI strip
+          const footY = h - kpiBarH - trailerH - 18;
+          c.save();
+          c.globalAlpha = eKpi;
+          c.strokeStyle = pal.border;
+          c.lineWidth = 1;
+          c.beginPath();
+          c.moveTo(padX, footY);
+          c.lineTo(w - padX, footY);
+          c.stroke();
+
+          const kw = (w - padX * 2) / 4;
+          kpis.forEach((k, idx) => {
+            const kx = padX + idx * kw;
+            c.fillStyle = k.accent ? tokenColor(pal, k.accent) : pal.ink;
+            c.font = `700 24px ${mono}`;
+            c.textAlign = 'left';
+            c.textBaseline = 'top';
+            c.fillText(animateNumericString(k.value || '', eStat), kx, footY + 14);
+            c.fillStyle = pal.inkSub;
+            c.font = `400 13px ${sans}`;
+            c.fillText(String(k.label || ''), kx, footY + 46);
+          });
+          c.restore();
+        }
+
+        // Bottom Brand Trailer
+        if (showBranding && brandingLabel) {
+          const ty = h - 22;
+          c.save();
+          c.strokeStyle = pal.border;
+          c.lineWidth = 1;
+          c.beginPath();
+          c.moveTo(padX, ty - 24);
+          c.lineTo(w - padX, ty - 24);
+          c.stroke();
+          c.font = `700 12px ${mono}`;
+          c.fillStyle = pal.accent;
+          c.textAlign = 'left';
+          c.textBaseline = 'bottom';
+          c.fillText(brandTrailerText, padX, ty);
+          c.fillStyle = pal.inkMuted;
+          c.textAlign = 'right';
+          c.fillText(publicShareSafe ? 'Privacy-closed · Duplicates removed' : 'Local personal copy', w - padX, ty);
+          c.restore();
+        }
+      }
+
+      function renderSceneToContext(targetCtx, scene, localMs, globalMs, pal) {
+        const w = canvas.width;
+        const h = canvas.height;
+        const tSec = globalMs / 1000;
+        if (scene.kind === 'intro') {
+          drawIntroScene(targetCtx, w, h, localMs, scene.durationMs, tSec, pal);
+        } else if (scene.kind === 'outro') {
+          drawOutroScene(targetCtx, w, h, localMs, scene.durationMs, tSec, pal);
+        } else {
+          drawSlideScene(targetCtx, scene, w, h, localMs, tSec, pal);
+        }
+      }
+
+      // Render exact frame at timeMs (with smooth composited transition between scenes!)
+      function renderFrameAt(timeMs) {
+        const total = Math.max(1, timeline.totalDurationMs);
+        const clamped = Math.max(0, Math.min(total - 1, Number(timeMs) || 0));
+        const scenes = timeline.scenes;
+        let idx = scenes.length - 1;
+        for (let i = 0; i < scenes.length; i += 1) {
+          if (clamped >= scenes[i].startMs && clamped < scenes[i].startMs + scenes[i].durationMs) {
+            idx = i;
+            break;
+          }
+        }
+        const curScene = scenes[idx];
+        const localMs = clamped - curScene.startMs;
+        const pal = SPEC.palette;
+        const transMs = Math.min(Number(SPEC.choreography?.transitionMs || 520), curScene.durationMs * 0.35);
+
+        if (idx > 0 && localMs < transMs) {
+          const prevScene = scenes[idx - 1];
+          const ov = (curScene.card && SPEC.sceneOverrides && SPEC.sceneOverrides[curScene.card.id]) || {};
+          const transType = ov.transition || SPEC.choreography?.transition || 'slide-fade';
+          const tp = easeInOut(localMs / transMs);
+
+          renderSceneToContext(ctxA, prevScene, prevScene.durationMs, clamped, pal);
+          renderSceneToContext(ctxB, curScene, localMs, clamped, pal);
+
+          const w = canvas.width;
+          const h = canvas.height;
+          ctx.clearRect(0, 0, w, h);
+
+          if (transType === 'wipe-push') {
+            ctx.drawImage(offA, -w * 0.25 * tp, 0);
+            ctx.save();
+            ctx.beginPath();
+            ctx.rect(w * (1 - tp), 0, w * tp, h);
+            ctx.clip();
+            ctx.drawImage(offB, 0, 0);
+            ctx.restore();
+          } else if (transType === 'iris-reveal') {
+            ctx.drawImage(offA, 0, 0);
+            ctx.save();
+            const maxR = Math.hypot(w, h) * 0.65;
+            ctx.beginPath();
+            ctx.arc(w / 2, h / 2, maxR * tp, 0, Math.PI * 2);
+            ctx.clip();
+            ctx.drawImage(offB, 0, 0);
+            ctx.restore();
+          } else if (transType === 'zoom-settle') {
+            ctx.save();
+            ctx.globalAlpha = 1 - tp;
+            ctx.drawImage(offA, 0, 0);
+            ctx.restore();
+            ctx.save();
+            const sc = lerp(1.06, 1.0, tp);
+            ctx.globalAlpha = tp;
+            ctx.translate(w / 2, h / 2);
+            ctx.scale(sc, sc);
+            ctx.drawImage(offB, -w / 2, -h / 2);
+            ctx.restore();
+          } else {
+            // slide-fade
+            ctx.save();
+            ctx.globalAlpha = 1 - tp;
+            ctx.drawImage(offA, -40 * tp, 0);
+            ctx.restore();
+            ctx.save();
+            ctx.globalAlpha = tp;
+            ctx.drawImage(offB, 44 * (1 - tp), 0);
+            ctx.restore();
+          }
+        } else {
+          renderSceneToContext(ctx, curScene, localMs, clamped, pal);
+        }
+
+        // Global subtle top timeline progress bar
+        ctx.fillStyle = pal.accent;
+        ctx.fillRect(0, 0, canvas.width * (clamped / total), 5);
+        return idx;
+      }
+
+      // Headless deterministic & live-recording API
+      window.__PACEMAKER_VIDEO_INFO__ = () => ({
+        width: canvas.width,
+        height: canvas.height,
+        fps: Number(SPEC.fps || 30),
+        totalDurationMs: timeline.totalDurationMs,
+        sceneCount: timeline.scenes.length,
+        seed: SPEC.seed,
+        paletteId: SPEC.paletteId,
+        backdrop: SPEC.backdrop?.type,
+        choreography: SPEC.choreography?.id,
+        source: SPEC.source,
+      });
+
+      window.__PACEMAKER_RENDER_AT__ = (timeMs) => {
+        renderFrameAt(timeMs);
+        return true;
+      };
+
+      function pickRecorderMime() {
+        if (typeof MediaRecorder === 'undefined') return null;
+        const candidates = [
+          { mime: 'video/mp4;codecs=avc1.4d002a', ext: 'mp4' },
+          { mime: 'video/mp4;codecs=avc1.42E01E', ext: 'mp4' },
+          { mime: 'video/mp4', ext: 'mp4' },
+          { mime: 'video/webm;codecs=vp9', ext: 'webm' },
+          { mime: 'video/webm;codecs=vp8', ext: 'webm' },
+          { mime: 'video/webm', ext: 'webm' },
+        ];
+        for (const c of candidates) {
+          try {
+            if (MediaRecorder.isTypeSupported(c.mime)) return c;
+          } catch {
+            // continue
+          }
+        }
+        return null;
+      }
+
+      window.__PACEMAKER_RECORD_VIDEO__ = async ({
+        fps = Number(SPEC.fps || 30),
+        durationScale = 1.0,
+        uploadUrl = null,
+        uploadToken = null,
+      } = {}) => {
+        const picked = pickRecorderMime();
+        if (!picked) {
+          throw new Error('MediaRecorder video encoding not supported in this browser');
+        }
+        const safeFps = Math.max(15, Math.min(60, Number(fps) || 30));
+        const totalMs = timeline.totalDurationMs;
+        const realDurationMs = Math.max(1200, Math.round(totalMs * Math.max(0.08, Math.min(1.0, Number(durationScale) || 1.0))));
+        const frameIntervalMs = 1000 / safeFps;
+
+        // Render initial frame before starting MediaRecorder
+        renderFrameAt(0);
+        const stream = canvas.captureStream(safeFps);
+        const chunks = [];
+        const recorder = new MediaRecorder(stream, {
+          mimeType: picked.mime,
+          videoBitsPerSecond: canvas.width >= 1920 ? 9_000_000 : 6_500_000,
+        });
+        recorder.ondataavailable = (ev) => {
+          if (ev.data && ev.data.size > 0) chunks.push(ev.data);
+        };
+        const stopped = new Promise((resolve, reject) => {
+          recorder.onstop = resolve;
+          recorder.onerror = (ev) => reject(ev.error || new Error('MediaRecorder error'));
+        });
+
+        recorder.start(250);
+        const startWall = performance.now();
+        let framesRendered = 0;
+
+        await new Promise((resolve) => {
+          function tick() {
+            const elapsed = performance.now() - startWall;
+            const frac = Math.min(1, elapsed / realDurationMs);
+            renderFrameAt(frac * (totalMs - 1));
+            framesRendered += 1;
+            if (elapsed < realDurationMs) {
+              setTimeout(tick, Math.max(4, Math.floor(frameIntervalMs * 0.85)));
+            } else {
+              renderFrameAt(totalMs - 1);
+              setTimeout(resolve, 120);
+            }
+          }
+          tick();
+        });
+
+        recorder.stop();
+        await stopped;
+        stream.getTracks().forEach((tr) => tr.stop());
+
+        const blob = new Blob(chunks, { type: picked.mime });
+        if (uploadUrl) {
+          const headers = { 'Content-Type': 'application/octet-stream' };
+          if (uploadToken) headers['X-PaceMaker-Token'] = uploadToken;
+          const resp = await fetch(uploadUrl, { method: 'POST', headers, body: blob });
+          if (!resp.ok) throw new Error(`Video upload failed: HTTP ${resp.status}`);
+          return {
+            mimeType: picked.mime,
+            ext: picked.ext,
+            bytes: blob.size,
+            durationMs: totalMs,
+            recordedWallMs: realDurationMs,
+            framesRendered,
+            uploaded: true,
+          };
+        }
+
+        // Base64 fallback (for file:// transport or browser direct download)
+        const base64 = await new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => {
+            const out = String(reader.result || '');
+            resolve(out.slice(out.indexOf(',') + 1));
+          };
+          reader.onerror = () => reject(reader.error || new Error('FileReader failed'));
+          reader.readAsDataURL(blob);
+        });
+        return {
+          mimeType: picked.mime,
+          ext: picked.ext,
+          bytes: blob.size,
+          durationMs: totalMs,
+          recordedWallMs: realDurationMs,
+          framesRendered,
+          uploaded: false,
+          base64,
+        };
+      };
+
+      // Interactive browser player UI (disabled in ?mode=record)
+      if (!isRecordMode) {
+        const uiTitle = document.getElementById('ui-title');
+        const uiMeta = document.getElementById('ui-meta');
+        const uiTime = document.getElementById('ui-time');
+        const uiScrub = document.getElementById('ui-scrub');
+        const uiScenes = document.getElementById('ui-scenes');
+        const uiStatus = document.getElementById('ui-status');
+        const btnPlay = document.getElementById('btn-play');
+        const btnRestart = document.getElementById('btn-restart');
+        const btnShuffle = document.getElementById('btn-shuffle');
+        const btnDownload = document.getElementById('btn-download');
+
+        const prefersReduced = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+        let playing = !prefersReduced;
+        let curTimeMs = prefersReduced ? (timeline.scenes[1]?.startMs || 0) + 1200 : 0;
+        let lastFrameTs = performance.now();
+
+        function fmtClock(ms) {
+          const s = Math.max(0, Math.floor(ms / 1000));
+          const m = Math.floor(s / 60);
+          return `${String(m).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
+        }
+
+        function refreshMeta() {
+          uiTitle.textContent = `PaceMaker Video · ${windowLabel} (${style})`;
+          uiMeta.textContent = `${SPEC.width}×${SPEC.height} · ${SPEC.fps}fps · palette:${SPEC.paletteId} · backdrop:${SPEC.backdrop?.type} · ${SPEC.source} · seed:${SPEC.seed}`;
+          btnPlay.textContent = playing ? 'Pause' : 'Play';
+        }
+
+        function rebuildScenePills() {
+          uiScenes.innerHTML = '';
+          timeline.scenes.forEach((sc, idx) => {
+            const b = document.createElement('button');
+            b.type = 'button';
+            b.className = 'scene-pill';
+            b.textContent = sc.label;
+            b.dataset.sceneIdx = String(idx);
+            b.addEventListener('click', () => {
+              curTimeMs = sc.startMs + Math.min(600, sc.durationMs * 0.25);
+              renderAndUpdateUi();
+            });
+            uiScenes.appendChild(b);
+          });
+        }
+
+        function renderAndUpdateUi() {
+          const activeIdx = renderFrameAt(curTimeMs);
+          uiScrub.value = String(Math.round((curTimeMs / Math.max(1, timeline.totalDurationMs)) * 1000));
+          uiTime.textContent = `${fmtClock(curTimeMs)} / ${fmtClock(timeline.totalDurationMs)}`;
+          uiScenes.querySelectorAll('.scene-pill').forEach((el) => {
+            el.dataset.active = el.dataset.sceneIdx === String(activeIdx) ? 'true' : 'false';
+          });
+        }
+
+        btnPlay.addEventListener('click', () => {
+          playing = !playing;
+          lastFrameTs = performance.now();
+          refreshMeta();
+        });
+
+        btnRestart.addEventListener('click', () => {
+          curTimeMs = 0;
+          playing = true;
+          lastFrameTs = performance.now();
+          refreshMeta();
+          renderAndUpdateUi();
+        });
+
+        btnShuffle.addEventListener('click', () => {
+          const pool = style === 'corporate' ? SHUFFLE_PALETTES_LIGHT : SHUFFLE_PALETTES_DARK;
+          const nextPal = pool[Math.floor(Math.random() * pool.length)];
+          const nextBd = SHUFFLE_BACKDROPS[Math.floor(Math.random() * SHUFFLE_BACKDROPS.length)];
+          const nextTr = SHUFFLE_TRANSITIONS[Math.floor(Math.random() * SHUFFLE_TRANSITIONS.length)];
+          SPEC = {
+            ...SPEC,
+            source: 'procedural-shuffled',
+            seed: Math.random().toString(16).slice(2, 10),
+            paletteId: nextPal.id,
+            palette: { ...nextPal },
+            backdrop: { ...(SPEC.backdrop || {}), type: nextBd },
+            choreography: { ...(SPEC.choreography || {}), transition: nextTr },
+          };
+          refreshMeta();
+          renderAndUpdateUi();
+          uiStatus.textContent = `Applied fresh procedural look: ${nextPal.id} + ${nextBd} (${nextTr})`;
+        });
+
+        btnDownload.addEventListener('click', async () => {
+          const wasPlaying = playing;
+          playing = false;
+          refreshMeta();
+          btnDownload.disabled = true;
+          uiStatus.textContent = 'Recording full animated video locally in browser…';
+          try {
+            const res = await window.__PACEMAKER_RECORD_VIDEO__({ fps: SPEC.fps || 30, durationScale: 1.0 });
+            const bin = atob(res.base64);
+            const arr = new Uint8Array(bin.length);
+            for (let i = 0; i < bin.length; i += 1) arr[i] = bin.charCodeAt(i);
+            const blob = new Blob([arr], { type: res.mimeType });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = `pacemaker-${style}-video.${res.ext}`;
+            a.click();
+            setTimeout(() => URL.revokeObjectURL(url), 5000);
+            uiStatus.textContent = `Downloaded pacemaker-${style}-video.${res.ext} (${(res.bytes / (1024 * 1024)).toFixed(2)} MB)`;
+          } catch (err) {
+            uiStatus.textContent = `Recording failed: ${err.message}`;
+          } finally {
+            btnDownload.disabled = false;
+            playing = wasPlaying;
+            lastFrameTs = performance.now();
+            refreshMeta();
+          }
+        });
+
+        uiScrub.addEventListener('input', () => {
+          curTimeMs = (Number(uiScrub.value) / 1000) * timeline.totalDurationMs;
+          renderAndUpdateUi();
+        });
+
+        window.addEventListener('keydown', (e) => {
+          if (e.code === 'Space' && e.target === document.body) {
+            e.preventDefault();
+            btnPlay.click();
+          } else if (e.code === 'ArrowRight') {
+            curTimeMs = Math.min(timeline.totalDurationMs - 1, curTimeMs + Number(SPEC.sceneMs || 4000));
+            renderAndUpdateUi();
+          } else if (e.code === 'ArrowLeft') {
+            curTimeMs = Math.max(0, curTimeMs - Number(SPEC.sceneMs || 4000));
+            renderAndUpdateUi();
+          }
+        });
+
+        rebuildScenePills();
+        refreshMeta();
+        renderAndUpdateUi();
+
+        function loop(now) {
+          const dt = Math.min(80, now - lastFrameTs);
+          lastFrameTs = now;
+          if (playing) {
+            curTimeMs += dt;
+            if (curTimeMs >= timeline.totalDurationMs) curTimeMs = 0;
+            renderAndUpdateUi();
+          }
+          requestAnimationFrame(loop);
+        }
+        requestAnimationFrame(loop);
+      } else {
+        renderFrameAt(0);
+      }
+    })();
+  </script>
+</body>
+</html>

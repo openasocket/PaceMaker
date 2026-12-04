@@ -28,7 +28,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 
 const VALID_STYLES = Object.freeze(['auto', 'social', 'corporate', 'personal']);
@@ -58,12 +58,22 @@ function parseArgs(argv) {
     style: 'auto',
     chrome: null,
     includeSlideshow: false,
+    includeVideo: false,
+    forcePrivateVideo: false,
+    videoFps: null,
+    videoDurationScale: 1.0,
     help: false,
   };
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
     if (a === '--help' || a === '-h') opts.help = true;
     else if (a === '--include-slideshow') opts.includeSlideshow = true;
+    else if (a === '--include-video') opts.includeVideo = true;
+    else if (a === '--force-private-video') opts.forcePrivateVideo = true;
+    else if (a === '--video-fps' && argv[i + 1]) opts.videoFps = Math.max(15, Math.min(60, Number(argv[++i]) || 30));
+    else if (a.startsWith('--video-fps=')) opts.videoFps = Math.max(15, Math.min(60, Number(a.slice('--video-fps='.length)) || 30));
+    else if (a === '--video-duration-scale' && argv[i + 1]) opts.videoDurationScale = Math.max(0.08, Math.min(1.0, Number(argv[++i]) || 1.0));
+    else if (a.startsWith('--video-duration-scale=')) opts.videoDurationScale = Math.max(0.08, Math.min(1.0, Number(a.slice('--video-duration-scale='.length)) || 1.0));
     else if (a === '--report-dir' && argv[i + 1]) opts.reportDir = path.resolve(argv[++i]);
     else if (a.startsWith('--report-dir=')) opts.reportDir = path.resolve(a.slice('--report-dir='.length));
     else if (a === '--out-dir' && argv[i + 1]) opts.outDir = path.resolve(argv[++i]);
@@ -304,6 +314,10 @@ export function isPathWithinRoot(rootDir, candidatePath) {
 
 function startStaticServer(rootDir) {
   const realRoot = fs.realpathSync(rootDir);
+  const uploadToken = crypto.randomBytes(16).toString('hex');
+  let uploadTargetPath = null;
+  let uploadBytesWritten = 0;
+
   return new Promise((resolve, reject) => {
     const server = http.createServer((req, res) => {
       let pathname;
@@ -313,6 +327,29 @@ function startStaticServer(rootDir) {
       } catch {
         res.writeHead(400, { 'Content-Type': 'text/plain' });
         res.end('Bad Request');
+        return;
+      }
+
+      if (req.method === 'POST' && pathname === '/__pm_upload_video') {
+        if (req.headers['x-pacemaker-token'] !== uploadToken || !uploadTargetPath) {
+          res.writeHead(403, { 'Content-Type': 'text/plain' });
+          res.end('Forbidden');
+          return;
+        }
+        uploadBytesWritten = 0;
+        const ws = fs.createWriteStream(uploadTargetPath);
+        req.on('data', (chunk) => {
+          uploadBytesWritten += chunk.length;
+        });
+        req.pipe(ws);
+        ws.on('finish', () => {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, bytes: uploadBytesWritten }));
+        });
+        ws.on('error', (err) => {
+          res.writeHead(500, { 'Content-Type': 'text/plain' });
+          res.end(String(err.message || 'Write failed'));
+        });
         return;
       }
 
@@ -354,6 +391,10 @@ function startStaticServer(rootDir) {
         server,
         baseUrl: `http://127.0.0.1:${addr.port}`,
         transport: 'http-loopback',
+        uploadToken,
+        setVideoUploadTarget: (filePath) => {
+          uploadTargetPath = filePath;
+        },
       });
     });
   });
@@ -573,11 +614,12 @@ async function setViewport(cdp, sessionId, { width, height, deviceScaleFactor, m
   await cdp.send('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor, mobile }, sessionId);
 }
 
-async function evalJS(cdp, sessionId, expression) {
+async function evalJS(cdp, sessionId, expression, timeoutMs = 30000) {
   const res = await cdp.send(
     'Runtime.evaluate',
     { expression, awaitPromise: true, returnByValue: true },
-    sessionId
+    sessionId,
+    timeoutMs
   );
   if (res.exceptionDetails) {
     throw new Error(res.exceptionDetails.exception?.description || res.exceptionDetails.text || 'Runtime.evaluate exception');
@@ -1250,6 +1292,179 @@ async function renderPersonalPreviews(cdp, transportState, reportDir, previewsDi
   return { previews, health };
 }
 
+export function inspectVideoBuffer(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 16) {
+    return { valid: false, container: 'unknown', size_bytes: buf?.length || 0 };
+  }
+  const hasFtyp = buf.subarray(4, 8).toString('ascii') === 'ftyp';
+  const hasEbml = buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3;
+  if (hasFtyp) return { valid: true, container: 'mp4', size_bytes: buf.length };
+  if (hasEbml) return { valid: true, container: 'webm', size_bytes: buf.length };
+  return { valid: false, container: 'unknown', size_bytes: buf.length };
+}
+
+function detectFfmpegBinary() {
+  try {
+    const res = spawnSync('ffmpeg', ['-version'], { stdio: 'ignore', timeout: 3000 });
+    if (res.status === 0) return 'ffmpeg';
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+async function renderAnimatedVideo(
+  cdp,
+  transportState,
+  serverObj,
+  reportDir,
+  exportsDir,
+  { videoFps = null, videoDurationScale = 1.0 } = {}
+) {
+  const page = await openPageWithTransportFallback(
+    cdp,
+    transportState,
+    reportDir,
+    'video.html?mode=record',
+    { width: 1920, height: 1080, deviceScaleFactor: 1, mobile: false }
+  );
+
+  try {
+    const info = await evalJS(cdp, page.sessionId, 'window.__PACEMAKER_VIDEO_INFO__ && window.__PACEMAKER_VIDEO_INFO__()');
+    if (!info || !info.width || !info.height) {
+      throw new Error('video.html did not expose __PACEMAKER_VIDEO_INFO__()');
+    }
+    await setViewport(cdp, page.sessionId, {
+      width: info.width,
+      height: info.height,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+
+    const fps = videoFps || info.fps || 30;
+    const scale = Math.max(0.08, Math.min(1.0, Number(videoDurationScale) || 1.0));
+    const posterTimeMs = Math.min(info.totalDurationMs - 100, Math.round(info.totalDurationMs * 0.22));
+    await evalJS(cdp, page.sessionId, `window.__PACEMAKER_RENDER_AT__(${posterTimeMs})`);
+    const posterPath = path.join(exportsDir, 'video-poster.png');
+    const posterShot = await capturePng(cdp, page.sessionId, posterPath, reportDir);
+
+    const ffmpegBin = detectFfmpegBinary();
+    let videoPath;
+    let encoderUsed;
+    let mimeType;
+    let framesRendered = 0;
+
+    if (ffmpegBin && scale >= 0.99) {
+      // Deterministic frame-by-frame stepping piped directly into ffmpeg (H.264 yuv420p +faststart)
+      encoderUsed = 'ffmpeg-h264';
+      mimeType = 'video/mp4';
+      videoPath = path.join(exportsDir, 'linkedin-video.mp4');
+      const totalFrames = Math.max(10, Math.round((info.totalDurationMs / 1000) * fps));
+      const ff = spawn(ffmpegBin, [
+        '-y',
+        '-f', 'image2pipe',
+        '-vcodec', 'mjpeg',
+        '-r', String(fps),
+        '-i', '-',
+        '-c:v', 'libx264',
+        '-preset', 'medium',
+        '-crf', '20',
+        '-pix_fmt', 'yuv420p',
+        '-movflags', '+faststart',
+        videoPath,
+      ], { stdio: ['pipe', 'ignore', 'pipe'] });
+      let ffErr = '';
+      ff.stderr.on('data', (d) => { ffErr += d.toString(); });
+      const ffDone = new Promise((resolve, reject) => {
+        ff.on('error', reject);
+        ff.on('exit', (code) => {
+          if (code === 0) resolve();
+          else reject(new Error(`ffmpeg exited ${code}: ${ffErr.slice(-300)}`));
+        });
+      });
+
+      for (let f = 0; f < totalFrames; f += 1) {
+        const tMs = Math.min(info.totalDurationMs - 1, (f / fps) * 1000);
+        const dataUrl = await evalJS(
+          cdp,
+          page.sessionId,
+          `(() => { window.__PACEMAKER_RENDER_AT__(${tMs}); return document.getElementById('pacemaker-video-canvas').toDataURL('image/jpeg', 0.94); })()`,
+          30000
+        );
+        const jpgBuf = Buffer.from(dataUrl.slice(dataUrl.indexOf(',') + 1), 'base64');
+        if (!ff.stdin.write(jpgBuf)) {
+          await new Promise((r) => ff.stdin.once('drain', r));
+        }
+        framesRendered += 1;
+      }
+      ff.stdin.end();
+      await ffDone;
+    } else {
+      // Zero-dependency native Chromium MediaRecorder path (MP4 H.264 / WebM VP9)
+      encoderUsed = 'chromium-mediarecorder';
+      const tempUploadPath = path.join(exportsDir, '.linkedin-video-upload.tmp');
+      const canUpload = Boolean(serverObj && transportState.transport === 'http-loopback' && serverObj.setVideoUploadTarget);
+      if (canUpload) {
+        serverObj.setVideoUploadTarget(tempUploadPath);
+      }
+      const recordOpts = {
+        fps,
+        durationScale: scale,
+        uploadUrl: canUpload ? `${transportState.baseUrl}/__pm_upload_video` : null,
+        uploadToken: canUpload ? serverObj.uploadToken : null,
+      };
+      const recTimeout = Math.max(45000, Math.round(info.totalDurationMs * scale) + 35000);
+      const rec = await evalJS(
+        cdp,
+        page.sessionId,
+        `window.__PACEMAKER_RECORD_VIDEO__(${JSON.stringify(recordOpts)})`,
+        recTimeout
+      );
+      mimeType = rec.mimeType || 'video/mp4';
+      framesRendered = Number(rec.framesRendered || 0);
+      const ext = rec.ext === 'webm' ? 'webm' : 'mp4';
+      videoPath = path.join(exportsDir, `linkedin-video.${ext}`);
+
+      if (canUpload && rec.uploaded) {
+        fs.renameSync(tempUploadPath, videoPath);
+      } else if (rec.base64) {
+        fs.writeFileSync(videoPath, Buffer.from(rec.base64, 'base64'));
+      } else {
+        throw new Error('Video recorder returned neither upload confirmation nor base64 payload');
+      }
+    }
+
+    const buf = fs.readFileSync(videoPath);
+    const check = inspectVideoBuffer(buf);
+    return {
+      video: {
+        file: toSafeRelPath(reportDir, videoPath),
+        poster: posterShot.relPath,
+        container: check.container,
+        container_verified: check.valid,
+        mime_type: mimeType,
+        encoder: encoderUsed,
+        width: info.width,
+        height: info.height,
+        fps,
+        duration_ms: info.totalDurationMs,
+        frames_rendered: framesRendered,
+        source: info.source,
+        seed: info.seed,
+        palette_id: info.paletteId,
+        backdrop: info.backdrop,
+        choreography: info.choreography,
+        file_size_bytes: buf.length,
+        file_size_fmt: formatBytes(buf.length),
+        sha256: sha256(buf),
+      },
+      health: page.health,
+    };
+  } finally {
+    await closePageSession(cdp, page.targetId);
+  }
+}
+
 export async function runExports({
   reportDir,
   outDir,
@@ -1257,6 +1472,10 @@ export async function runExports({
   style = 'auto',
   chrome = null,
   includeSlideshow = false,
+  includeVideo = false,
+  forcePrivateVideo = false,
+  videoFps = null,
+  videoDurationScale = 1.0,
 }) {
   if (!VALID_STYLES.includes(style)) {
     throw new Error(`Invalid style "${style}". Expected one of: ${VALID_STYLES.join(', ')}`);
@@ -1332,6 +1551,8 @@ export async function runExports({
     let previews = [];
     let linkedinSlideshowPdf = null;
     let linkedinSlideshowSkippedReason = null;
+    let linkedinVideo = null;
+    let linkedinVideoSkippedReason = null;
     let corporateDeckPdf = null;
     let corporateReportPdf = null;
     const allHealth = {};
@@ -1424,6 +1645,28 @@ export async function runExports({
       }
     }
 
+    if (includeVideo) {
+      const videoBlockedByPrivacy = reportMeta.public_share_safe === false && !forcePrivateVideo;
+      if (videoBlockedByPrivacy) {
+        linkedinVideoSkippedReason =
+          'skipped: report is marked public_share_safe=false (re-run with --privacy strict or pass --force-private-video)';
+        console.warn(`[render_exports] ${linkedinVideoSkippedReason}`);
+      } else if (fs.existsSync(path.join(reportDir, 'video.html'))) {
+        const videoRun = await renderAnimatedVideo(
+          cdp,
+          transportState,
+          serverObj,
+          reportDir,
+          exportsDir,
+          { videoFps, videoDurationScale }
+        );
+        linkedinVideo = videoRun.video;
+        allHealth.linkedin_video = videoRun.health;
+      } else {
+        linkedinVideoSkippedReason = 'skipped: video.html not found in report directory';
+      }
+    }
+
     const totalConsoleErrors = Object.values(allHealth).reduce(
       (sum, h) => sum + (h.console_errors?.length || 0) + (h.page_exceptions?.length || 0),
       0
@@ -1449,6 +1692,9 @@ export async function runExports({
     const linkedinPdfValid = linkedinSlideshowPdf
       ? Boolean(linkedinSlideshowPdf.pdf_header_verified && linkedinSlideshowPdf.exact_page_count_verified)
       : true;
+    const linkedinVideoValid = linkedinVideo
+      ? Boolean(linkedinVideo.container_verified && linkedinVideo.file_size_bytes > 1024)
+      : true;
     const corporateDeckPdfValid = corporateDeckPdf
       ? Boolean(corporateDeckPdf.pdf_header_verified && corporateDeckPdf.exact_page_count_verified)
       : true;
@@ -1459,6 +1705,7 @@ export async function runExports({
     const status =
       allPlatesDprValid &&
       linkedinPdfValid &&
+      linkedinVideoValid &&
       corporateDeckPdfValid &&
       corporateReportPdfValid &&
       plateOverflows.length === 0 &&
@@ -1481,6 +1728,7 @@ export async function runExports({
       cards,
       corporate_slides: corporateSlides,
       linkedin_slideshow_pdf: linkedinSlideshowPdf,
+      linkedin_video: linkedinVideo,
       corporate_deck_pdf: corporateDeckPdf,
       corporate_report_pdf: corporateReportPdf,
       previews,
@@ -1495,6 +1743,10 @@ export async function runExports({
         linkedin_slideshow_pdf_verified: linkedinSlideshowPdf ? linkedinPdfValid : null,
         linkedin_slideshow_pdf_pages: linkedinSlideshowPdf ? linkedinSlideshowPdf.page_count : 0,
         linkedin_slideshow_pdf_skipped_reason: linkedinSlideshowSkippedReason,
+        linkedin_video_verified: linkedinVideo ? linkedinVideoValid : null,
+        linkedin_video_file: linkedinVideo ? linkedinVideo.file : null,
+        linkedin_video_container: linkedinVideo ? linkedinVideo.container : null,
+        linkedin_video_skipped_reason: linkedinVideoSkippedReason,
         corporate_deck_pdf_verified: corporateDeckPdf ? corporateDeckPdfValid : null,
         corporate_deck_pdf_pages: corporateDeckPdf ? corporateDeckPdf.page_count : 0,
         corporate_report_pdf_verified: corporateReportPdf ? corporateReportPdfValid : null,
@@ -1527,7 +1779,7 @@ if (isMain) {
   }
   if (opts.help || !opts.reportDir) {
     console.log(
-      'Usage: node engine/render_exports.mjs --report-dir <dir> [--out-dir <dir>] [--dpr 2] [--style auto|social|corporate|personal] [--chrome <path>] [--include-slideshow]'
+      'Usage: node engine/render_exports.mjs --report-dir <dir> [--out-dir <dir>] [--dpr 2] [--style auto|social|corporate|personal] [--chrome <path>] [--include-slideshow] [--include-video] [--force-private-video] [--video-fps 30] [--video-duration-scale 1.0]'
     );
     process.exit(opts.help ? 0 : 2);
   }

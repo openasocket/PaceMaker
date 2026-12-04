@@ -79,14 +79,27 @@ node engine/render_exports.mjs \
 - **`personal`**: Verifies warm craft journal (`index.html`), Window Wrapped (`wrapped.html`), and browser verification previews with local-only banner intact (`--privacy local`); pass `--include-slideshow` (with `--privacy strict` for public sharing) to also emit the 7-slide `1080×1350` personal performance & craft **`exports/linkedin-slideshow.pdf`** (`personal_momentum` -> `personal_takeaway`, featuring 24h chronotype & peak 4h flow window, commit sizing DNA, personal bests, and honest energy pacing — zero FTE claims) paired with `--social-copy-out`. (Generate Obsidian/Notion-ready **`personal_retrospective.md`** in Stage 2 via `engine/compute_metrics.py --journal-out <path>`.)
 - Enforces zero console/page errors, zero broken images, zero card overflow, and zero `390px` mobile horizontal overflow (exits non-zero on failure).
 
-## Step 3: Optional `[PACEMAKER->HIPSTER]` Visual Theme Overhaul
+## Step 3: Hybrid Animated Video Output (`video.html` + `exports/linkedin-video.mp4`)
 
-When `detectHipster()` confirms `Hipster` is installed, hand off art direction, custom typography, and studio photography to `Hipster` while locking `metrics_story.json` read-only:
+PaceMaker generates an interactive, recordable animated HTML5 Canvas video (`video.html`) for every build and can export a LinkedIn-ready `.mp4` (or `.webm`) video via `engine/render_exports.mjs --include-video`:
+
+1. **Model-Independent Procedural Mode (Zero LLM / Zero API / Zero `ffmpeg` Required):**
+   - Pass `--video-seed random|<seed>` and `--video-format landscape|square|portrait|reels` (default `landscape` `1920×1080` 16:9 for edge-to-edge LinkedIn feed playback with zero black bars; `1080×1080`, `1080×1350`, and `1080×1920` also supported) to `engine/build_report.mjs`.
+   - `engine/video_spec.mjs` procedurally composes curated zero-purple palettes, 6 generative animated canvas backdrops (`topographic-contours`, `orbital-telemetry`, `isometric-pulse-grid`, `kinetic-beams`, `horizon-waveform`, `editorial-rings`), and 4 motion choreographies (`editorial-glide`, `kinetic-punch`, `blueprint-draft`, `magazine-cut`) while keeping every metric in `metrics_story.json` 100% immutable.
+   - `engine/render_exports.mjs --include-video` uses deterministic frame stepping + `ffmpeg` (H.264 `yuv420p` `+faststart`) when `ffmpeg` is installed, and automatically falls back to zero-dependency native Chromium `MediaRecorder` (`video/mp4;codecs=avc1` / `video/webm;codecs=vp9`) when `ffmpeg` is absent.
+   - Fail-closed privacy guard: `--include-video` refuses to export `exports/linkedin-video.mp4` on `public_share_safe=false` reports unless `--force-private-video` is explicitly passed.
+2. **Capable-Model Hybrid Creative Direction (`--video-spec <path.json>`):**
+   - Whenever running inside a capable agent/LLM session (or with `[PACEMAKER->HIPSTER]`), inspect `<output-dir>/data/metrics_story.json` and author a bespoke `video_spec.json` tailored to the user's story (custom zero-purple `palette`, `backdrop`, custom declarative vector `motifs` — `ring`, `arc`, `grid`, `beam`, `dots`, `polyline`, `badge-seal` — `choreography`, `sceneOverrides`, and tailored `intro`/`outro` headlines).
+   - Pass `--video-spec <path/to/video_spec.json>` to `engine/build_report.mjs`. `engine/video_spec.mjs` validates and sanitizes the spec fail-closed (rejecting purple hues, 64-hex hashes, home paths, internal status words, and `FTE` mentions in `personal` style) while guaranteeing zero numbers from `metrics_story.json` can ever be altered.
+
+## Step 4: Optional `[PACEMAKER->HIPSTER]` Visual Theme & Motion Overhaul
+
+When `detectHipster()` confirms `Hipster` is installed, hand off art direction, custom typography, bespoke `video_spec.json` motion specs, and studio photography to `Hipster` while locking `metrics_story.json` read-only:
 
 ```text
 [PACEMAKER->HIPSTER]
 Immutable Data: <output-dir>/data/metrics_story.json (metrics_story_sha256:<sha>)
 Style: <social|corporate|personal>
-Deliverables: custom theme stylesheet (--theme-css) + optional photography (--images-dir)
-Constraint: Preserve all audited numbers, bespoke 7-slide social data visualizations (zero empty-middle slides, zero SHA hashes, zero internal status/jargon headlines), WCAG AA contrast (>= 4.80:1), zero 390px overflow, and target PDF slide geometry (1080x1350 social or 1920x1080 16:9 corporate).
+Deliverables: custom theme stylesheet (--theme-css) + optional bespoke video_spec.json (--video-spec) + optional photography (--images-dir)
+Constraint: Preserve all audited numbers, bespoke 7-slide social data visualizations (zero empty-middle slides, zero SHA hashes, zero internal status/jargon headlines), WCAG AA contrast (>= 4.80:1), zero 390px overflow, and target PDF/video geometry (1080x1350 social, 1080x1920 reels, or 1920x1080 16:9 corporate).
 ```

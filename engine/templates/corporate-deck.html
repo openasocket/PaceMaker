@@ -425,6 +425,7 @@
       const dateRange = `${DATA.meta?.date_range?.start || ''} → ${DATA.meta?.date_range?.end || ''}`;
       const showBranding = DATA.meta?.branding !== false;
       const brandingLabel = DATA.meta?.branding_label || '';
+      const crewUrl = DATA.meta?.crew_url || null;
       const maestroUrl = DATA.meta?.maestro_url || null;
 
       const esc = (s) =>
@@ -448,13 +449,23 @@
         return 'rag-pill--healthy';
       };
 
+      const crewHost = crewUrl
+        ? (() => { try { return new URL(crewUrl).host; } catch { return ''; } })()
+        : '';
       const maestroHost = maestroUrl
         ? (() => { try { return new URL(maestroUrl).host; } catch { return ''; } })()
         : '';
 
+      const deckLinks = [];
+      if (crewUrl && crewHost) {
+        deckLinks.push(`<a class="deck-brand-link" href="${esc(crewUrl)}" target="_blank" rel="noopener noreferrer">${esc(crewHost)}</a>`);
+      }
+      if (maestroUrl && maestroHost) {
+        deckLinks.push(`<a class="deck-brand-link" href="${esc(maestroUrl)}" target="_blank" rel="noopener noreferrer">${esc(maestroHost)}</a>`);
+      }
       const footerBrand = showBranding && brandingLabel
-        ? (maestroUrl && maestroHost
-          ? `<span style="color:var(--accent);font-weight:700">${esc(brandingLabel)} · <a class="deck-brand-link" href="${esc(maestroUrl)}" target="_blank" rel="noopener noreferrer">${esc(maestroHost)}</a></span>`
+        ? (deckLinks.length > 0
+          ? `<span style="color:var(--accent);font-weight:700">${esc(brandingLabel)} · ${deckLinks.join(' · ')}</span>`
           : `<span style="color:var(--accent);font-weight:700">${esc(brandingLabel)}</span>`)
         : '<span></span>';
 
