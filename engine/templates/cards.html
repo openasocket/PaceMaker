@@ -1534,6 +1534,7 @@
       <p style="margin:6px 0 0;font-family:var(--font-mono);font-size:0.8rem;color:#b8b2a6" id="gallery-subtitle">2 Landscape (1200×628) · 7 Portrait Carousel Slides (1080×1350) · ?mode=slideshow for LinkedIn PDF</p>
     </div>
     <div style="display:flex;gap:14px;align-items:center;flex-wrap:wrap" id="gallery-nav">
+      <a href="video.html" style="font-family:var(--font-mono);font-size:0.82rem;color:var(--brass-bright);text-decoration:none">Animated Video</a>
       <a href="?mode=slideshow" style="font-family:var(--font-mono);font-size:0.82rem;color:var(--teal);text-decoration:none">Slideshow PDF View</a>
       <a href="wrapped.html" style="font-family:var(--font-mono);font-size:0.82rem;color:var(--ink-dark);text-decoration:none">Year in Review</a>
       <a href="index.html" style="font-family:var(--font-mono);font-size:0.85rem;color:var(--brass-bright);text-decoration:none">← Back to Report</a>
@@ -1557,6 +1558,7 @@
       const publicShareSafe = DATA.meta?.public_share_safe !== false;
       const showBranding = DATA.meta?.branding !== false;
       const brandingLabel = DATA.meta?.branding_label || '';
+      const crewUrl = DATA.meta?.crew_url || null;
       const maestroUrl = DATA.meta?.maestro_url || null;
 
       const l3 = DATA.layers?.solo_and_agent_deduped || {};
@@ -1630,9 +1632,12 @@
       }
 
       const rightNote = !publicShareSafe
-        ? 'Local personal copy · switch to --style social before sharing'
-        : 'Duplicates & third-party code removed · Privacy-closed';
+        ? 'Local copy · switch to --style social before sharing'
+        : 'Privacy-closed · Duplicates removed';
 
+      const crewHost = crewUrl
+        ? (() => { try { return new URL(crewUrl).host; } catch { return ''; } })()
+        : '';
       const maestroHost = maestroUrl
         ? (() => { try { return new URL(maestroUrl).host; } catch { return ''; } })()
         : '';
@@ -1642,8 +1647,15 @@
         const stampCls = isLight ? 'p-brand-stamp--light' : 'p-brand-stamp';
         const linkCls = isLight ? 'p-brand-link--light' : 'p-brand-link';
         const boxCls = isLight ? 'p-brand-trailer p-brand-trailer--light' : 'p-brand-trailer';
-        const brandHtml = maestroUrl && maestroHost
-          ? `<span class="${stampCls}">${esc(brandingLabel)} · <a class="${linkCls}" href="${esc(maestroUrl)}" target="_blank" rel="noopener noreferrer">${esc(maestroHost)}</a></span>`
+        const linkParts = [];
+        if (crewUrl && crewHost) {
+          linkParts.push(`<a class="${linkCls}" href="${esc(crewUrl)}" target="_blank" rel="noopener noreferrer">${esc(crewHost)}</a>`);
+        }
+        if (maestroUrl && maestroHost) {
+          linkParts.push(`<a class="${linkCls}" href="${esc(maestroUrl)}" target="_blank" rel="noopener noreferrer">${esc(maestroHost)}</a>`);
+        }
+        const brandHtml = linkParts.length > 0
+          ? `<span class="${stampCls}">${esc(brandingLabel)} · ${linkParts.join(' · ')}</span>`
           : `<span class="${stampCls}">${esc(brandingLabel)}</span>`;
         return `<div class="${boxCls}">${brandHtml}<span>${esc(rightNote)}</span></div>`;
       };
@@ -2374,12 +2386,21 @@
         if (type === 'executive_scorecard') {
           const rows = Array.isArray(v.rows) ? v.rows : [];
           const ctaLabel = showBranding ? (v.cta_label || brandingLabel) : '';
+          const ctaCrewUrl = showBranding ? (v.crew_url || crewUrl) : null;
+          const ctaCrewHost = ctaCrewUrl ? (() => { try { return new URL(ctaCrewUrl).host; } catch { return ''; } })() : '';
           const ctaUrl = showBranding ? (v.cta_url || maestroUrl) : null;
           const ctaHost = ctaUrl ? (() => { try { return new URL(ctaUrl).host; } catch { return ''; } })() : '';
+          const ctaButtons = [];
+          if (ctaCrewUrl && ctaCrewHost) {
+            ctaButtons.push(`<a class="cta-link-btn" href="${esc(ctaCrewUrl)}" target="_blank" rel="noopener noreferrer">${esc(ctaCrewHost)} →</a>`);
+          }
+          if (ctaUrl && ctaHost) {
+            ctaButtons.push(`<a class="cta-link-btn" href="${esc(ctaUrl)}" target="_blank" rel="noopener noreferrer">${esc(ctaHost)} →</a>`);
+          }
           const ctaBanner = ctaLabel
             ? `<div class="cta-banner">
                  <span class="cta-label">${esc(ctaLabel)}</span>
-                 ${ctaUrl && ctaHost ? `<a class="cta-link-btn" href="${esc(ctaUrl)}" target="_blank" rel="noopener noreferrer">${esc(ctaHost)} →</a>` : '<span class="viz-pill">Privacy-Closed · Verified</span>'}
+                 <div style="display:flex;gap:10px;align-items:center;flex-wrap:nowrap">${ctaButtons.length > 0 ? ctaButtons.join('') : '<span class="viz-pill">Privacy-Closed · Verified</span>'}</div>
                </div>`
             : '';
           return `

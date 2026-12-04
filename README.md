@@ -2,7 +2,7 @@
   <img src="assets/logo-dark.png" width="200" alt="PaceMaker (Cadence Clara / Cadence Carl) — Crew Quality & Velocity Reporting Agent">
 </p>
 
-<h1 align="center">PaceMaker — Cadence Carl / Cadence Clara (`v0.4.1`)</h1>
+<h1 align="center">PaceMaker — Cadence Carl / Cadence Clara (`v0.4.2`)</h1>
 
 <p align="center">
   <em>Crew's Quality &amp; Velocity Reporting Agent: armored from 1 single git repo to multiple folders to 100+ repos across 6 review windows (<code>all-time</code>, <code>annual</code>, <code>quarterly</code>, <code>monthly</code>, <code>sprint</code>, <code>custom</code>) and 3 purpose-built output styles (<code>social</code>, <code>corporate</code>, <code>personal</code>) — across all 10 AI coding harnesses.</em>
@@ -86,6 +86,13 @@ node engine/render_exports.mjs \
 - Swap `--style social` (with `--privacy strict`) for dark editorial 7-slide `1080×1350` `exports/linkedin-slideshow.pdf` (`hook_inflection` -> `takeaway_cta`) + `1200×628` hero cards + `wrapped.html` + public-safe `linkedin_post_draft.md` (from `compute_metrics.py --social-copy-out`).
 - Swap `--style corporate` (with `--privacy internal`, or `--privacy strict` for external boards / public LinkedIn) for light-first `exports/corporate-report.pdf` + `16:9` (`1920×1080`) `exports/corporate-deck.pdf` + `exports/kpi_summary.csv` (add `--include-slideshow` + `--social-copy-out` for the light-editorial 7-slide `1080×1350` corporate LinkedIn deck & post draft).
 - Swap `--style personal` (with `--privacy local` for private reflection, or `--privacy strict` for public LinkedIn sharing) for warm craft journal `index.html` + `wrapped.html` + Obsidian/Notion-ready `personal_retrospective.md` (add `--include-slideshow` + `--social-copy-out` for the 7-slide `1080×1350` personal performance, chronotype, commit-sizing DNA & energy pacing LinkedIn deck).
+
+### Hybrid Animated Video Output (`video.html` + `exports/linkedin-video.mp4`)
+
+Every build also generates an interactive, recordable HTML5 Canvas video (`video.html`) and can export a LinkedIn-ready `.mp4` (plus `exports/video-poster.png`) via `--include-video`:
+
+- **Model-Independent Procedural Mode (Zero LLM / Zero API / Zero `ffmpeg` Required):** Pass `--video-seed random|<seed>` and `--video-format landscape|square|portrait|reels` (default `landscape` `1920×1080` 16:9 for edge-to-edge LinkedIn playback with zero side black bars; `1080×1080`, `1080×1350`, or `1080×1920` also supported) to `engine/build_report.mjs`, then run `engine/render_exports.mjs --include-video`. Uses `ffmpeg` H.264 when available and automatically falls back to native Chromium `MediaRecorder` (`video/mp4;codecs=avc1` / `video/webm;codecs=vp9`).
+- **Capable-Model Hybrid Creative Direction (`--video-spec <file.json>`):** When running inside a capable LLM/agent session (or `[PACEMAKER->HIPSTER]`), author a bespoke `video_spec.json` with custom zero-purple palette tokens, generative canvas backdrop, custom vector `motifs`, per-scene transition choreography, and tailored intro/outro copy — validated fail-closed by `engine/video_spec.mjs` while keeping verified numbers in `metrics_story.json` 100% immutable.
 
 ### 2. Install Across All 10 AI Coding Harnesses
 

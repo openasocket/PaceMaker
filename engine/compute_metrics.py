@@ -38,6 +38,7 @@ from typing import Any
 
 SCHEMA_VERSION = "3.0.0"
 OUTPUT_STYLES = ("social", "corporate", "personal")
+CREW_URL = "https://thecrewis.here"
 MAESTRO_URL = "https://runmaestro.ai"
 FTE_BENCHMARK_LOW = 10.0   # Conservative IC commits / week (lower bound)
 FTE_BENCHMARK_HIGH = 20.0  # Conservative IC commits / week (upper bound)
@@ -2975,6 +2976,7 @@ def build_social_story(
             ],
             "takeaway": takeaway_quote,
             "cta_label": branding_label,
+            "crew_url": CREW_URL,
             "cta_url": maestro_url,
         },
     }
@@ -2989,6 +2991,7 @@ def build_social_story(
         "window_label": window_label,
         "basis_label": basis_label,
         "branding_label": branding_label,
+        "crew_url": CREW_URL,
         "maestro_url": maestro_url,
         "public_share_safe": public_share_safe,
         "cards": cards,
@@ -3578,6 +3581,7 @@ def build_personal_social_story(
             ],
             "takeaway": takeaway_quote,
             "cta_label": branding_label,
+            "crew_url": CREW_URL,
             "cta_url": maestro_url,
         },
     }
@@ -3592,6 +3596,7 @@ def build_personal_social_story(
         "window_label": window_label,
         "basis_label": basis_label,
         "branding_label": branding_label,
+        "crew_url": CREW_URL,
         "maestro_url": maestro_url,
         "public_share_safe": public_share_safe,
         "cards": cards,
@@ -4181,6 +4186,7 @@ def build_corporate_social_story(
             ],
             "takeaway": takeaway_quote,
             "cta_label": branding_label,
+            "crew_url": CREW_URL,
             "cta_url": maestro_url,
         },
     }
@@ -4195,6 +4201,7 @@ def build_corporate_social_story(
         "window_label": window_label,
         "basis_label": basis_label,
         "branding_label": branding_label,
+        "crew_url": CREW_URL,
         "maestro_url": maestro_url,
         "public_share_safe": public_share_safe,
         "cards": cards,
@@ -4688,6 +4695,7 @@ def compute_metrics_story(
         "maestro_detected": maestro_detected,
         "public_share_safe": public_share_safe,
         "branding_label": branding_label,
+        "crew_url": CREW_URL,
         "maestro_url": maestro_url,
         "scope_profile": scope_profile,
         "author_mode": l3.get("author_mode", "solo"),
@@ -5071,7 +5079,9 @@ def render_personal_journal_markdown(story: dict[str, Any]) -> str:
         f"- **Date Range:** `{date_range.get('start') or 'N/A'}` to `{date_range.get('end') or 'N/A'}` ({l3.get('active_days', 0)} active day(s))",
         f"- **Builder Archetype:** **{pr['archetype']}** — {pr['archetype_detail']['tagline']}",
         f"- **Delivery Health:** `{story['quality_radar']['overall_status']}` · **Sustainability:** `{sust['status']}`",
-        f"- **Generated With:** {meta['branding_label']}" + (f" ({meta['maestro_url']})" if meta.get("maestro_url") else ""),
+        f"- **Generated With:** {meta['branding_label']} ({meta.get('crew_url') or CREW_URL}"
+        + (f" · {meta['maestro_url']}" if meta.get("maestro_url") else "")
+        + ")",
         "",
         "## Wins & Highlights",
         "",
@@ -5200,10 +5210,12 @@ def render_social_copy_markdown(story: dict[str, Any]) -> str:
 
     # Attribution line (strictly proof-backed)
     branding_label = str(meta.get("branding_label") or "")
+    crew_url = meta.get("crew_url") or CREW_URL
     maestro_url = meta.get("maestro_url")
     attribution_line = ""
     if branding_label:
-        attribution_line = f"{branding_label} ({maestro_url})" if maestro_url else branding_label
+        url_parts = [u for u in (crew_url, maestro_url) if u]
+        attribution_line = f"{branding_label} ({' · '.join(url_parts)})" if url_parts else branding_label
 
     lang_parts = [f"{seg['language']} ({seg['share_pct']:.0f}%)" for seg in (v6.get("segments") or [])[:3]]
     if not lang_parts:

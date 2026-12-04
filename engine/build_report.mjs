@@ -28,11 +28,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { generateVideoSpec, VIDEO_FORMATS } from './video_spec.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const TEMPLATES_DIR = path.join(__dirname, 'templates');
 
+export const CREW_URL = 'https://thecrewis.here';
 export const MAESTRO_URL = 'https://runmaestro.ai';
 export const OUTPUT_STYLES = Object.freeze(['social', 'corporate', 'personal']);
 
@@ -194,6 +196,11 @@ function parseArgs(argv) {
     branding: true,
     brandMaestro: false,
     title: null,
+    videoSpec: null,
+    videoSeed: null,
+    videoFormat: 'landscape',
+    videoFps: 30,
+    videoSceneSec: 6.5,
     help: false,
   };
   for (let i = 0; i < argv.length; i += 1) {
@@ -218,6 +225,16 @@ function parseArgs(argv) {
     else if (a.startsWith('--images-dir=')) opts.photos = path.resolve(a.slice('--images-dir='.length));
     else if (a === '--title' && argv[i + 1]) opts.title = argv[++i];
     else if (a.startsWith('--title=')) opts.title = a.slice('--title='.length);
+    else if (a === '--video-spec' && argv[i + 1]) opts.videoSpec = path.resolve(argv[++i]);
+    else if (a.startsWith('--video-spec=')) opts.videoSpec = path.resolve(a.slice('--video-spec='.length));
+    else if (a === '--video-seed' && argv[i + 1]) opts.videoSeed = argv[++i];
+    else if (a.startsWith('--video-seed=')) opts.videoSeed = a.slice('--video-seed='.length);
+    else if (a === '--video-format' && argv[i + 1]) opts.videoFormat = argv[++i];
+    else if (a.startsWith('--video-format=')) opts.videoFormat = a.slice('--video-format='.length);
+    else if (a === '--video-fps' && argv[i + 1]) opts.videoFps = Number(argv[++i]) || 30;
+    else if (a.startsWith('--video-fps=')) opts.videoFps = Number(a.slice('--video-fps='.length)) || 30;
+    else if (a === '--video-scene-sec' && argv[i + 1]) opts.videoSceneSec = Number(argv[++i]) || 6.5;
+    else if (a.startsWith('--video-scene-sec=')) opts.videoSceneSec = Number(a.slice('--video-scene-sec='.length)) || 6.5;
     else throw new Error(`Unknown option: ${a}`);
   }
   return opts;
@@ -240,21 +257,17 @@ function escapeHtml(str) {
     .replace(/"/g, '&quot;');
 }
 
-function buildBrandingHtml({ branding, maestroEnabled, maestroUrl, variant }) {
+function buildBrandingHtml({ branding, crewUrl, maestroEnabled, maestroUrl, variant }) {
   if (!branding) {
     return variant === 'wrapped' ? '<span></span>' : '';
   }
-  const safeUrl = escapeHtml(maestroUrl || MAESTRO_URL);
+  const safeCrewUrl = escapeHtml(crewUrl || CREW_URL);
+  const safeMaestroUrl = escapeHtml(maestroUrl || MAESTRO_URL);
+  const cls = variant === 'wrapped' ? 'branding-wrapped' : 'branding-trailer mono';
   if (maestroEnabled) {
-    if (variant === 'wrapped') {
-      return `<span class="branding-wrapped">Built with Crew · PaceMaker + Maestro · <a class="branding-link" href="${safeUrl}" target="_blank" rel="noopener noreferrer">runmaestro.ai</a></span>`;
-    }
-    return `<span class="branding-trailer mono">Built with Crew · PaceMaker + Maestro · <a class="branding-link" href="${safeUrl}" target="_blank" rel="noopener noreferrer">runmaestro.ai</a></span>`;
+    return `<span class="${cls}">Built with Crew · PaceMaker + Maestro · <a class="branding-link" href="${safeCrewUrl}" target="_blank" rel="noopener noreferrer">thecrewis.here</a> · <a class="branding-link" href="${safeMaestroUrl}" target="_blank" rel="noopener noreferrer">runmaestro.ai</a></span>`;
   }
-  if (variant === 'wrapped') {
-    return `<span class="branding-wrapped">Built with Crew · PaceMaker</span>`;
-  }
-  return `<span class="branding-trailer mono">Built with Crew · PaceMaker</span>`;
+  return `<span class="${cls}">Built with Crew · PaceMaker · <a class="branding-link" href="${safeCrewUrl}" target="_blank" rel="noopener noreferrer">thecrewis.here</a></span>`;
 }
 
 function defaultReportTitle(style, audience, windowLabel) {
@@ -281,6 +294,11 @@ export function buildReport({
   branding = true,
   brandMaestro = false,
   title = null,
+  videoSpecPath = null,
+  videoSeed = null,
+  videoFormat = 'landscape',
+  videoFps = 30,
+  videoSceneSec = 6.5,
   env = process.env,
 }) {
   const rawStory = JSON.parse(fs.readFileSync(metricsPath, 'utf8'));
@@ -301,6 +319,7 @@ export function buildReport({
     ? audience
     : (story.meta?.audience || (effectiveStyle === 'corporate' ? 'technical' : 'executive'));
 
+  const crewUrl = story.meta?.crew_url || CREW_URL;
   const maestroDetected = Boolean(brandMaestro || story.meta?.maestro_detected === true);
   const maestroUrl = maestroDetected ? (story.meta?.maestro_url || MAESTRO_URL) : null;
   const brandingLabel = maestroDetected
@@ -321,6 +340,7 @@ export function buildReport({
     theme: themeSpec.id,
     branding: Boolean(branding),
     branding_label: branding ? brandingLabel : '',
+    crew_url: branding ? crewUrl : null,
     maestro_url: branding ? maestroUrl : null,
   };
 
@@ -328,6 +348,7 @@ export function buildReport({
     story.social_story = {
       ...story.social_story,
       branding_label: branding ? brandingLabel : '',
+      crew_url: branding ? crewUrl : null,
       maestro_url: branding ? maestroUrl : null,
       cards: Array.isArray(story.social_story.cards)
         ? story.social_story.cards.map((card) => {
@@ -343,6 +364,7 @@ export function buildReport({
                 visual: {
                   ...nextCard.visual,
                   cta_label: branding ? brandingLabel : '',
+                  crew_url: branding ? crewUrl : null,
                   cta_url: branding ? maestroUrl : null,
                 },
               };
@@ -396,12 +418,14 @@ export function buildReport({
 
   const brandingFooterHtml = buildBrandingHtml({
     branding: Boolean(branding),
+    crewUrl,
     maestroEnabled: maestroDetected,
     maestroUrl,
     variant: 'footer',
   });
   const brandingWrappedHtml = buildBrandingHtml({
     branding: Boolean(branding),
+    crewUrl,
     maestroEnabled: maestroDetected,
     maestroUrl,
     variant: 'wrapped',
@@ -450,13 +474,42 @@ export function buildReport({
     .replace('__THEME_CSS__', themeStyleTag)
     .replace('__TELEMETRY_JSON__', embeddedJson);
 
+  // Hybrid Video Spec (model-independent procedural combinator + optional capable-model --video-spec override)
+  let customVideoSpec = null;
+  if (videoSpecPath) {
+    if (!fs.existsSync(videoSpecPath)) {
+      throw new Error(`Custom --video-spec file not found: ${videoSpecPath}`);
+    }
+    customVideoSpec = JSON.parse(fs.readFileSync(videoSpecPath, 'utf8'));
+  }
+  const resolvedVideoFormat = VIDEO_FORMATS[videoFormat] ? videoFormat : 'landscape';
+  const resolvedVideoSpec = generateVideoSpec(story, {
+    style: effectiveStyle,
+    format: resolvedVideoFormat,
+    seed: videoSeed,
+    fps: videoFps,
+    sceneSeconds: videoSceneSec,
+    customSpec: customVideoSpec,
+  });
+
+  const videoTitle = `${reportTitle} — Animated Video`;
+  const videoTpl = fs.readFileSync(path.join(TEMPLATES_DIR, 'video.html'), 'utf8');
+  const videoHtml = videoTpl
+    .replaceAll('__VIDEO_TITLE__', escapeHtml(videoTitle))
+    .replaceAll('__THEME_ID__', themeSpec.id)
+    .replaceAll('__STYLE__', effectiveStyle)
+    .replace('__TELEMETRY_JSON__', embeddedJson)
+    .replace('__VIDEO_SPEC_JSON__', safeJsonForScriptTag(resolvedVideoSpec));
+
   fs.writeFileSync(path.join(outDir, 'index.html'), indexHtml, 'utf8');
   fs.writeFileSync(path.join(outDir, 'wrapped.html'), wrappedHtml, 'utf8');
   fs.writeFileSync(path.join(outDir, 'cards.html'), cardsHtml, 'utf8');
+  fs.writeFileSync(path.join(outDir, 'video.html'), videoHtml, 'utf8');
+  fs.writeFileSync(path.join(outDir, 'video_spec.json'), `${JSON.stringify(resolvedVideoSpec, null, 2)}\n`, 'utf8');
   fs.copyFileSync(path.join(TEMPLATES_DIR, 'styles.css'), path.join(outDir, 'styles.css'));
   fs.copyFileSync(path.join(TEMPLATES_DIR, 'app.js'), path.join(outDir, 'app.js'));
 
-  const generatedFiles = ['index.html', 'styles.css', 'app.js', 'wrapped.html', 'cards.html'];
+  const generatedFiles = ['index.html', 'styles.css', 'app.js', 'wrapped.html', 'cards.html', 'video.html', 'video_spec.json'];
 
   if (effectiveStyle === 'corporate') {
     const deckTpl = fs.readFileSync(path.join(TEMPLATES_DIR, 'corporate-deck.html'), 'utf8');
@@ -483,9 +536,22 @@ export function buildReport({
     branding: Boolean(branding),
     maestro_detected: maestroDetected,
     branding_label: branding ? brandingLabel : '',
+    crew_url: branding ? crewUrl : null,
     maestro_url: branding ? maestroUrl : null,
     public_share_safe: publicShareSafe,
     hipster,
+    video: {
+      source: resolvedVideoSpec.source,
+      seed: resolvedVideoSpec.seed,
+      format: resolvedVideoSpec.format,
+      width: resolvedVideoSpec.width,
+      height: resolvedVideoSpec.height,
+      fps: resolvedVideoSpec.fps,
+      paletteId: resolvedVideoSpec.paletteId,
+      backdrop: resolvedVideoSpec.backdrop?.type,
+      choreography: resolvedVideoSpec.choreography?.id,
+      totalDurationMs: resolvedVideoSpec.totalDurationMs,
+    },
     files: generatedFiles,
     metrics_story_sha256: story.meta?.metrics_story_sha256 || '',
   };
@@ -502,7 +568,7 @@ if (isMain) {
   }
   if (opts.help || !opts.metrics || !opts.out) {
     console.log(
-      `Usage: node engine/build_report.mjs --metrics <metrics_story.json> --out <dir> [--style ${OUTPUT_STYLES.join('|')}] [--audience executive|technical] [--theme ${Object.keys(CURATED_THEMES).join('|')}] [--theme-css <file.css>] [--images-dir <dir>] [--brand-maestro] [--no-branding] [--title "Title"]`
+      `Usage: node engine/build_report.mjs --metrics <metrics_story.json> --out <dir> [--style ${OUTPUT_STYLES.join('|')}] [--audience executive|technical] [--theme ${Object.keys(CURATED_THEMES).join('|')}] [--theme-css <file.css>] [--images-dir <dir>] [--video-spec <file.json>] [--video-seed <seed|random>] [--video-format landscape|square|portrait|reels] [--video-fps 30] [--video-scene-sec 6.5] [--brand-maestro] [--no-branding] [--title "Title"]`
     );
     process.exit(opts.help ? 0 : 2);
   }
@@ -517,6 +583,11 @@ if (isMain) {
     branding: opts.branding,
     brandMaestro: opts.brandMaestro,
     title: opts.title,
+    videoSpecPath: opts.videoSpec,
+    videoSeed: opts.videoSeed,
+    videoFormat: opts.videoFormat,
+    videoFps: opts.videoFps,
+    videoSceneSec: opts.videoSceneSec,
   });
   console.log(JSON.stringify({ status: 'PASS', ...res }, null, 2));
 }

@@ -10,7 +10,7 @@ const { execFileSync } = require('node:child_process');
 const { pathToFileURL } = require('node:url');
 
 const ROOT = path.resolve(__dirname, '..');
-const EXPECTED_VERSION = '0.4.1';
+const EXPECTED_VERSION = '0.4.2';
 
 const EXCLUDED_DIRS = new Set([
   '.git',
@@ -60,7 +60,7 @@ function commitFile(repoDir, fileRel, content, msg, dateIso, name = 'Jordan Dev'
   );
 }
 
-test('all 11 manifests and scripts/install-all.js are version-aligned (0.4.1); crew-persona.json validates v0.4.x schema', () => {
+test('all 11 manifests and scripts/install-all.js are version-aligned (0.4.2); crew-persona.json validates v0.4.x schema', () => {
   const versionedManifests = [
     'package.json',
     'crew-persona.json',
@@ -222,7 +222,7 @@ test('install-all.js --dry-run and live sync cover all 10 harnesses including cu
       { env: isoEnv, encoding: 'utf8' }
     );
     const dryReport = JSON.parse(dryStdout);
-    assert.equal(dryReport.version, EXPECTED_VERSION, 'install-all.js --dry-run must report 0.4.1');
+    assert.equal(dryReport.version, EXPECTED_VERSION, 'install-all.js --dry-run must report 0.4.2');
     assert.equal(dryReport.results.length, 10, 'Expected all 10 harnesses in report');
     assert.equal(dryReport.antigravityMode, 'skills', 'Antigravity should default to 1x skills mode');
     const cliEntry = dryReport.results.find((r) => r.id === 'cursor-cli');
@@ -279,6 +279,190 @@ test('install-all.js --dry-run and live sync cover all 10 harnesses including cu
     assert.throws(() => parseCliArgs(['--harness', 'unknown-tool']), /Unknown harness in --harness/);
   } finally {
     fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test('installer security hardening: recursive symlink rejection, multiline TOML fail-closed merge, atomic wx writes, fresh Claude/Codex/Grok configs, and Windows quoting', () => {
+  const installer = require(path.join(ROOT, 'scripts', 'install-all.js'));
+  const agyMod = require(path.join(ROOT, 'scripts', 'antigravity-mode.js'));
+  const cursorMod = require(path.join(ROOT, 'scripts', 'cursor-sync.js'));
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pacemaker-sec-'));
+
+  try {
+    // 1. Recursive destination symlink rejection in copyTreeFiltered, antigravity-mode, and cursor-sync
+    const outsideSentinel = path.join(tmpDir, 'outside-secret.txt');
+    fs.writeFileSync(outsideSentinel, 'DO_NOT_OVERWRITE', 'utf8');
+
+    const destTree = path.join(tmpDir, 'dest-tree');
+    fs.mkdirSync(path.join(destTree, 'skills', 'pacemaker'), { recursive: true });
+    fs.symlinkSync(outsideSentinel, path.join(destTree, 'skills', 'pacemaker', 'SKILL.md'));
+
+    assert.throws(
+      () => installer.copyTreeFiltered(ROOT, destTree, 'test sync tree', tmpDir),
+      /Refused nested symlink/
+    );
+    assert.equal(fs.readFileSync(outsideSentinel, 'utf8'), 'DO_NOT_OVERWRITE');
+
+    const agyPluginDir = path.join(tmpDir, 'agy-plugin');
+    fs.mkdirSync(path.join(agyPluginDir, 'agents'), { recursive: true });
+    fs.mkdirSync(path.join(agyPluginDir, 'agents.disabled'), { recursive: true });
+    fs.writeFileSync(path.join(agyPluginDir, 'agents', 'pacemaker.md'), '# agent\n', 'utf8');
+    fs.symlinkSync(outsideSentinel, path.join(agyPluginDir, 'agents.disabled', 'pacemaker.md'));
+    assert.throws(
+      () => agyMod.applyAntigravityPluginMode(agyPluginDir, 'skills', tmpDir),
+      /Refused nested symlink/
+    );
+    assert.equal(fs.readFileSync(outsideSentinel, 'utf8'), 'DO_NOT_OVERWRITE');
+
+    const cursorHome = path.join(tmpDir, 'cursor-home');
+    const cursorRoot = path.join(cursorHome, '.cursor');
+    fs.mkdirSync(path.join(cursorRoot, 'skills', 'pacemaker'), { recursive: true });
+    fs.symlinkSync(outsideSentinel, path.join(cursorRoot, 'skills', 'pacemaker', 'SKILL.md'));
+    assert.throws(
+      () =>
+        cursorMod.syncCursorHarness({
+          rootDir: ROOT,
+          pluginId: 'pacemaker',
+          version: EXPECTED_VERSION,
+          env: { HOME: cursorHome, USERPROFILE: cursorHome, PATH: '' },
+          home: cursorHome,
+          dryRun: false,
+          syncItems: installer.SYNC_ITEMS,
+        }),
+      /Refused nested symlink/
+    );
+    assert.equal(fs.readFileSync(outsideSentinel, 'utf8'), 'DO_NOT_OVERWRITE');
+
+    // 2. Atomic write rejects symlink target and leaves zero .tmp artifacts
+    const atomicDir = path.join(tmpDir, 'atomic-test');
+    fs.mkdirSync(atomicDir, { recursive: true });
+    const symlinkTarget = path.join(atomicDir, 'target.json');
+    fs.symlinkSync(outsideSentinel, symlinkTarget);
+    assert.throws(
+      () => installer.writeFileAtomic(symlinkTarget, '{"x":1}\n', 0o600, 'target', tmpDir),
+      /Refused symlink/
+    );
+    assert.equal(fs.readFileSync(outsideSentinel, 'utf8'), 'DO_NOT_OVERWRITE');
+    const leftovers = fs.readdirSync(atomicDir).filter((n) => n.endsWith('.tmp'));
+    assert.deepEqual(leftovers, [], 'writeFileAtomic must clean up .tmp files on error');
+
+    // 3. mergeGrokEnabledPluginsToml: multiline array + section isolation + fail-closed malformed TOML
+    const multilineToml = [
+      '[other]',
+      'enabled = ["keep-other"]',
+      '',
+      '[plugins]',
+      '# enabled list with comments and trailing comma',
+      'enabled = [',
+      '  "hipster", # visual persona',
+      "  'neckbeard',",
+      ']',
+      'auto_update = true',
+      '',
+    ].join('\n');
+    const merged = installer.mergeGrokEnabledPluginsToml(multilineToml, 'pacemaker');
+    assert.ok(merged.includes('[other]\nenabled = ["keep-other"]'), 'Must not clobber [other].enabled');
+    assert.ok(merged.includes('enabled = ["hipster", "neckbeard", "pacemaker"]'));
+    assert.ok(merged.includes('auto_update = true'));
+
+    // Idempotent on second merge
+    assert.equal(installer.mergeGrokEnabledPluginsToml(merged, 'pacemaker'), merged);
+
+    // Fail-closed malformed TOML cases
+    const badTomls = [
+      '[plugins]\nenabled = ["unclosed"\n',
+      '[plugins]\nenabled = true\n',
+      '[plugins]\nenabled = "not-an-array"\n',
+      '[plugins]\nenabled = ["a" "b"]\n',
+      '[plugins]\nenabled = ["a"] trailing\n',
+      '[plugins\nenabled = ["a"]\n',
+      '[plugins]\nenabled = ["a"]\n[plugins]\nenabled = ["b"]\n',
+      '[plugins]\nenabled = ["a"]\nenabled = ["b"]\n',
+      '[plugins]\renabled = ["a"]\n',
+    ];
+    for (const bad of badTomls) {
+      assert.throws(
+        () => installer.mergeGrokEnabledPluginsToml(bad, 'pacemaker'),
+        installer.ConfigFormatError,
+        `Expected ConfigFormatError for malformed TOML: ${JSON.stringify(bad)}`
+      );
+    }
+
+    // 4. Fresh install creates missing Claude, Codex, and Grok configs + strips installerTargets in registry + excludes .github/workflows
+    const freshHome = path.join(tmpDir, 'fresh-home');
+    const fakeBin = path.join(freshHome, 'bin');
+    fs.mkdirSync(fakeBin, { recursive: true });
+    for (const binName of ['claude', 'codex', 'grok']) {
+      fs.writeFileSync(path.join(fakeBin, binName), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    }
+    const freshEnv = {
+      PATH: fakeBin,
+      HOME: freshHome,
+      USERPROFILE: freshHome,
+      CREW_CONFIG_DIR: path.join(freshHome, '.config', 'crew'),
+    };
+    const freshReport = installer.syncAllHarnesses({
+      env: freshEnv,
+      home: freshHome,
+      only: 'claude,codex,grok',
+      noPull: true,
+    });
+    assert.equal(freshReport.results.length, 3);
+    assert.ok(freshReport.results.every((r) => r.detected === true));
+
+    const claudeSettings = JSON.parse(fs.readFileSync(path.join(freshHome, '.claude', 'settings.json'), 'utf8'));
+    assert.equal(claudeSettings.enabledPlugins['pacemaker@pacemaker'], true);
+    const claudeKnown = JSON.parse(fs.readFileSync(path.join(freshHome, '.claude', 'plugins', 'known_marketplaces.json'), 'utf8'));
+    assert.equal(claudeKnown.pacemaker.source.repo, 'pacemaker-crew/PaceMaker');
+    const claudeInstalled = JSON.parse(fs.readFileSync(path.join(freshHome, '.claude', 'plugins', 'installed_plugins.json'), 'utf8'));
+    assert.equal(claudeInstalled.plugins['pacemaker@pacemaker'][0].version, EXPECTED_VERSION);
+    assert.ok(
+      !fs.existsSync(path.join(freshHome, '.claude', 'plugins', 'marketplaces', 'pacemaker', '.github', 'workflows')),
+      'Synced plugin bundles must exclude .github/workflows'
+    );
+
+    const codexToml = fs.readFileSync(path.join(freshHome, '.codex', 'config.toml'), 'utf8');
+    assert.ok(codexToml.includes('[marketplaces.pacemaker]'));
+    assert.ok(codexToml.includes('[plugins."pacemaker@pacemaker"]'));
+
+    const grokToml = fs.readFileSync(path.join(freshHome, '.grok', 'config.toml'), 'utf8');
+    assert.ok(grokToml.includes('[plugins]\nenabled = ["pacemaker"]'));
+    const grokReg = JSON.parse(fs.readFileSync(path.join(freshHome, '.grok', 'installed-plugins', 'registry.json'), 'utf8'));
+    assert.equal(grokReg.repos.pacemaker.version, EXPECTED_VERSION);
+
+    const regDescriptor = JSON.parse(
+      fs.readFileSync(path.join(freshHome, '.config', 'crew', 'registry', 'personas', 'pacemaker.json'), 'utf8')
+    );
+    assert.equal(regDescriptor.id, 'pacemaker');
+    assert.equal(regDescriptor.installerTargets, undefined, 'Drop-in registry descriptor must strip installerTargets');
+
+    // Malformed existing Codex TOML fails closed
+    fs.writeFileSync(path.join(freshHome, '.codex', 'config.toml'), '[broken\n', 'utf8');
+    assert.throws(
+      () => installer.syncAllHarnesses({ env: freshEnv, home: freshHome, only: 'codex', noPull: true }),
+      installer.ConfigFormatError
+    );
+
+    // 5. Windows .cmd invocation & shim quoting safety
+    const winInv = installer.buildWindowsCmdInvocation(
+      'C:\\Program Files (x86)\\Copilot\\copilot.cmd',
+      ['plugin', 'marketplace', 'add', 'pacemaker-crew/PaceMaker'],
+      { ComSpec: 'C:\\Windows\\System32\\cmd.exe' }
+    );
+    assert.equal(winInv.command, 'C:\\Windows\\System32\\cmd.exe');
+    assert.deepEqual(winInv.args.slice(0, 3), ['/d', '/s', '/c']);
+    assert.ok(winInv.args[3].includes('"C:\\Program Files (x86)\\Copilot\\copilot.cmd"'));
+    assert.throws(() => installer.buildWindowsCmdInvocation('C:\\bin\\tool.cmd', ['a"b']), /Unsafe/);
+    assert.throws(() => installer.buildWindowsCmdInvocation('C:\\bin\\tool.cmd', ['%PATH%']), /Unsafe/);
+    assert.throws(() => installer.buildWindowsCmdInvocation('C:\\bin\\tool.cmd', ['!SECRET!']), /Unsafe/);
+
+    const winShim = installer.buildWindowsCmdShim('C:\\Program Files (x86)\\Crew %20\\PaceMaker\\scripts\\install-all.js');
+    assert.ok(winShim.includes('setlocal DisableDelayedExpansion'));
+    assert.ok(winShim.includes('node "C:\\Program Files (x86)\\Crew %%20\\PaceMaker\\scripts\\install-all.js" %*'));
+    assert.throws(() => installer.buildWindowsCmdShim('C:\\bad"quote\\x.js'), /Unsafe Windows shim target/);
+    assert.throws(() => installer.buildWindowsCmdShim('C:\\bad\nline\\x.js'), /Unsafe Windows shim target/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
 
@@ -578,12 +762,14 @@ test('v0.3.0 E2E 3-style suite (social, corporate, personal) + non-Maestro brand
     assert.equal(socialBuild.style, 'social');
     assert.equal(socialBuild.branding, true);
     assert.equal(socialBuild.maestro_detected, true);
+    assert.equal(socialBuild.crew_url, 'https://thecrewis.here');
     assert.equal(socialBuild.maestro_url, 'https://runmaestro.ai');
 
-    for (const htmlFile of ['index.html', 'wrapped.html', 'cards.html']) {
+    for (const htmlFile of ['index.html', 'wrapped.html', 'cards.html', 'video.html']) {
       const content = fs.readFileSync(path.join(socialReport, htmlFile), 'utf8');
       assert.ok(!content.includes('SecretWidget'), `SecretWidget leaked in social ${htmlFile}`);
       assert.ok(content.includes('Built with Crew · PaceMaker + Maestro'), `Missing Maestro branding in ${htmlFile}`);
+      assert.ok(content.includes('https://thecrewis.here'), `Missing clickable https://thecrewis.here in ${htmlFile}`);
       assert.ok(content.includes('https://runmaestro.ai'), `Missing clickable https://runmaestro.ai in ${htmlFile}`);
     }
     const socialCardsHtml = fs.readFileSync(path.join(socialReport, 'cards.html'), 'utf8');
@@ -601,16 +787,19 @@ test('v0.3.0 E2E 3-style suite (social, corporate, personal) + non-Maestro brand
       [path.join(ROOT, 'engine', 'build_report.mjs'), '--metrics', socialStoryPath, '--out', socialNoBrand, '--style', 'social', '--no-branding'],
       { stdio: 'pipe' }
     );
-    for (const htmlFile of ['index.html', 'wrapped.html', 'cards.html']) {
+    for (const htmlFile of ['index.html', 'wrapped.html', 'cards.html', 'video.html']) {
       const content = fs.readFileSync(path.join(socialNoBrand, htmlFile), 'utf8');
       const m = content.match(/<script type="application\/json" id="telemetry-data">([\s\S]*?)<\/script>/);
       assert.ok(m, `Missing #telemetry-data in ${htmlFile}`);
       const embedded = JSON.parse(m[1]);
       assert.equal(embedded.meta.branding, false);
       assert.equal(embedded.meta.branding_label, '');
+      assert.equal(embedded.meta.crew_url, null);
       assert.equal(embedded.meta.maestro_url, null);
+      assert.equal(embedded.social_story.crew_url, null);
       assert.equal(embedded.social_story.maestro_url, null);
       assert.ok(!content.includes('Built with Crew · PaceMaker'), `--no-branding failed on ${htmlFile}`);
+      assert.ok(!content.includes('thecrewis.here'), `--no-branding must strip thecrewis.here from ${htmlFile}`);
       assert.ok(!content.includes('https://runmaestro.ai'), `--no-branding must strip https://runmaestro.ai from ${htmlFile}`);
       assert.ok(!content.includes('runmaestro.ai'), `--no-branding must strip runmaestro.ai from ${htmlFile}`);
     }
@@ -895,6 +1084,10 @@ test('v0.3.0 E2E 3-style suite (social, corporate, personal) + non-Maestro brand
       assert.equal(socialPdfCheck.pdf_header_verified, true);
       assert.equal(socialPdfCheck.page_count, 7);
       assert.ok(
+        socialPdfCheck.uris.some((u) => u.startsWith('https://thecrewis.here')),
+        `Social slideshow PDF should preserve clickable https://thecrewis.here URI (got: ${JSON.stringify(socialPdfCheck.uris)})`
+      );
+      assert.ok(
         socialPdfCheck.uris.some((u) => u.startsWith('https://runmaestro.ai')),
         `Social slideshow PDF should preserve clickable https://runmaestro.ai URI (got: ${JSON.stringify(socialPdfCheck.uris)})`
       );
@@ -1047,6 +1240,7 @@ test('v0.3.0 E2E 3-style suite (social, corporate, personal) + non-Maestro brand
       assert.equal(corpPublicExport.console_errors_and_exceptions, 0);
       const corpLinkedinPdf = renderMod.inspectPdfBuffer(fs.readFileSync(path.join(corpPublicReport, 'exports', 'linkedin-slideshow.pdf')));
       assert.equal(corpLinkedinPdf.page_count, 7);
+      assert.ok(corpLinkedinPdf.uris.some((u) => u.startsWith('https://thecrewis.here')));
       assert.ok(corpLinkedinPdf.uris.some((u) => u.startsWith('https://runmaestro.ai')));
 
       const persPublicStoryPath = path.join(tmpDir, 'pers-public-story.json');
@@ -1108,6 +1302,7 @@ test('v0.3.0 E2E 3-style suite (social, corporate, personal) + non-Maestro brand
       assert.equal(persPublicExport.console_errors_and_exceptions, 0);
       const persLinkedinPdf = renderMod.inspectPdfBuffer(fs.readFileSync(path.join(persPublicReport, 'exports', 'linkedin-slideshow.pdf')));
       assert.equal(persLinkedinPdf.page_count, 7);
+      assert.ok(persLinkedinPdf.uris.some((u) => u.startsWith('https://thecrewis.here')));
       assert.ok(persLinkedinPdf.uris.some((u) => u.startsWith('https://runmaestro.ai')));
     }
   } finally {
@@ -1312,8 +1507,228 @@ test('launchBrowser passes macOS keychain-safe flags (--use-mock-keychain, --pas
   assert.ok(headlessShell.args.includes('--metrics-recording-only'), 'headless-shell launch must include --metrics-recording-only');
 });
 
+test('hybrid video_spec.mjs: procedural novelty, deterministic seeding, zero-purple & fail-closed privacy guardrails, and capable-model spec merge', async () => {
+  const vs = await import(pathToFileURL(path.join(ROOT, 'engine', 'video_spec.mjs')).href);
+
+  const mockStory = {
+    meta: {
+      style: 'personal',
+      window_label: '2026 Annual Review',
+      metrics_story_sha256: 'a'.repeat(64),
+    },
+    social_story: {
+      headline: 'Night-Owl Systems Architect: My 2026 Habits, Wins & Blind Spots',
+      subtitle: 'Peak flow 12 AM - 4 AM, 47% deep focus, 99.98% clean landings.',
+      cards: Array.from({ length: 7 }, (_, i) => ({ slide: i + 1, id: `s${i + 1}` })),
+    },
+  };
+
+  // 1. Deterministic seed produces identical spec; different seeds vary visual look
+  const a1 = vs.generateVideoSpec(mockStory, { style: 'personal', seed: 'alpha-1' });
+  const a2 = vs.generateVideoSpec(mockStory, { style: 'personal', seed: 'alpha-1' });
+  assert.deepEqual(a1, a2, 'Same seed must produce deterministic video spec');
+  assert.equal(a1.source, 'procedural-model-independent');
+  assert.equal(a1.width, 1920);
+  assert.equal(a1.height, 1080);
+
+  const corpSpec = vs.generateVideoSpec(mockStory, { style: 'corporate', format: 'landscape', seed: 'corp-1' });
+  assert.equal(corpSpec.palette.mode, 'light', 'Corporate default palette must be light-first');
+  assert.equal(corpSpec.width, 1920);
+  assert.equal(corpSpec.height, 1080);
+
+  // 2. Zero-purple hue rejection
+  assert.equal(vs.isPurpleHex('#8b5cf6'), true, 'Violet hex must be rejected');
+  assert.equal(vs.isPurpleHex('#9b30ff'), true, 'Purple hex must be rejected');
+  assert.equal(vs.isPurpleHex('#e8b36b'), false, 'Warm brass must pass');
+  assert.equal(vs.isPurpleHex('#5eb2ab'), false, 'Teal must pass');
+
+  // 3. Hybrid capable-model spec merge: accepts safe motifs & colors, rejects purple/hashes/status/home paths/FTE in personal
+  const hybrid = vs.generateVideoSpec(mockStory, {
+    style: 'personal',
+    seed: 'hybrid-1',
+    customSpec: {
+      directorName: 'Capable Model Art Director',
+      palette: {
+        accent: '#8b5cf6', // purple -> MUST be rejected
+        secondary: '#52b7a8', // safe teal -> accepted
+      },
+      backdrop: { type: 'topographic-contours', density: 1.3 },
+      choreography: 'kinetic-punch',
+      intro: {
+        kicker: `Leaked ${'b'.repeat(64)} hash`, // hash -> MUST be rejected
+        headline: 'My 2026 Builder Craft & 5x FTE Output', // FTE in personal -> scrubbed
+        subline: `BURNOUT_RISK warning from ${['', 'Users', 'alice', 'dev'].join('/')}`, // status + home path -> rejected
+      },
+      motifs: [
+        { type: 'ring', x: 0.85, y: 0.15, size: 0.3, opacity: 0.16, colorToken: 'accent' },
+        { type: 'invalid-shape', x: 0.5, y: 0.5 },
+      ],
+    },
+  });
+  assert.equal(hybrid.source, 'hybrid-model-directed');
+  assert.notEqual(hybrid.palette.accent, '#8b5cf6', 'Purple accent override must be blocked');
+  assert.equal(hybrid.palette.secondary, '#52b7a8', 'Safe teal override should apply');
+  assert.equal(hybrid.backdrop.type, 'topographic-contours');
+  assert.equal(hybrid.choreography.id, 'kinetic-punch');
+  assert.ok(!/\b[0-9a-f]{64}\b/i.test(hybrid.intro.kicker), '64-hex hash in intro kicker must be blocked');
+  assert.ok(!/\bFTE\b/i.test(hybrid.intro.headline), 'FTE must be scrubbed in personal video spec');
+  assert.ok(!hybrid.intro.subline.includes('BURNOUT_RISK'), 'Internal status words must be blocked');
+  assert.ok(!/\/Users\/[A-Za-z0-9._-]+/.test(hybrid.intro.subline), 'Home paths must be blocked');
+  assert.equal(hybrid.motifs.length, 1);
+  assert.equal(hybrid.motifs[0].type, 'ring');
+});
+
+test('E2E hybrid animated video export (video.html + linkedin-video.mp4 + poster + privacy guard)', async () => {
+  const renderMod = await import(pathToFileURL(path.join(ROOT, 'engine', 'render_exports.mjs')).href);
+  let hasBrowser = false;
+  try {
+    renderMod.resolveBrowserBinary();
+    hasBrowser = true;
+  } catch {
+    hasBrowser = false;
+  }
+  if (!hasBrowser) return;
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pacemaker-video-e2e-'));
+  try {
+    const repo = path.join(tmpDir, 'VideoTestApp');
+    fs.mkdirSync(repo, { recursive: true });
+    execFileSync('git', ['-C', repo, 'init', '-b', 'main'], { stdio: 'pipe' });
+    commitFile(repo, 'src/core.py', 'def run(x):\n    return x * 2\n', 'feat: core engine', '2026-02-01T10:00:00-05:00');
+    commitFile(repo, 'tests/test_core.py', 'def test_run():\n    assert True\n', 'test: verify core', '2026-02-02T14:00:00-05:00');
+
+    const dataDir = path.join(tmpDir, 'data');
+    const reportDir = path.join(tmpDir, 'report');
+    const specPath = path.join(tmpDir, 'custom_video_spec.json');
+    fs.writeFileSync(
+      specPath,
+      JSON.stringify({
+        directorName: 'Test Hybrid Director',
+        paletteId: 'cobalt-amber',
+        backdrop: { type: 'orbital-telemetry', density: 1.1 },
+        choreography: 'magazine-cut',
+        motifs: [{ type: 'arc', x: 0.85, y: 0.18, size: 0.35, opacity: 0.16, colorToken: 'accent' }],
+      })
+    );
+
+    execFileSync(
+      'python3',
+      [
+        path.join(ROOT, 'engine', 'analyze_velocity.py'),
+        '--root', repo,
+        '--out', dataDir,
+        '--authors', 'Jordan Dev,jordan@example.com',
+        '--privacy', 'strict',
+        '--verify',
+      ],
+      { stdio: 'pipe' }
+    );
+    const storyPath = path.join(dataDir, 'metrics_story.json');
+    execFileSync(
+      'python3',
+      [
+        path.join(ROOT, 'engine', 'compute_metrics.py'),
+        '--telemetry', path.join(dataDir, 'raw_telemetry.json'),
+        '--manifest', path.join(dataDir, 'repo_manifest.json'),
+        '--out', storyPath,
+        '--style', 'social',
+      ],
+      { stdio: 'pipe' }
+    );
+
+    const buildOut = JSON.parse(
+      execFileSync(
+        process.execPath,
+        [
+          path.join(ROOT, 'engine', 'build_report.mjs'),
+          '--metrics', storyPath,
+          '--out', reportDir,
+          '--style', 'social',
+          '--video-spec', specPath,
+          '--video-format', 'landscape',
+        ],
+        { encoding: 'utf8' }
+      )
+    );
+    assert.ok(buildOut.files.includes('video.html'));
+    assert.ok(buildOut.files.includes('video_spec.json'));
+    assert.equal(buildOut.video.source, 'hybrid-model-directed');
+    assert.equal(buildOut.video.paletteId, 'cobalt-amber');
+    assert.equal(buildOut.video.backdrop, 'orbital-telemetry');
+
+    const exportOut = JSON.parse(
+      execFileSync(
+        process.execPath,
+        [
+          path.join(ROOT, 'engine', 'render_exports.mjs'),
+          '--report-dir', reportDir,
+          '--style', 'auto',
+          '--include-video',
+          '--video-duration-scale', '0.10',
+        ],
+        { encoding: 'utf8', timeout: 120000 }
+      )
+    );
+    assert.equal(exportOut.status, 'PASS');
+    assert.equal(exportOut.linkedin_video_verified, true);
+    assert.ok(['mp4', 'webm'].includes(exportOut.linkedin_video_container));
+    assert.equal(exportOut.console_errors_and_exceptions, 0);
+
+    const videoAbs = path.join(reportDir, exportOut.linkedin_video_file);
+    assert.ok(fs.existsSync(videoAbs), `Expected rendered video at ${videoAbs}`);
+    const check = renderMod.inspectVideoBuffer(fs.readFileSync(videoAbs));
+    assert.equal(check.valid, true, 'Rendered video must have valid MP4/WebM container header');
+    assert.ok(check.size_bytes > 4096, `Rendered video should be non-trivial size, got ${check.size_bytes}`);
+    assert.ok(fs.existsSync(path.join(reportDir, 'exports', 'video-poster.png')), 'video-poster.png must exist');
+
+    // Privacy guard: local/private report refuses --include-video without --force-private-video
+    const privData = path.join(tmpDir, 'priv-data');
+    const privReport = path.join(tmpDir, 'priv-report');
+    execFileSync(
+      'python3',
+      [
+        path.join(ROOT, 'engine', 'analyze_velocity.py'),
+        '--root', repo,
+        '--out', privData,
+        '--authors', 'Jordan Dev,jordan@example.com',
+        '--privacy', 'local',
+        '--verify',
+      ],
+      { stdio: 'pipe' }
+    );
+    execFileSync(
+      'python3',
+      [
+        path.join(ROOT, 'engine', 'compute_metrics.py'),
+        '--telemetry', path.join(privData, 'raw_telemetry.json'),
+        '--manifest', path.join(privData, 'repo_manifest.json'),
+        '--out', path.join(privData, 'metrics_story.json'),
+        '--style', 'personal',
+      ],
+      { stdio: 'pipe' }
+    );
+    execFileSync(
+      process.execPath,
+      [path.join(ROOT, 'engine', 'build_report.mjs'), '--metrics', path.join(privData, 'metrics_story.json'), '--out', privReport, '--style', 'personal'],
+      { stdio: 'pipe' }
+    );
+    const privExport = JSON.parse(
+      execFileSync(
+        process.execPath,
+        [path.join(ROOT, 'engine', 'render_exports.mjs'), '--report-dir', privReport, '--style', 'auto', '--include-video'],
+        { encoding: 'utf8', timeout: 120000 }
+      )
+    );
+    assert.equal(privExport.status, 'PASS');
+    assert.equal(privExport.linkedin_video_verified, null);
+    assert.match(String(privExport.linkedin_video_skipped_reason || ''), /public_share_safe=false/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 test('zero personal home paths, non-fixture emails, or secret/key prefixes anywhere in tracked/shippable PaceMaker files', () => {
-  const binaryExts = new Set(['.ico', '.png', '.jpg', '.jpeg', '.webp', '.woff', '.woff2', '.pdf']);
+  const binaryExts = new Set(['.ico', '.png', '.jpg', '.jpeg', '.webp', '.woff', '.woff2', '.pdf', '.mp4', '.webm']);
   const homePathPatterns = [
     { label: 'macOS home path', re: /\/Users\/[A-Za-z0-9._-]+/g },
     { label: 'Linux home path', re: /\/home\/[A-Za-z0-9._-]+/g },
