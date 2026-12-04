@@ -1,6 +1,7 @@
 ---
 name: pacemaker-pulse
-description: "Crew Quality & Velocity Health Radar: fast delivery-health, QoQ/YoY/SoS delta, and quality-regression checks across 1 repo, multiple folders, or a full workspace across any review window. Updates .pacemaker.json, emits [PACEMAKER-PULSE] alerts on diff bloat, test-rate drops, vertical-slice gaps, revert spikes, complexity drift, and Risk/Tech-Debt hotspots (oversized files, missing CI repos), and routes objective ROI evidence to HeadHoncho, NeckBeard, MeasureUp, PropellerHead, and EdgeLord."
+description: "Crew Quality & Velocity Health Radar: delivery-health, QoQ/YoY/SoS, and regression checks updating .pacemaker.json and [PACEMAKER-PULSE]."
+disable-model-invocation: true
 ---
 
 # PaceMaker Pulse (`/pacemaker-pulse`) — Crew Quality & Velocity Health Radar

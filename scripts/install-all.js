@@ -116,7 +116,7 @@ function readCurrentVersion(rootDir = ROOT) {
   } catch {
     // fallback
   }
-  return '0.4.0';
+  return '0.4.1';
 }
 
 function getHomeDir(env = process.env) {
@@ -545,23 +545,30 @@ function syncOpenCode(bins, home, version, opts) {
   };
 }
 
-function parseOnlyFilter(raw) {
-  const parts = String(raw || '')
-    .split(',')
-    .map((s) => s.trim().toLowerCase())
-    .filter(Boolean);
-  if (parts.length === 0) {
-    throw new Error(`Invalid --only value: expected one or more of ${HARNESS_IDS.join(', ')}`);
+function parseOnlyFilter(raw, flagName = '--harness') {
+  if (typeof raw !== 'string' || !raw.trim()) {
+    throw new Error(`Invalid ${flagName} value: expected one or more of ${HARNESS_IDS.join(', ')}`);
   }
+  const rawParts = raw.split(',');
+  if (rawParts.some((s) => !s.trim())) {
+    throw new Error(`Invalid ${flagName} value: empty harness entry in "${raw.slice(0, 80)}"`);
+  }
+  const parts = rawParts.map((s) => s.trim().toLowerCase());
   const resolved = new Set();
   for (const part of parts) {
     const mapped = HARNESS_ALIASES[part];
     if (!mapped) {
-      throw new Error(`Unknown harness in --only: "${part}". Valid: ${HARNESS_IDS.join(', ')}`);
+      throw new Error(`Unknown harness in ${flagName}: "${part}". Valid: ${HARNESS_IDS.join(', ')}`);
     }
     resolved.add(mapped);
   }
   return resolved;
+}
+
+function mergeSelectedHarnesses(targetSet, parsedSet) {
+  const next = targetSet instanceof Set ? targetSet : new Set();
+  for (const id of parsedSet) next.add(id);
+  return next;
 }
 
 function parseCliArgs(argv = []) {
@@ -571,6 +578,7 @@ function parseCliArgs(argv = []) {
     json: false,
     noPull: false,
     only: null,
+    harnesses: null,
     antigravityMode: undefined,
   };
   for (let i = 0; i < argv.length; i += 1) {
@@ -579,9 +587,21 @@ function parseCliArgs(argv = []) {
     else if (arg === '--dry-run') opts.dryRun = true;
     else if (arg === '--json') opts.json = true;
     else if (arg === '--no-pull') opts.noPull = true;
-    else if (arg.startsWith('--only=')) opts.only = parseOnlyFilter(arg.slice('--only='.length));
-    else if (arg === '--only' && argv[i + 1]) opts.only = parseOnlyFilter(argv[++i]);
-    else if (arg === '--antigravity-skills') opts.antigravityMode = 'skills';
+    else if (
+      arg === '--harness' ||
+      arg === '--harnesses' ||
+      arg === '--only' ||
+      arg.startsWith('--harness=') ||
+      arg.startsWith('--harnesses=') ||
+      arg.startsWith('--only=')
+    ) {
+      const eqIdx = arg.indexOf('=');
+      const flagName = eqIdx !== -1 ? arg.slice(0, eqIdx) : arg;
+      const rawVal = eqIdx !== -1 ? arg.slice(eqIdx + 1) : argv[++i];
+      const parsed = parseOnlyFilter(rawVal, flagName);
+      opts.only = mergeSelectedHarnesses(opts.only, parsed);
+      opts.harnesses = [...opts.only];
+    } else if (arg === '--antigravity-skills') opts.antigravityMode = 'skills';
     else if (arg === '--antigravity-agents') opts.antigravityMode = 'agents';
     else if (arg.startsWith('--antigravity-mode=')) {
       opts.antigravityMode = normalizeAntigravityMode(arg.slice('--antigravity-mode='.length), '--antigravity-mode', {
@@ -594,6 +614,30 @@ function parseCliArgs(argv = []) {
   return opts;
 }
 
+function resolveHarnessFilter(options = {}) {
+  let selected = null;
+  for (const [key, flagName] of [
+    ['harnesses', '--harness'],
+    ['only', '--only'],
+  ]) {
+    const val = options[key];
+    if (val === undefined || val === null) continue;
+    let parsed;
+    if (val instanceof Set) {
+      if (val.size === 0) throw new Error(`Invalid ${flagName} value: expected one or more of ${HARNESS_IDS.join(', ')}`);
+      parsed = parseOnlyFilter([...val].join(','), flagName);
+    } else if (Array.isArray(val)) {
+      parsed = parseOnlyFilter(val.join(','), flagName);
+    } else if (typeof val === 'string') {
+      parsed = parseOnlyFilter(val, flagName);
+    } else {
+      throw new Error(`Invalid ${flagName} value: expected one or more of ${HARNESS_IDS.join(', ')}`);
+    }
+    selected = mergeSelectedHarnesses(selected, parsed);
+  }
+  return selected;
+}
+
 function syncAllHarnesses(options = {}) {
   const env = options.env || process.env;
   const dryRun = Boolean(options.dryRun);
@@ -601,13 +645,7 @@ function syncAllHarnesses(options = {}) {
   const home = options.home || getHomeDir(env);
   const antigravityMode = resolveAntigravityMode(options, env);
   const version = readCurrentVersion(options.rootDir || ROOT);
-  const onlySet = options.only instanceof Set
-    ? options.only
-    : Array.isArray(options.only)
-      ? parseOnlyFilter(options.only.join(','))
-      : typeof options.only === 'string'
-        ? parseOnlyFilter(options.only)
-        : null;
+  const onlySet = resolveHarnessFilter(options);
 
   const bins = {
     claude: findBinaryOnPath('claude', env),
@@ -716,7 +754,7 @@ function printHelp() {
       '',
       'Options:',
       '  --dry-run                         Preview detected harnesses and sync actions without writing files',
-      '  --only=<list>                     Sync only selected comma-separated harnesses:',
+      '  --harness=<list>                  Sync only selected comma-separated harnesses (alias: --harnesses, --only):',
       `                                    ${HARNESS_IDS.join(', ')}`,
       '  --antigravity-mode=<skills|agents> Configure Antigravity 1x skills (default) vs 4x custom agents mode',
       '  --no-pull                         Skip remote CLI pull commands and sync local checkout only',

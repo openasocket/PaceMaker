@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "pacemaker",
   "handle": "PaceMaker",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "kind": "universal",
   "squad": "delivery",
   "pipelinePriority": 125,
@@ -72,5 +72,21 @@
   ],
   "memoryNamespace": "memory/agents/pacemaker",
   "enclaveAware": true,
-  "installerScript": "scripts/install-all.js"
+  "installerScript": "scripts/install-all.js",
+  "installerTargets": {
+    "schemaVersion": 1,
+    "flag": "--harness",
+    "format": "csv",
+    "harnesses": [
+      "claude",
+      "codex",
+      "copilot",
+      "grok",
+      "antigravity",
+      "gemini",
+      "pi",
+      "opencode",
+      "cursor"
+    ]
+  }
 }

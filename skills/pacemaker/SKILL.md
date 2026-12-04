@@ -1,6 +1,7 @@
 ---
 name: pacemaker
-description: "Master PaceMaker workflow (Cadence Carl / Cadence Clara): Crew's Quality & Velocity Reporting Agent — 4-question Armored Intake (paths, review timeline window & baseline, output style social|corporate|personal, scope & privacy) -> 4-layer git telemetry & subsystem concurrency -> Quality/Complexity Regression Radar ([PACEMAKER-PULSE]) + QoQ/YoY/SoS & 1.0x baseline inflection -> style-matched HTML/PDF/CSV/Markdown briefings + independent red-team verification."
+description: "Crew Quality & Velocity workflow (/pacemaker): armored git audit, Quality Radar, QoQ/YoY inflections, and styled HTML/PDF briefings."
+disable-model-invocation: true
 ---
 
 # PaceMaker (`/pacemaker`) — Crew Quality & Velocity Reporting Workflow
