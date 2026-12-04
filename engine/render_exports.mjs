@@ -522,8 +522,8 @@ class PipeCDPClient {
   }
 }
 
-function launchBrowser(browserInfo, userDataDir) {
-  const args = [
+export function buildBrowserArgs(browserInfo, userDataDir) {
+  return [
     ...(browserInfo.isHeadlessShell ? [] : ['--headless=new']),
     '--remote-debugging-pipe',
     `--user-data-dir=${userDataDir}`,
@@ -541,12 +541,19 @@ function launchBrowser(browserInfo, userDataDir) {
     '--disable-extensions',
     '--disable-breakpad',
     '--disable-crash-reporter',
+    '--password-store=basic',
+    '--use-mock-keychain',
+    '--metrics-recording-only',
     '--force-color-profile=srgb',
     '--font-render-hinting=none',
     '--window-size=1440,900',
     'about:blank',
   ];
-  const child = spawn(browserInfo.path, args, {
+}
+
+export function launchBrowser(browserInfo, userDataDir, spawnFn = spawn) {
+  const args = buildBrowserArgs(browserInfo, userDataDir);
+  const child = spawnFn(browserInfo.path, args, {
     stdio: ['ignore', 'pipe', 'pipe', 'pipe', 'pipe'],
     env: { ...process.env, HOME: userDataDir },
   });

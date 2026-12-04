@@ -1,6 +1,6 @@
 {
   "name": "pacemaker",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "private": true,
   "description": "Crew Quality & Velocity Reporting Agent: armored single-repo to 100+ repo git auditing across 6 review windows (all-time, annual, quarterly, monthly, sprint, custom) and 3 output styles (social, corporate, personal) — quality/complexity regression radar ([PACEMAKER-PULSE]), QoQ/YoY/SoS inflection analytics, LinkedIn 1080x1350 Slideshow PDFs, 16:9 corporate decks & KPI CSVs, and private builder craft journals.",
   "license": "AGPL-3.0-only",

@@ -2,7 +2,7 @@
   <img src="assets/logo-dark.png" width="200" alt="PaceMaker (Cadence Clara / Cadence Carl) — Crew Quality & Velocity Reporting Agent">
 </p>
 
-<h1 align="center">PaceMaker — Cadence Carl / Cadence Clara (`v0.3.0`)</h1>
+<h1 align="center">PaceMaker — Cadence Carl / Cadence Clara (`v0.3.1`)</h1>
 
 <p align="center">
   <em>Crew's Quality &amp; Velocity Reporting Agent: armored from 1 single git repo to multiple folders to 100+ repos across 6 review windows (<code>all-time</code>, <code>annual</code>, <code>quarterly</code>, <code>monthly</code>, <code>sprint</code>, <code>custom</code>) and 3 purpose-built output styles (<code>social</code>, <code>corporate</code>, <code>personal</code>) — across all 10 AI coding harnesses.</em>
