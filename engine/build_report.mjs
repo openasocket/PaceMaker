@@ -331,13 +331,23 @@ export function buildReport({
       maestro_url: branding ? maestroUrl : null,
       cards: Array.isArray(story.social_story.cards)
         ? story.social_story.cards.map((card) => {
+            let nextCard = card;
             if (!branding && typeof card.eyebrow === 'string' && card.eyebrow.includes('Built with Crew')) {
-              return { ...card, eyebrow: 'Stack & Cadence' };
+              nextCard = { ...nextCard, eyebrow: 'Stack & Cadence' };
+            } else if (branding && typeof card.eyebrow === 'string' && card.eyebrow.includes('Built with Crew')) {
+              nextCard = { ...nextCard, eyebrow: brandingLabel };
             }
-            if (branding && typeof card.eyebrow === 'string' && card.eyebrow.includes('Built with Crew')) {
-              return { ...card, eyebrow: brandingLabel };
+            if (nextCard.visual && nextCard.visual.type === 'executive_scorecard') {
+              nextCard = {
+                ...nextCard,
+                visual: {
+                  ...nextCard.visual,
+                  cta_label: branding ? brandingLabel : '',
+                  cta_url: branding ? maestroUrl : null,
+                },
+              };
             }
-            return card;
+            return nextCard;
           })
         : [],
     };
@@ -368,7 +378,11 @@ export function buildReport({
     fs.mkdirSync(destImages, { recursive: true });
     const files = fs.readdirSync(photosDir).filter((f) => /\.(?:jpe?g|png|webp|svg)$/i.test(f));
     for (const f of files) {
-      fs.copyFileSync(path.join(photosDir, f), path.join(destImages, f));
+      const srcFile = path.join(photosDir, f);
+      const dstFile = path.join(destImages, f);
+      if (path.resolve(srcFile) !== path.resolve(dstFile)) {
+        fs.copyFileSync(srcFile, dstFile);
+      }
     }
     const heroPhoto = files.find((f) => /hero/i.test(f)) || files[0];
     if (heroPhoto) {

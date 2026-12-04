@@ -2,7 +2,7 @@
   <img src="assets/logo-dark.png" width="200" alt="PaceMaker (Cadence Clara / Cadence Carl) — Crew Quality & Velocity Reporting Agent">
 </p>
 
-<h1 align="center">PaceMaker — Cadence Carl / Cadence Clara (`v0.3.1`)</h1>
+<h1 align="center">PaceMaker — Cadence Carl / Cadence Clara (`v0.4.0`)</h1>
 
 <p align="center">
   <em>Crew's Quality &amp; Velocity Reporting Agent: armored from 1 single git repo to multiple folders to 100+ repos across 6 review windows (<code>all-time</code>, <code>annual</code>, <code>quarterly</code>, <code>monthly</code>, <code>sprint</code>, <code>custom</code>) and 3 purpose-built output styles (<code>social</code>, <code>corporate</code>, <code>personal</code>) — across all 10 AI coding harnesses.</em>
@@ -33,9 +33,9 @@ Before scanning any repository, PaceMaker **always** confirms four decisions (ne
 
 | Style | Audience & Visual Posture | Deliverables | Privacy & Attribution |
 |---|---|---|---|
-| **`social`** | LinkedIn / X / Executive awareness · Dark editorial magazine | `index.html`, 10-chapter `wrapped.html`, hash-free `1080×1350` `exports/linkedin-slideshow.pdf`, `1200×628` `2×` DPR hero cards, ready-to-post copy | Fail-closed strict privacy, hash-free slides, **`Built with Crew · PaceMaker`** (or **`Built with Crew · PaceMaker + Maestro`** linking to `https://runmaestro.ai` when Maestro orchestration is detected; `--no-branding` opt-out) |
-| **`corporate`** | Internal KPI / QBR / Crew Ops · Light-first boardroom dashboard | `index.html`, print-ready `exports/corporate-report.pdf`, widescreen `16:9` (`1920×1080`) `exports/corporate-deck.pdf`, `exports/kpi_summary.csv`, `.pacemaker.json` pulse | QoQ/YoY deltas, Complexity & Quality Radar, Risk & Technical Debt Register (oversized files, missing CI repos); internal repo names or `--privacy strict` for external boards |
-| **`personal`** | Private Builder Retrospective · Warm craft journal | `index.html` (warm craft journal), `wrapped.html` (Window Wrapped), Obsidian/Notion-ready `personal_retrospective.md` | Chronotype & sustainability/burnout gauge, craft evolution vs. past-self, personal bests, private self-coaching tidy list; full local fidelity clearly marked *"Local Personal Copy — Switch to `--style social` Before Sharing"* |
+| **`social`** | LinkedIn / X / Executive awareness · Dark editorial magazine | `index.html`, 10-chapter `wrapped.html`, 7-slide data-visualized hash-free `1080×1350` `exports/linkedin-slideshow.pdf`, `1200×628` `2×` DPR hero cards, public-safe `linkedin_post_draft.md` (3 hooks, executive body & First Comment A via `--social-copy-out`) | Fail-closed strict privacy, hash-free slides with bespoke data visual per slide & zero internal jargon, **`Built with Crew · PaceMaker`** (or clickable **`Built with Crew · PaceMaker + Maestro · runmaestro.ai`** linking to `https://runmaestro.ai` when Maestro orchestration is detected; `--no-branding` opt-out) |
+| **`corporate`** | Internal KPI / QBR / Crew Ops · Light-first boardroom dashboard | `index.html`, print-ready `exports/corporate-report.pdf`, widescreen `16:9` (`1920×1080`) `exports/corporate-deck.pdf`, `exports/kpi_summary.csv`, `.pacemaker.json` pulse, plus optional light-editorial 7-slide `1080×1350` `exports/linkedin-slideshow.pdf` (`--include-slideshow`) & `linkedin_post_draft.md` (`--social-copy-out`) | QoQ/YoY deltas, Complexity & Quality Radar, Risk & Technical Debt Register (oversized files, missing CI repos); internal repo names or `--privacy strict` for external boards & public LinkedIn QBR sharing |
+| **`personal`** | Private Builder Retrospective & Public Craft Insights · Warm craft journal | `index.html` (warm craft journal), `wrapped.html` (Window Wrapped), Obsidian/Notion-ready `personal_retrospective.md`, plus optional 7-slide `1080×1350` individual performance & work-rhythm `exports/linkedin-slideshow.pdf` (`--include-slideshow`) & `linkedin_post_draft.md` (`--social-copy-out`) | 24-hour chronotype & peak 4h flow window, commit sizing DNA, craft evolution vs. past-self, personal bests, honest energy/sustainability pacing; `--privacy local` stamped *"Local Personal Copy"* or `--privacy strict` for public LinkedIn sharing (zero FTE claims) |
 
 ## Quick Start
 
@@ -55,7 +55,7 @@ python3 engine/analyze_velocity.py \
 # Canonical quarterly syntax: --window quarterly --quarter 2026-Q1 (shorthand --quarter Q1 --year 2026 also accepted)
 # Privacy modes: auto | strict (public-safe) | internal (corporate/team) | local (personal local-only)
 
-# Stage 2: Prior-period QoQ/YoY/SoS & 1.0x baseline inflection + 6-signal Quality Radar + .pacemaker.json + CSV/Journal
+# Stage 2: Prior-period QoQ/YoY/SoS & 1.0x baseline inflection + 6-signal Quality Radar + .pacemaker.json + Social Copy/CSV/Journal
 python3 engine/compute_metrics.py \
   --telemetry ./out/data/raw_telemetry.json \
   --manifest ./out/data/repo_manifest.json \
@@ -66,6 +66,7 @@ python3 engine/compute_metrics.py \
   --style corporate \
   --csv-out ./out/exports/kpi_summary.csv \
   --audience executive
+# For --style social, pass --social-copy-out ./out/linkedin_post_draft.md (3 hook options, scannable executive body & First Comment A methodology note; 100% public-safe)
 # For --style personal, pass --journal-out ./out/personal_retrospective.md
 
 # Stage 3: Hydrate style-matched static report suite (--style social | corporate | personal)
@@ -82,9 +83,9 @@ node engine/render_exports.mjs \
   --style corporate
 ```
 
-- Swap `--style social` (with `--privacy strict`) for dark editorial `1080×1350` `exports/linkedin-slideshow.pdf` + `1200×628` hero cards + `wrapped.html`.
-- Swap `--style corporate` (with `--privacy internal` or `--privacy strict` for external boards) for light-first `exports/corporate-report.pdf` + `16:9` (`1920×1080`) `exports/corporate-deck.pdf` + `exports/kpi_summary.csv` (from `compute_metrics.py --csv-out`).
-- Swap `--style personal` (with `--privacy local`) for warm craft journal `index.html` + `wrapped.html` + Obsidian/Notion-ready `personal_retrospective.md` (from `compute_metrics.py --journal-out`).
+- Swap `--style social` (with `--privacy strict`) for dark editorial 7-slide `1080×1350` `exports/linkedin-slideshow.pdf` (`hook_inflection` -> `takeaway_cta`) + `1200×628` hero cards + `wrapped.html` + public-safe `linkedin_post_draft.md` (from `compute_metrics.py --social-copy-out`).
+- Swap `--style corporate` (with `--privacy internal`, or `--privacy strict` for external boards / public LinkedIn) for light-first `exports/corporate-report.pdf` + `16:9` (`1920×1080`) `exports/corporate-deck.pdf` + `exports/kpi_summary.csv` (add `--include-slideshow` + `--social-copy-out` for the light-editorial 7-slide `1080×1350` corporate LinkedIn deck & post draft).
+- Swap `--style personal` (with `--privacy local` for private reflection, or `--privacy strict` for public LinkedIn sharing) for warm craft journal `index.html` + `wrapped.html` + Obsidian/Notion-ready `personal_retrospective.md` (add `--include-slideshow` + `--social-copy-out` for the 7-slide `1080×1350` personal performance, chronotype, commit-sizing DNA & energy pacing LinkedIn deck).
 
 ### 2. Install Across All 10 AI Coding Harnesses
 
@@ -107,8 +108,8 @@ node scripts/install-all.js --only=cursor-cli
 | `pacemaker-pulse` | Fast Crew Quality & Velocity Health Radar (`[PACEMAKER-PULSE]` + `.pacemaker.json` + Risk/Tech-Debt hotspots + Crew persona alerts) |
 | `pacemaker-audit` | Armored 1-to-100+ repo 4-layer git telemetry, 6 window presets, subsystem concurrency, `--all-authors`, `.neckbeard.json` reuse, Maestro detection, fail-closed privacy |
 | `pacemaker-inflection` | Adaptive `single-repo` / `few-repos` / `multi-repo-portfolio` analytics, QoQ/YoY/SoS & `1.0×` baseline or `baseline_only`, Quality Radar, Risk Register, and Personal craft/burnout metrics |
-| `pacemaker-report` | 3-style report & export builder (`social` `1080×1350` Slideshow PDF + `1200×628` cards, `corporate` report + `16:9` deck + CSV, `personal` craft journal + `personal_retrospective.md`) |
-| `pacemaker-executive` | Plain-English C-suite & boardroom framing (`social` LinkedIn/X + First Comment A CTO receipt, and `corporate` QBR packs with QoQ/YoY deltas & Risk Register) |
+| `pacemaker-report` | 3-style report & export builder (`social` 7-slide data-visualized `1080×1350` Slideshow PDF + `1200×628` cards + `linkedin_post_draft.md`, `corporate` report + `16:9` deck + CSV, `personal` craft journal + `personal_retrospective.md`) |
+| `pacemaker-executive` | Plain-English C-suite & boardroom framing (7-slide LinkedIn carousel contract, hard anti-slop & jargon bans, `--social-copy-out` post draft + First Comment A CTO receipt, and `corporate` QBR packs with QoQ/YoY deltas & Risk Register) |
 
 ## 10-Harness Compatibility Matrix
 

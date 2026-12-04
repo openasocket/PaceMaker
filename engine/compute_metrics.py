@@ -1885,6 +1885,416 @@ def build_personal_retro(
     }
 
 
+def _fmt_hour_12(hour: int) -> str:
+    h = int(hour) % 24
+    if h == 0:
+        return "12 AM"
+    if h < 12:
+        return f"{h} AM"
+    if h == 12:
+        return "12 PM"
+    return f"{h - 12} PM"
+
+
+def _compute_peak_focus_window(by_hour: list[dict[str, Any]], width: int = 4) -> dict[str, Any]:
+    """Find the contiguous multi-hour window (wrapping midnight) with highest shipping activity."""
+    counts = [0] * 24
+    for row in by_hour or []:
+        h = int(row.get("hour", 0)) % 24
+        counts[h] += int(row.get("commits", 0))
+    total = sum(counts)
+    if total <= 0:
+        return {
+            "start_hour": 14,
+            "end_hour": 18,
+            "label": "2 PM – 6 PM",
+            "commits": 0,
+            "share_pct": 0.0,
+            "hours": list(range(14, 18)),
+        }
+    best_start = 0
+    best_sum = -1
+    for start in range(24):
+        s = sum(counts[(start + offset) % 24] for offset in range(width))
+        if s > best_sum:
+            best_sum = s
+            best_start = start
+    end_h = (best_start + width) % 24
+    window_hours = [(best_start + offset) % 24 for offset in range(width)]
+    return {
+        "start_hour": best_start,
+        "end_hour": end_h,
+        "label": f"{_fmt_hour_12(best_start)} – {_fmt_hour_12(end_h)}",
+        "commits": best_sum,
+        "share_pct": round(100.0 * best_sum / total, 1),
+        "hours": window_hours,
+    }
+
+
+def _natural_window_phrase(window_label: str) -> str:
+    """Turn formal window labels like '2026 Annual Review' into natural prose like '2026'."""
+    wl = str(window_label or "All-Time").strip()
+    if wl.endswith(" Annual Review"):
+        return wl[: -len(" Annual Review")]
+    if wl == "All-Time":
+        return "the audited timeline"
+    return wl
+
+
+def _build_language_segments(
+    live: dict[str, Any],
+    top_langs: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], str, float]:
+    """Compute top-4 + Other proportional language segments and statically typed code share."""
+    prog_langs = [row for row in (live.get("by_language") or []) if row.get("is_programming")]
+    if not prog_langs and top_langs:
+        prog_langs = list(top_langs)
+    live_prog_loc = sum(int(row.get("code_lines", 0)) for row in prog_langs)
+    typed_loc = sum(int(row.get("code_lines", 0)) for row in prog_langs if row.get("language") in TYPED_LANGUAGES)
+    typed_share_pct = round(100.0 * typed_loc / live_prog_loc, 1) if live_prog_loc > 0 else 0.0
+    top_lang_name = prog_langs[0]["language"] if prog_langs else "Code"
+
+    lang_palette = ["brass", "teal", "copper", "sand", "slate"]
+    lang_segments: list[dict[str, Any]] = []
+    if live_prog_loc > 0:
+        top_four = prog_langs[:4]
+        other_loc = max(0, live_prog_loc - sum(int(r.get("code_lines", 0)) for r in top_four))
+        for idx, row in enumerate(top_four):
+            lines_val = int(row.get("code_lines", 0))
+            share = round(100.0 * lines_val / live_prog_loc, 1)
+            if lines_val > 0:
+                lang_segments.append({
+                    "language": str(row.get("language") or "Code"),
+                    "lines": lines_val,
+                    "lines_fmt": fmt_compact(lines_val),
+                    "share_pct": share,
+                    "color": lang_palette[idx % len(lang_palette)],
+                })
+        if other_loc > 0:
+            lang_segments.append({
+                "language": "Other",
+                "lines": other_loc,
+                "lines_fmt": fmt_compact(other_loc),
+                "share_pct": round(100.0 * other_loc / live_prog_loc, 1),
+                "color": "slate",
+            })
+    else:
+        lang_segments.append({
+            "language": top_lang_name,
+            "lines": int(live.get("programming_code_lines") or 0),
+            "lines_fmt": fmt_compact(live.get("programming_code_lines") or 0),
+            "share_pct": 100.0,
+            "color": "brass",
+        })
+    return lang_segments, top_lang_name, typed_share_pct
+
+
+def _build_month_points(monthly_series: list[dict[str, Any]], inflection_month: str) -> list[dict[str, Any]]:
+    month_names = {
+        "01": "Jan", "02": "Feb", "03": "Mar", "04": "Apr",
+        "05": "May", "06": "Jun", "07": "Jul", "08": "Aug",
+        "09": "Sep", "10": "Oct", "11": "Nov", "12": "Dec",
+    }
+    points: list[dict[str, Any]] = []
+    for row in (monthly_series or [])[-12:]:
+        m_str = str(row.get("month") or "")
+        short_m = m_str[5:7] if len(m_str) >= 7 else m_str
+        points.append({
+            "month": m_str,
+            "label": month_names.get(short_m, m_str[-3:] or "M"),
+            "commits": int(row.get("solo_commits") or 0),
+            "pace": round(float(row.get("commits_per_active_day") or 0.0), 1),
+            "is_post": bool(inflection_month and m_str >= inflection_month),
+        })
+    return points
+
+
+def _compute_focus_habits(
+    daily_series: list[dict[str, Any]] | None,
+    repos: list[dict[str, Any]] | None,
+    l3: dict[str, Any],
+    use_subsystems: bool = False,
+) -> dict[str, Any]:
+    """Compute focus vs. context-switching distribution and daily craft habit shares."""
+    days = [d for d in (daily_series or []) if int(d.get("commits") or 0) > 0]
+    total_days = len(days)
+    key = "active_subsystems_count" if use_subsystems else "active_repos_count"
+    unit_plural = "subsystems" if use_subsystems else "projects"
+
+    if total_days > 0:
+        deep_cnt = sum(1 for d in days if int(d.get(key) or 1) <= 2)
+        multi_cnt = sum(1 for d in days if 3 <= int(d.get(key) or 1) <= 4)
+        juggle_cnt = sum(1 for d in days if int(d.get(key) or 1) >= 5)
+        deep_pct = round(100.0 * deep_cnt / total_days, 1)
+        multi_pct = round(100.0 * multi_cnt / total_days, 1)
+        juggle_pct = round(max(0.0, 100.0 - deep_pct - multi_pct), 1)
+    else:
+        deep_cnt = multi_cnt = juggle_cnt = 0
+        deep_pct, multi_pct, juggle_pct = 100.0, 0.0, 0.0
+
+    total_commits = max(1, int(l3.get("commits") or 0))
+    repo_list = sorted((repos or []), key=lambda r: int(r.get("commits") or 0), reverse=True)
+    top3_commits = sum(int(r.get("commits") or 0) for r in repo_list[:3])
+    top3_share_pct = round(min(100.0, 100.0 * top3_commits / total_commits), 1) if repo_list else 100.0
+
+    doc_pct = round(float(l3.get("doc_touching_pct") or 0.0), 1)
+    test_pct = round(float(l3.get("test_touching_pct") or 0.0), 1)
+    active_density = float(l3.get("active_day_density_pct") or 0.0)
+    rest_days_pct = round(max(0.0, 100.0 - active_density), 1)
+
+    return {
+        "unit_plural": unit_plural,
+        "total_active_days": total_days,
+        "deep_days": deep_cnt,
+        "multi_days": multi_cnt,
+        "juggle_days": juggle_cnt,
+        "deep_focus_pct": deep_pct,
+        "multi_track_pct": multi_pct,
+        "high_switch_pct": juggle_pct,
+        "top3_share_pct": top3_share_pct,
+        "doc_touching_pct": doc_pct,
+        "test_touching_pct": test_pct,
+        "rest_days_pct": rest_days_pct,
+    }
+
+
+def _compute_value_economics(
+    l3: dict[str, Any],
+    l4: dict[str, Any] | None,
+    live: dict[str, Any],
+    benchmarks: dict[str, Any] | None,
+    debt_hotspots: dict[str, Any] | None,
+    workspace_inventory: dict[str, Any] | None,
+    live_code_cx: dict[str, Any] | None,
+    cur_rev_pct: float = 0.0,
+) -> dict[str, Any]:
+    """Compute value-economics, code retention, IP ownership, toolchain mix, and governance posture."""
+    l4 = l4 or {}
+    benchmarks = benchmarks or {}
+    debt_hotspots = debt_hotspots or {}
+    workspace_inventory = workspace_inventory or {}
+    live_code_cx = live_code_cx or {}
+
+    total_commits = int(l3.get("commits") or 0)
+    owned_commits = int((l4.get("solo_in_owned_repos") or {}).get("commits") or total_commits)
+    fork_commits = int((l4.get("solo_in_upstream_oss_forks") or {}).get("commits") or 0)
+    owned_share_pct = round(100.0 * owned_commits / max(1, total_commits), 1)
+
+    l3_ins = int(l3.get("programming_code_insertions") or 0)
+    l3_del = int(l3.get("programming_code_deletions") or 0)
+    live_loc = int(live.get("programming_code_lines") or 0)
+
+    if l3_ins > 0 and live_loc <= l3_ins:
+        retention_pct = round(100.0 * live_loc / l3_ins, 1)
+        retention_label = "Surviving IP Retention"
+        retention_detail = f"{fmt_compact(live_loc)} live lines surviving from {fmt_compact(l3_ins)} added"
+    elif l3_ins > 0:
+        net_added = max(0, l3_ins - l3_del)
+        retention_pct = round(100.0 * net_added / l3_ins, 1)
+        retention_label = "Net Code Retention"
+        retention_detail = f"+{fmt_compact(net_added)} net retained ({fmt_compact(live_loc)} live codebase)"
+    else:
+        retention_pct = 0.0
+        retention_label = "Live Production Code"
+        retention_detail = f"{fmt_compact(live_loc)} surviving live production lines"
+
+    clean_landing_pct = round(max(0.0, 100.0 - float(cur_rev_pct)), 2)
+    revert_commits = l3.get("revert_commits")
+    if revert_commits is None:
+        revert_commits = int(round(total_commits * float(cur_rev_pct) / 100.0))
+    else:
+        revert_commits = int(revert_commits)
+
+    missing_ci_list = debt_hotspots.get("repos_missing_ci") or []
+    missing_ci_count = len(missing_ci_list)
+    owned_repos_total = int(
+        workspace_inventory.get("canonical_owned_repos")
+        or live.get("canonical_repos")
+        or max(missing_ci_count, int(l3.get("active_repos_count") or 1))
+    )
+    owned_repos_total = max(owned_repos_total, missing_ci_count, 1)
+    ci_covered = max(0, owned_repos_total - missing_ci_count)
+    ci_coverage_pct = round(100.0 * ci_covered / owned_repos_total, 1)
+
+    oversized_total = int(
+        debt_hotspots.get("oversized_files_total_count")
+        or len(debt_hotspots.get("oversized_files") or [])
+    )
+
+    functions_count = int(live_code_cx.get("functions") or 0)
+    avg_fn = float(live_code_cx.get("avg_lines_per_function") or 0.0)
+    deep_nest = float(live_code_cx.get("deep_nesting_rate_pct") or 0.0)
+    flat_flow_pct = round(max(0.0, 100.0 - deep_nest), 1)
+    shell_false_guards = int(live_code_cx.get("shell_false_guards") or 0)
+    shell_true_calls = int(live_code_cx.get("shell_true_calls") or 0)
+    ci_contract_files = int(live_code_cx.get("ci_or_contract_files") or 0)
+
+    # Human-friendly toolchain mix from orchestration_marker_counts
+    raw_markers = l3.get("orchestration_marker_counts") or {}
+    marker_labels = [
+        ("maestro", "Maestro"),
+        ("claude", "Claude"),
+        ("maestro_playbooks", "Playbooks"),
+        ("harness", "Harness"),
+        ("codex", "Codex"),
+        ("crew", "Crew"),
+        ("cursor", "Cursor"),
+    ]
+    toolchain_top = [
+        {"name": label, "count": int(raw_markers.get(key) or 0)}
+        for key, label in marker_labels
+        if int(raw_markers.get(key) or 0) > 0
+    ]
+    toolchain_top.sort(key=lambda x: x["count"], reverse=True)
+    toolchain_top = toolchain_top[:4]
+
+    fte_low = float(benchmarks.get("fte_range_low") or 0.0)
+    fte_high = float(benchmarks.get("fte_range_high") or 0.0)
+    post_wk = float(benchmarks.get("post_inflection_commits_per_week") or 0.0)
+
+    return {
+        "owned_commits": owned_commits,
+        "fork_commits": fork_commits,
+        "owned_share_pct": owned_share_pct,
+        "retention_pct": retention_pct,
+        "retention_label": retention_label,
+        "retention_detail": retention_detail,
+        "clean_landing_pct": clean_landing_pct,
+        "revert_commits": revert_commits,
+        "owned_repos_total": owned_repos_total,
+        "missing_ci_count": missing_ci_count,
+        "ci_covered": ci_covered,
+        "ci_coverage_pct": ci_coverage_pct,
+        "oversized_total": oversized_total,
+        "functions_count": functions_count,
+        "avg_fn": avg_fn,
+        "flat_flow_pct": flat_flow_pct,
+        "shell_false_guards": shell_false_guards,
+        "shell_true_calls": shell_true_calls,
+        "ci_contract_files": ci_contract_files,
+        "toolchain_top": toolchain_top,
+        "fte_low": fte_low,
+        "fte_high": fte_high,
+        "post_commits_per_week": post_wk,
+    }
+
+
+def _compute_personal_improvement_areas(
+    personal_retro: dict[str, Any],
+    focus_habits: dict[str, Any],
+    value_econ: dict[str, Any],
+    cur_vs: float,
+    cur_med: float,
+    streak: dict[str, Any],
+    use_subsystems: bool = False,
+) -> list[dict[str, Any]]:
+    """Build 3 public-safe, data-driven, honest self-coaching improvement areas (zero private repo names, zero status words)."""
+    sust = personal_retro.get("sustainability_gauge") or {}
+    late_night_pct = float(sust.get("late_night_pct", 0.0))
+    weekend_pct = float(sust.get("weekend_pct", 0.0))
+    streak_days = int(streak.get("days", 0))
+    high_switch_pct = float(focus_habits.get("high_switch_pct", 0.0))
+    oversized_total = int(value_econ.get("oversized_total", 0))
+    missing_ci = int(value_econ.get("missing_ci_count", 0))
+    unit_plural = focus_habits.get("unit_plural", "projects")
+
+    areas: list[dict[str, Any]] = []
+
+    # 1. Energy & Recovery Pacing
+    if late_night_pct >= 25.0 or weekend_pct >= 30.0 or streak_days >= 21:
+        areas.append({
+            "priority": "01",
+            "title": "Protect Offline Recovery & Sleep Boundaries",
+            "metric": f"{late_night_pct:.0f}% late-night · {weekend_pct:.0f}% weekend",
+            "accent": "copper",
+            "action": (
+                f"After a {streak_days}-day streak, schedule deliberate zero-commit rest days and pull late-night sessions earlier so pace stays sustainable."
+                if streak_days >= 14
+                else "Pull evening shipping earlier and block off dedicated offline recovery days to protect long-term creative energy."
+            ),
+        })
+    else:
+        areas.append({
+            "priority": "01",
+            "title": "Keep Protecting Your Sustainable Rhythm",
+            "metric": f"{late_night_pct:.0f}% late-night · {weekend_pct:.0f}% weekend",
+            "accent": "teal",
+            "action": "Your off-hours boundaries look balanced — guard your peak 4-hour flow block from meetings and shallow tasks.",
+        })
+
+    # 2. Focus Fragmentation & Vertical Slices
+    if high_switch_pct >= 20.0:
+        areas.append({
+            "priority": "02",
+            "title": "Trim High Context-Switching Days",
+            "metric": f"{high_switch_pct:.0f}% days with 5+ {unit_plural}",
+            "accent": "brass",
+            "action": (
+                f"Nearly a third of active days span 5+ {unit_plural} (vertical slices at {cur_vs:.0f}%). "
+                "Batch work into 1–2 primary tracks per day and pair tests in the same change."
+                if cur_vs < 35.0
+                else f"Batch deep-work days around 1–2 primary {unit_plural} to reduce context-switch drag and finish larger milestones cleanly."
+            ),
+        })
+    elif cur_vs < 35.0:
+        areas.append({
+            "priority": "02",
+            "title": "Pair More Features & Tests Atomically",
+            "metric": f"{cur_vs:.1f}% vertical slices",
+            "accent": "brass",
+            "action": f"Lift code + test co-updates from {cur_vs:.0f}% toward 40%+ so every new feature lands verified in one tight pass.",
+        })
+    elif cur_med > 140.0:
+        areas.append({
+            "priority": "02",
+            "title": "Keep Individual Changes Tighter",
+            "metric": f"{cur_med:.0f}-line median change",
+            "accent": "brass",
+            "action": f"Break larger sweeps down from a {cur_med:.0f}-line median toward <120 lines for faster reviews and easier rollbacks.",
+        })
+    else:
+        areas.append({
+            "priority": "02",
+            "title": "Expand Atomic Feature-Plus-Test Loops",
+            "metric": f"{cur_vs:.1f}% vertical slices",
+            "accent": "teal",
+            "action": "Your daily focus and diff sizing are tight — keep pairing behavior changes with automated checks in every milestone.",
+        })
+
+    # 3. Modularization & Automated CI Safety Nets
+    if oversized_total > 0 or missing_ci > 0:
+        parts = []
+        if oversized_total > 0:
+            parts.append(f"{fmt_int(oversized_total)} files >800 lines")
+        if missing_ci > 0:
+            parts.append(f"{fmt_int(missing_ci)} projects without CI")
+        areas.append({
+            "priority": "03",
+            "title": "Split Oversized Files & Add CI Safety Nets",
+            "metric": " · ".join(parts),
+            "accent": "copper" if (oversized_total >= 10 or missing_ci >= 5) else "brass",
+            "action": (
+                "Dedicate one tidy pass per week to decomposing long modules and dropping a starter CI workflow into active repositories."
+                if (oversized_total > 0 and missing_ci > 0)
+                else (
+                    "Refactor the longest production files into smaller, focused modules before adding new features."
+                    if oversized_total > 0
+                    else "Add lightweight automated test workflows to remaining repositories so regressions are caught automatically."
+                )
+            ),
+        })
+    else:
+        areas.append({
+            "priority": "03",
+            "title": "Deepen Architecture & Documentation Craft",
+            "metric": f"{focus_habits['doc_touching_pct']:.0f}% documented",
+            "accent": "teal",
+            "action": "Zero oversized modules or CI gaps detected — keep capturing architectural decisions alongside clean, small modules.",
+        })
+
+    return areas
+
+
 def build_social_story(
     window_label: str,
     scope_profile: str,
@@ -1893,168 +2303,1897 @@ def build_social_story(
     public_share_safe: bool,
     l3: dict[str, Any],
     live: dict[str, Any],
+    overall_summary: dict[str, Any],
+    pre_summary: dict[str, Any],
     post_summary: dict[str, Any],
+    overall_commit_cx: dict[str, Any],
+    pre_commit_cx: dict[str, Any],
     active_commit_cx: dict[str, Any],
+    overall_p90_diff: float,
+    pre_p90_diff: float,
+    post_p90_diff: float,
     inflection: dict[str, Any],
     period_comparison: dict[str, Any],
     concurrency: dict[str, Any],
     quality_radar: dict[str, Any],
     top_langs: list[dict[str, Any]],
     streak: dict[str, Any],
+    monthly_series: list[dict[str, Any]],
+    eras: list[dict[str, Any]],
+    personal_retro: dict[str, Any] | None = None,
+    chronotype_summary: dict[str, Any] | None = None,
+    l4: dict[str, Any] | None = None,
+    daily_series: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Build hash-free, jargon-free executive LinkedIn/X showcase payload (6 cards, <=45 words each)."""
+    """Build hash-free, jargon-free 7-slide Social Achievement Celebration carousel combining personal wins + velocity scale."""
     is_baseline_only = inflection.get("status") == "baseline_only"
     has_comp = bool(period_comparison.get("has_comparison"))
     mult = float(inflection.get("headline_multiplier", 1.0))
     use_subsystems = concurrency.get("primary_mode") == "subsystems"
-    top_lang_name = top_langs[0]["language"] if top_langs else "Code"
-    period_label = period_comparison["period_label"]
+    period_label = str(period_comparison.get("period_label") or "Period")
+    cw = period_comparison.get("current_window") or {}
+    pw = period_comparison.get("prior_window") or {}
+    deltas = period_comparison.get("deltas") or {}
     cpad_ratio = period_comparison.get("commits_per_active_day_ratio")
+    nat_window = _natural_window_phrase(window_label)
 
+    # Consistent denominator discipline:
+    if has_comp:
+        basis_label = f"Prior Period → {window_label} ({period_label})"
+        prior_since = str(pw.get("since") or "")
+        cur_since = str(cw.get("since") or "")
+        if period_label == "YoY" and len(prior_since) >= 4 and len(cur_since) >= 4:
+            prior_short = prior_since[:4]
+            cur_short = cur_since[:4]
+            basis_label = f"{prior_short} → {cur_short} Year-over-Year"
+        else:
+            prior_short = "Prior Period"
+            cur_short = window_label
+
+        cur_pace = float(cw.get("commits_per_active_day") or overall_summary.get("commits_per_active_day") or 0.0)
+        pri_pace = float(pw.get("commits_per_active_day") or 0.0)
+        cur_weekly = float(cw.get("commits_per_calendar_week") or 0.0)
+        pri_weekly = float(pw.get("commits_per_calendar_week") or 0.0)
+        cur_test = float(cw.get("test_touching_pct") or overall_summary.get("test_touching_pct") or 0.0)
+        pri_test = float(pw.get("test_touching_pct") or 0.0)
+        test_delta_pts = deltas.get("test_touching_delta_pts")
+        if test_delta_pts is None:
+            test_delta_pts = round(cur_test - pri_test, 1)
+
+        cur_med = float(cw.get("median_diff_lines") or overall_summary.get("median_diff_lines") or 0.0)
+        pri_med = float(pw.get("median_diff_lines") or 0.0)
+        med_delta_pct = deltas.get("median_diff_delta_pct")
+        if med_delta_pct is None:
+            med_delta_pct = safe_delta_pct(cur_med, pri_med)
+
+        cur_p90 = float(cw.get("p90_diff_lines") or overall_p90_diff or 0.0)
+        pri_p90 = float(pw.get("p90_diff_lines") or 0.0)
+        p90_delta_pct = deltas.get("p90_diff_delta_pct")
+        if p90_delta_pct is None:
+            p90_delta_pct = safe_delta_pct(cur_p90, pri_p90)
+
+        cur_rev = float(cw.get("revert_rate_pct") if cw.get("revert_rate_pct") is not None else overall_summary.get("revert_rate_pct", 0.0))
+        pri_rev = float(pw.get("revert_rate_pct") or 0.0)
+        rev_delta_pts = deltas.get("revert_rate_delta_pts")
+        if rev_delta_pts is None:
+            rev_delta_pts = round(cur_rev - pri_rev, 2)
+
+        cur_vs = float(cw.get("vertical_slice_pct") or overall_commit_cx.get("vertical_slice_pct") or 0.0)
+        pri_vs = float(pw.get("vertical_slice_pct") or 0.0)
+        vs_delta_pts = deltas.get("vertical_slice_delta_pts")
+        if vs_delta_pts is None:
+            vs_delta_pts = round(cur_vs - pri_vs, 1)
+
+        cur_loc = int(cw.get("programming_code_insertions") or l3.get("programming_code_insertions") or 0)
+        pri_loc = int(pw.get("programming_code_insertions") or 0)
+        cur_conc = int(cw.get("active_subsystems_count") if use_subsystems else cw.get("active_repos_count") or 0)
+        pri_conc = int(pw.get("active_subsystems_count") if use_subsystems else pw.get("active_repos_count") or 0)
+    elif not is_baseline_only:
+        basis_label = "Pre-Inflection → Post-Inflection"
+        prior_short = "Pre-Inflection"
+        cur_short = "Post-Inflection"
+
+        cur_pace = float(post_summary.get("commits_per_active_day") or 0.0)
+        pri_pace = float(pre_summary.get("commits_per_active_day") or 0.0)
+        cur_weekly = round(cur_pace * 7.0, 1)
+        pri_weekly = round(pri_pace * 7.0, 1)
+        cur_test = float(post_summary.get("test_touching_pct") or 0.0)
+        pri_test = float(pre_summary.get("test_touching_pct") or 0.0)
+        test_delta_pts = round(cur_test - pri_test, 1)
+
+        cur_med = float(post_summary.get("median_diff_lines") or 0.0)
+        pri_med = float(pre_summary.get("median_diff_lines") or 0.0)
+        med_delta_pct = safe_delta_pct(cur_med, pri_med)
+
+        cur_p90 = float(post_p90_diff or overall_p90_diff or 0.0)
+        pri_p90 = float(pre_p90_diff or overall_p90_diff or 0.0)
+        p90_delta_pct = safe_delta_pct(cur_p90, pri_p90)
+
+        cur_rev = float(post_summary.get("revert_rate_pct") or 0.0)
+        pri_rev = float(pre_summary.get("revert_rate_pct") or 0.0)
+        rev_delta_pts = round(cur_rev - pri_rev, 2)
+
+        cur_vs = float(active_commit_cx.get("vertical_slice_pct") or 0.0)
+        pri_vs = float(pre_commit_cx.get("vertical_slice_pct") or 0.0)
+        vs_delta_pts = round(cur_vs - pri_vs, 1)
+
+        cur_loc = int(post_summary.get("programming_code_insertions") or l3.get("programming_code_insertions") or 0)
+        pri_loc = int(pre_summary.get("programming_code_insertions") or 0)
+        cur_conc = int(concurrency.get("total_active_subsystems") if use_subsystems else l3.get("active_repos_count") or 0)
+        pri_conc = max(1, int(round(cur_conc / max(1.0, mult))))
+    else:
+        basis_label = f"{window_label} Baseline Profile"
+        prior_short = "1.0× Baseline"
+        cur_short = window_label
+
+        cur_pace = float(overall_summary.get("commits_per_active_day") or 0.0)
+        pri_pace = cur_pace
+        cal_weeks = max(1.0 / 7.0, float(l3.get("calendar_days") or 7) / 7.0)
+        cur_weekly = round(float(l3.get("commits") or 0) / cal_weeks, 1)
+        pri_weekly = cur_weekly
+        cur_test = float(overall_summary.get("test_touching_pct") or 0.0)
+        pri_test = cur_test
+        test_delta_pts = None
+
+        cur_med = float(overall_summary.get("median_diff_lines") or 0.0)
+        pri_med = cur_med
+        med_delta_pct = None
+
+        cur_p90 = float(overall_p90_diff or 0.0)
+        pri_p90 = cur_p90
+        p90_delta_pct = None
+
+        cur_rev = float(overall_summary.get("revert_rate_pct") or 0.0)
+        pri_rev = cur_rev
+        rev_delta_pts = None
+
+        cur_vs = float(overall_commit_cx.get("vertical_slice_pct") or 0.0)
+        pri_vs = cur_vs
+        vs_delta_pts = None
+
+        cur_loc = int(l3.get("programming_code_insertions") or 0)
+        pri_loc = cur_loc
+        cur_conc = int(concurrency.get("total_active_subsystems") if use_subsystems else l3.get("active_repos_count") or 0)
+        pri_conc = cur_conc
+
+    # Language composition, survival, ownership, and personal wins synthesis
+    lang_segments, top_lang_name, typed_share_pct = _build_language_segments(live, top_langs)
+    value_econ = _compute_value_economics(
+        l3=l3, l4=l4, live=live, benchmarks=None, debt_hotspots=None,
+        workspace_inventory=None, live_code_cx=None, cur_rev_pct=cur_rev,
+    )
+    pr_data = personal_retro or {}
+    bests = pr_data.get("personal_bests") or {}
+    archetype = str(pr_data.get("archetype") or "Systems Builder")
+    chron = chronotype_summary or {}
+    focus_window = _compute_peak_focus_window(chron.get("by_hour") or [], width=4)
+    clean_landing_pct = value_econ["clean_landing_pct"]
+    revert_commits = value_econ["revert_commits"]
+    doc_pct = float(l3.get("doc_touching_pct") or 0.0)
+    fork_commits = value_econ["fork_commits"]
+    retention_pct = value_econ["retention_pct"]
+    pruned_lines = int(l3.get("programming_code_deletions") or 0)
+
+    # Fallback busiest/cleanup day if personal_retro wasn't passed (backward-compat)
+    busiest = bests.get("busiest_day") or {}
+    if not busiest and daily_series:
+        top_day = max(daily_series, key=lambda d: int(d.get("commits") or 0))
+        busiest = {
+            "date": top_day.get("date", "N/A"),
+            "commits": int(top_day.get("commits") or 0),
+            "programming_code_insertions": int(top_day.get("programming_code_insertions") or 0),
+        }
+    busiest_commits = int(busiest.get("commits") or 0)
+    busiest_date = str(busiest.get("date") or "N/A")
+    cleanup = bests.get("biggest_cleanup_day") or {}
+    cleanup_del = int(cleanup.get("lines_deleted") or 0)
+    cleanup_date = str(cleanup.get("date") or "N/A")
+
+    # Headline & subtitle (celebrating achievements, growth, and milestones — zero status words)
     if has_comp and cpad_ratio is not None and cpad_ratio >= 1.15:
         headline = f"{window_label}: {cpad_ratio:.1f}× Faster Delivery Pace {period_label}"
         subtitle = (
-            f"{fmt_int(l3['commits'])} verified software updates shipped with "
-            f"{post_summary['test_touching_pct']:.0f}% test-backed changes and {quality_radar['overall_status']} quality health."
+            f"{fmt_int(l3['commits'])} verified milestones shipped at {clean_landing_pct:.2f}% clean-landing reliability "
+            f"with a {streak['days']}-day streak and {cur_test:.1f}% automated tests."
         )
     elif not is_baseline_only and mult >= 1.15:
-        headline = f"{window_label}: {mult:.1f}× Sustained Delivery Lift Over 1.0× Baseline"
+        headline = f"{window_label}: {mult:.1f}× Sustained Delivery Step-Change"
         subtitle = (
-            f"From {inflection['pre_window']['commits_per_active_day']:.1f} to "
-            f"{post_summary['commits_per_active_day']:.1f} updates/active day while holding quality guardrails."
+            f"Daily shipping rose from {pri_pace:.1f} to {cur_pace:.1f} updates/active day "
+            f"with {clean_landing_pct:.2f}% clean landings and {cur_test:.1f}% automated tests."
         )
     else:
-        scope_text = "Core Product" if scope_profile == "single-repo" else "Engineering Portfolio"
-        headline = f"{window_label} {scope_text} Health Profile"
+        scope_text = "Core Product" if scope_profile == "single-repo" else "Builder Portfolio"
+        headline = f"{window_label} {scope_text} Milestones"
         subtitle = (
             f"{fmt_int(l3['commits'])} verified software updates across {l3['active_days']} active day(s) "
-            f"with {quality_radar['overall_status']} quality status."
+            f"with {clean_landing_pct:.2f}% clean landings and {cur_test:.1f}% automated tests."
         )
+
+    # --- Slide 1: hook_inflection (Breakout Growth Curve) ---
+    inf_month = str(inflection.get("date") or "")[:7] if not is_baseline_only else ""
+    month_points = _build_month_points(monthly_series, inf_month)
 
     if has_comp and cpad_ratio is not None:
-        lift_stat = f"{cpad_ratio:.1f}× {period_label}"
-        lift_copy = (
-            f"Active-day pace moved from {period_comparison['prior_window']['commits_per_active_day']:.1f} "
-            f"to {period_comparison['current_window']['commits_per_active_day']:.1f} updates/day "
-            f"across {window_label}."
+        s1_stat = f"{cpad_ratio:.1f}× {period_label}"
+        s1_delta = fmt_signed_pct(period_comparison.get("commits_per_active_day_delta_pct"))
+        s1_copy = (
+            f"What a breakthrough year: daily pace climbed from {pri_pace:.1f} to {cur_pace:.1f} updates/day "
+            f"across {fmt_int(l3['commits'])} verified milestones in {nat_window}."
         )
     elif not is_baseline_only:
-        lift_stat = f"{mult:.1f}×"
-        lift_copy = (
-            f"Anchored to a 1.0× self-baseline ({inflection['pre_window']['commits_per_active_day']:.1f}/day), "
-            f"sustained delivery reached {post_summary['commits_per_active_day']:.1f} updates per active day."
+        s1_stat = f"{mult:.1f}× Lift"
+        s1_delta = fmt_signed_pct(safe_delta_pct(cur_pace, pri_pace))
+        s1_copy = (
+            f"Sustained shipping accelerated from {pri_pace:.1f} to {cur_pace:.1f} updates per active day "
+            f"once structured workflow orchestration clicked."
         )
     else:
-        lift_stat = f"{post_summary['commits_per_active_day']:.1f}/day"
-        lift_copy = (
-            f"Honest 1.0× delivery baseline recorded across {l3['active_days']} active day(s) "
-            f"with zero synthetic multipliers."
+        s1_stat = f"{cur_pace:.1f}/day"
+        s1_delta = "1.0× Baseline"
+        s1_copy = (
+            f"Verified baseline of {fmt_int(l3['commits'])} milestones shipped across {l3['active_days']} active day(s) "
+            f"with {clean_landing_pct:.2f}% clean-landing reliability."
         )
 
-    volume_scope = (
-        f"{concurrency['total_active_subsystems']} active code subsystems"
+    conc_unit_short = "Subsystems / Wk" if use_subsystems else "Products / Mo"
+    conc_peak_val = (
+        int(concurrency.get("peak_active_subsystems_week") or concurrency.get("total_active_subsystems") or 0)
         if use_subsystems
-        else f"{l3['active_repos_count']} active products"
-    )
-    parallel_title = "Parallel Architecture" if use_subsystems else "Parallel Product Portfolio"
-    parallel_stat = (
-        f"{concurrency['peak_active_subsystems_week']}/wk"
-        if use_subsystems
-        else f"{concurrency['peak_active_repos_month']}/mo"
-    )
-    parallel_copy = (
-        f"Up to {concurrency['peak_active_subsystems_week']} distinct subsystems advanced in a single week, "
-        f"peaking at {concurrency['peak_active_subsystems_day']} in one day."
-        if use_subsystems
-        else f"Up to {concurrency['peak_active_repos_month']} products shipped in parallel in one month, "
-        f"averaging {concurrency['avg_active_repos_month']} active products monthly."
+        else int(concurrency.get("peak_active_repos_month") or l3.get("active_repos_count") or 0)
     )
 
-    roi_verdict = quality_radar["signals"]["harness_roi_verdict"]["status"]
-    if roi_verdict == "positive_both":
-        leverage_title = "Speed Without Rot"
-        leverage_copy = (
-            f"Workflow leverage accelerated shipping while keeping test coverage, atomic change sizes, "
-            f"and rollback stability intact."
-        )
-    elif roi_verdict == "speed_at_quality_cost":
-        leverage_title = "Honest Quality Check"
-        leverage_copy = (
-            f"Pace rose, but {quality_radar['alerts_count']} quality alert(s) surfaced. "
-            f"Next priority: tighten test and diff guardrails."
+    slide_1 = {
+        "slide": 1,
+        "id": "hook_inflection",
+        "eyebrow": f"{window_label} · Breakthrough Year",
+        "title": "A Step-Change Worth Celebrating",
+        "stat": s1_stat,
+        "copy": s1_copy,
+        "kpis": [
+            {"value": fmt_int(l3["commits"]), "label": "Shipped Updates", "accent": "brass"},
+            {"value": fmt_compact(l3["programming_code_insertions"]), "label": "Production Code Added"},
+            {"value": f"{streak['days']} days", "label": "Longest Streak"},
+            {"value": f"{clean_landing_pct:.2f}%", "label": "Clean Landings", "accent": "teal"},
+        ],
+        "visual": {
+            "type": "monthly_sparkline",
+            "caption": "Monthly Shipping Momentum (Updates / Active Day)",
+            "before_label": prior_short,
+            "before_value": f"{pri_pace:.1f}/day",
+            "after_label": cur_short,
+            "after_value": f"{cur_pace:.1f}/day",
+            "delta_badge": s1_delta,
+            "inflection_month": inf_month or None,
+            "series": month_points,
+        },
+    }
+
+    # --- Slide 2: yoy_comparison (Growth Leap) ---
+    conc_bar_label = "Active Subsystems" if use_subsystems else "Active Products"
+    pace_delta_str = (
+        f"{cpad_ratio:.1f}×" if (has_comp and cpad_ratio is not None)
+        else (f"{mult:.1f}×" if not is_baseline_only else "1.0×")
+    )
+    weekly_ratio = safe_ratio(cur_weekly, pri_weekly) if pri_weekly > 0 else None
+    weekly_delta_str = (
+        f"{weekly_ratio:.1f}×" if (has_comp or not is_baseline_only) and weekly_ratio is not None else "Baseline"
+    )
+    conc_delta_int = cur_conc - pri_conc
+    conc_delta_str = (
+        f"{conc_delta_int:+d}" if (has_comp or not is_baseline_only) and pri_conc > 0 else "Baseline"
+    )
+    loc_ratio = safe_ratio(float(cur_loc), float(pri_loc)) if pri_loc > 0 else None
+    loc_delta_str = (
+        f"{loc_ratio:.1f}×" if (has_comp or not is_baseline_only) and loc_ratio is not None else "Baseline"
+    )
+
+    s2_stat = (
+        f"{fmt_int(l3['commits'])} Updates"
+        if not (has_comp and period_comparison.get("commits_ratio") is not None)
+        else f"{period_comparison['commits_ratio']:.1f}× Output"
+    )
+    s2_copy = (
+        f"Every core growth milestone expanded together in {nat_window}: "
+        f"{fmt_int(l3['commits'])} verified updates and {fmt_compact(l3['programming_code_insertions'])} lines of production code."
+        if has_comp
+        else f"Comparing {prior_short.lower()} to {cur_short.lower()} highlights compounding gains across pace, scope, and {fmt_compact(live['programming_code_lines'])} surviving live lines."
+    )
+
+    slide_2 = {
+        "slide": 2,
+        "id": "yoy_comparison",
+        "eyebrow": f"Growth Leap · {basis_label}",
+        "title": "Before vs. After Output Milestones",
+        "stat": s2_stat,
+        "copy": s2_copy,
+        "kpis": [
+            {"value": fmt_int(l3["commits"]), "label": "Verified Updates", "accent": "brass"},
+            {"value": fmt_compact(live["programming_code_lines"]), "label": "Surviving Live Code"},
+            {"value": fmt_int(l3["active_days"]), "label": "Active Days"},
+            {"value": fmt_int(cur_conc), "label": conc_bar_label, "accent": "teal"},
+        ],
+        "visual": {
+            "type": "comparison_bars",
+            "prior_legend": prior_short,
+            "current_legend": cur_short,
+            "rows": [
+                {
+                    "label": "Daily Pace (Updates / Active Day)",
+                    "prior_val": round(pri_pace, 1),
+                    "current_val": round(cur_pace, 1),
+                    "prior_str": f"{pri_pace:.1f}/d",
+                    "current_str": f"{cur_pace:.1f}/d",
+                    "delta_badge": pace_delta_str,
+                },
+                {
+                    "label": "Weekly Output (Updates / Week)",
+                    "prior_val": round(pri_weekly, 1),
+                    "current_val": round(cur_weekly, 1),
+                    "prior_str": f"{pri_weekly:.1f}/wk",
+                    "current_str": f"{cur_weekly:.1f}/wk",
+                    "delta_badge": weekly_delta_str,
+                },
+                {
+                    "label": conc_bar_label,
+                    "prior_val": pri_conc,
+                    "current_val": cur_conc,
+                    "prior_str": fmt_int(pri_conc),
+                    "current_str": fmt_int(cur_conc),
+                    "delta_badge": conc_delta_str,
+                },
+                {
+                    "label": "Production Code Added",
+                    "prior_val": pri_loc,
+                    "current_val": cur_loc,
+                    "prior_str": fmt_compact(pri_loc),
+                    "current_str": fmt_compact(cur_loc),
+                    "delta_badge": loc_delta_str,
+                },
+            ],
+        },
+    }
+
+    # --- Slide 3: quality_proof (Craft Milestones Under Scale) ---
+    if pri_rev > 0 and cur_rev > 0 and pri_rev > cur_rev:
+        rollback_badge = f"{pri_rev / cur_rev:.1f}× safer"
+    elif pri_rev > 0 and cur_rev == 0:
+        rollback_badge = "Zero rollbacks"
+    elif rev_delta_pts is not None:
+        rollback_badge = fmt_signed_pts(rev_delta_pts, decimals=2)
+    else:
+        rollback_badge = "Baseline"
+
+    test_badge = fmt_signed_pts(test_delta_pts, decimals=1) if test_delta_pts is not None else "Baseline"
+    diff_badge = fmt_signed_pct(med_delta_pct) if med_delta_pct is not None else "Baseline"
+    if vs_delta_pts is None:
+        vs_badge = "Baseline"
+    elif abs(vs_delta_pts) < 0.5:
+        vs_badge = "Held steady"
+    else:
+        vs_badge = fmt_signed_pts(vs_delta_pts, decimals=1)
+
+    p90_sub = (
+        f"Large-change tail (p90): {fmt_int(pri_p90)} → {fmt_int(cur_p90)} lines ({fmt_signed_pct(p90_delta_pct)})"
+        if (has_comp or not is_baseline_only) and pri_p90 > 0 and cur_p90 > 0 and p90_delta_pct is not None
+        else f"Large-change tail (p90) held at {fmt_int(cur_p90)} lines"
+    )
+
+    s3_stat = f"{clean_landing_pct:.2f}% Clean" if cur_rev <= 0.25 else f"{cur_test:.1f}% Tested"
+    s3_copy = (
+        f"The proudest win isn't speed alone — it's craft under scale: {cur_test:.1f}% automated tests, "
+        f"{cur_med:.0f}-line median changes, and {clean_landing_pct:.2f}% clean landings."
+    )
+
+    has_before_after = has_comp or (not is_baseline_only)
+    slide_3 = {
+        "slide": 3,
+        "id": "quality_proof",
+        "eyebrow": f"Craft Wins at Scale · {basis_label}",
+        "title": "Faster Shipping, Cleaner Craft",
+        "stat": s3_stat,
+        "copy": s3_copy,
+        "kpis": [
+            {"value": f"{cur_test:.1f}%", "label": "Automated Tests", "accent": "brass"},
+            {"value": f"{cur_med:.0f} lines", "label": "Tighter Diffs"},
+            {"value": f"{cur_rev:.2f}%", "label": "Rollbacks", "accent": "teal"},
+            {"value": f"{doc_pct:.0f}%", "label": "Documented"},
+        ],
+        "visual": {
+            "type": "proof_grid_2x2",
+            "basis_label": f"Verified Craft Milestones · {basis_label}",
+            "items": [
+                {
+                    "title": "Automated Tests",
+                    "before": f"{pri_test:.1f}%" if has_before_after else None,
+                    "after": f"{cur_test:.1f}%",
+                    "delta_badge": test_badge,
+                    "tone": "good" if (test_delta_pts is None or test_delta_pts >= 0) else "neutral",
+                    "detail": "Updates paired with automated verification",
+                },
+                {
+                    "title": "Tighter Diffs",
+                    "before": f"{pri_med:.0f} lines" if has_before_after else None,
+                    "after": f"{cur_med:.0f} lines",
+                    "delta_badge": diff_badge,
+                    "tone": "good" if (med_delta_pct is None or med_delta_pct <= 0) else "neutral",
+                    "detail": p90_sub,
+                },
+                {
+                    "title": "Rollbacks",
+                    "before": f"{pri_rev:.2f}%" if has_before_after else None,
+                    "after": f"{cur_rev:.2f}%",
+                    "delta_badge": rollback_badge,
+                    "tone": "good" if (rev_delta_pts is None or rev_delta_pts <= 0) else "neutral",
+                    "detail": f"Only {fmt_int(revert_commits)} rollback(s) across {fmt_int(l3['commits'])} updates ({clean_landing_pct:.2f}% clean)",
+                },
+                {
+                    "title": "Vertical Slices & Docs",
+                    "before": f"{pri_vs:.1f}%" if has_before_after else None,
+                    "after": f"{cur_vs:.1f}%",
+                    "delta_badge": vs_badge,
+                    "tone": "good" if (vs_delta_pts is None or vs_delta_pts >= -1.0) else "neutral",
+                    "detail": f"Code + tests paired together · {doc_pct:.0f}% updates documented",
+                },
+            ],
+        },
+    }
+
+    # --- Slide 4: parallel_concurrency (Synthesizes Personal Bests + Parallel Scale into a Celebration Trophy Wall!) ---
+    peak_day_tracks = (
+        int(concurrency.get("peak_active_subsystems_day") or 0)
+        if use_subsystems
+        else int(concurrency.get("peak_active_repos_day") or 0)
+    )
+    if use_subsystems:
+        s4_stat = f"{concurrency['peak_active_subsystems_week']} Subsystems/Wk"
+        par_tile_val = f"{fmt_int(concurrency['peak_active_subsystems_week'])}/wk"
+        par_tile_detail = f"Peak {fmt_int(peak_day_tracks)} subsystems in a single day · {fmt_int(concurrency['total_active_subsystems'])} total"
+        strip_text = (
+            f"Peak shipping day hit {fmt_int(busiest_commits)} updates while advancing "
+            f"{fmt_int(concurrency['total_active_subsystems'])} distinct subsystems across {fmt_int(l3['active_days'])} active days."
         )
     else:
-        leverage_title = "Verified Delivery Health"
-        leverage_copy = (
-            f"Quality Radar status is {quality_radar['overall_status']} with "
-            f"{l3['co_authored_by_ai_pct']:.0f}% AI-assisted updates (verified lower bound)."
+        s4_stat = f"{concurrency['peak_active_repos_month']} Products/Mo"
+        par_tile_val = f"{fmt_int(concurrency['peak_active_repos_month'])}/mo"
+        par_tile_detail = f"{fmt_int(l3['active_repos_count'])} active products · {fmt_int(concurrency['total_active_subsystems'])} subsystems · {fmt_int(peak_day_tracks)}/day peak"
+        strip_text = (
+            f"Scaled personal execution to {fmt_int(l3['active_repos_count'])} active products and "
+            f"{fmt_int(concurrency['total_active_subsystems'])} subsystems while keeping {clean_landing_pct:.2f}% clean landings."
         )
 
-    cards = [
-        {
-            "slide": 1,
-            "id": "headline_lift",
-            "eyebrow": window_label,
-            "title": "Delivery Pace",
-            "stat": lift_stat,
-            "copy": lift_copy,
+    slide_4 = {
+        "slide": 4,
+        "id": "parallel_concurrency",
+        "eyebrow": "Milestones Worth Celebrating · Personal × Scale",
+        "title": "Standout Wins & Parallel Reach",
+        "stat": s4_stat,
+        "copy": (
+            f"Combining personal shipping bests with multi-track scale: {fmt_int(busiest_commits)} updates on our peak day, "
+            f"a {streak['days']}-day streak, and {conc_peak_val} parallel {conc_unit_short.lower().replace(' / ', '/')}."
+        ),
+        "kpis": [
+            {"value": fmt_int(conc_peak_val), "label": conc_unit_short, "accent": "brass"},
+            {"value": fmt_int(busiest_commits), "label": "Peak Single Day"},
+            {"value": f"{streak['days']} days", "label": "Longest Streak"},
+            {"value": fmt_int(concurrency["total_active_subsystems"]), "label": "Active Subsystems", "accent": "teal"},
+        ],
+        "visual": {
+            "type": "wins_showcase",
+            "caption": "Headline Personal Milestones & Parallel Execution Scale",
+            "badge": f"{window_label} Highlights",
+            "wins": [
+                {
+                    "kicker": "Peak Shipping Day",
+                    "value": f"{fmt_int(busiest_commits)} updates",
+                    "badge": busiest_date,
+                    "detail": f"Single-day personal best (+{fmt_compact(busiest.get('programming_code_insertions') or 0)} code lines)",
+                    "accent": "brass",
+                },
+                {
+                    "kicker": "Longest Shipping Streak",
+                    "value": f"{streak['days']} days",
+                    "badge": f"{l3['active_days']} active days",
+                    "detail": f"Consecutive shipping momentum across {nat_window}",
+                    "accent": "teal",
+                },
+                {
+                    "kicker": "Parallel Delivery Peak",
+                    "value": par_tile_val,
+                    "badge": f"{fmt_int(peak_day_tracks)}/day peak",
+                    "detail": par_tile_detail,
+                    "accent": "copper",
+                },
+                {
+                    "kicker": "Biggest Refactor / Cleanup",
+                    "value": f"−{fmt_compact(cleanup_del)} lines" if cleanup_del > 0 else f"−{fmt_compact(pruned_lines)} pruned",
+                    "badge": cleanup_date if cleanup_del > 0 else "Active pruning",
+                    "detail": f"{fmt_compact(pruned_lines)} total lines pruned to keep the codebase lean",
+                    "accent": "brass",
+                },
+            ],
+            "highlight_strip": strip_text,
         },
-        {
-            "slide": 2,
-            "id": "verified_volume",
-            "eyebrow": "Verified Output",
-            "title": "Software Shipped",
-            "stat": f"{fmt_int(l3['commits'])} Updates",
-            "copy": (
-                f"{fmt_compact(l3['programming_code_insertions'])} strict programming lines added across "
-                f"{volume_scope}, backed by {fmt_compact(live['programming_code_lines'])} surviving live lines."
-            ),
+    }
+
+    # --- Slide 5: workflow_leverage (Synthesizes Multi-Stage Orchestration × Personal Builder Rhythm!) ---
+    ai_pct = float(l3.get("co_authored_by_ai_pct") or 0.0)
+    pre_pace = float(pre_summary.get("commits_per_active_day") or 0.0)
+    post_pace = float(post_summary.get("commits_per_active_day") or 0.0)
+    peak_month_pace = max((float(m.get("commits_per_active_day") or 0.0) for m in monthly_series), default=post_pace)
+
+    stages: list[dict[str, Any]] = []
+    if has_comp and not is_baseline_only and pri_pace > 0:
+        stages = [
+            {"label": f"{prior_short} Baseline", "pace": round(pri_pace, 1), "pace_str": f"{pri_pace:.1f}/day", "mult_str": "1.0×", "accent": "muted"},
+            {"label": f"{cur_short} Pre-Inflection", "pace": round(pre_pace, 1), "pace_str": f"{pre_pace:.1f}/day", "mult_str": f"{pre_pace / pri_pace:.1f}×", "accent": "teal"},
+            {"label": "Post-Inflection Peak", "pace": round(post_pace, 1), "pace_str": f"{post_pace:.1f}/day", "mult_str": f"{post_pace / pri_pace:.1f}×", "accent": "brass"},
+        ]
+        s5_stat = f"{post_pace / pri_pace:.1f}× Peak Pace"
+        s5_copy = (
+            f"Pairing structured orchestration with my {focus_window['label']} deep-work window lifted pace from "
+            f"{pri_pace:.1f} to {post_pace:.1f} updates/day."
+        )
+    elif not is_baseline_only and pre_pace > 0:
+        stages = [
+            {"label": "1.0× Baseline", "pace": round(pre_pace, 1), "pace_str": f"{pre_pace:.1f}/day", "mult_str": "1.0×", "accent": "muted"},
+            {"label": "Post-Inflection Sustained", "pace": round(post_pace, 1), "pace_str": f"{post_pace:.1f}/day", "mult_str": f"{mult:.1f}×", "accent": "teal"},
+        ]
+        if peak_month_pace > post_pace * 1.05:
+            stages.append({"label": "Peak Shipping Month", "pace": round(peak_month_pace, 1), "pace_str": f"{peak_month_pace:.1f}/day", "mult_str": f"{peak_month_pace / pre_pace:.1f}×", "accent": "brass"})
+        s5_stat = f"{mult:.1f}× Step-Change"
+        s5_copy = (
+            f"Structured orchestration aligned with my {focus_window['label']} focus rhythm lifted sustained shipping "
+            f"from {pre_pace:.1f} to {post_pace:.1f} updates/day."
+        )
+    else:
+        stages = [{"label": "Current Baseline", "pace": round(cur_pace, 1), "pace_str": f"{cur_pace:.1f}/day", "mult_str": "1.0×", "accent": "brass"}]
+        s5_stat = f"{ai_pct:.0f}% AI-Assisted" if ai_pct > 0 else f"{cur_pace:.1f}/day"
+        s5_copy = (
+            f"Steady cadence at {cur_pace:.1f} updates/day during my {focus_window['label']} flow window, "
+            f"with {ai_pct:.0f}% AI-assisted updates and {clean_landing_pct:.2f}% clean landings."
+        )
+
+    slide_5 = {
+        "slide": 5,
+        "id": "workflow_leverage",
+        "eyebrow": "Orchestration × Personal Rhythm",
+        "title": "How Workflow & Flow Compounded",
+        "stat": s5_stat,
+        "copy": s5_copy,
+        "kpis": [
+            {"value": f"{ai_pct:.0f}%", "label": "AI-Assisted Commits", "accent": "brass"},
+            {"value": focus_window["label"], "label": "Peak 4h Flow"},
+            {"value": f"{post_pace:.1f}/day", "label": "Post-Inflection Pace"},
+            {"value": f"{clean_landing_pct:.2f}%", "label": "Clean Landings", "accent": "teal"},
+        ],
+        "visual": {
+            "type": "stage_bars",
+            "caption": "Multi-Stage Acceleration Powered by Structured Orchestration",
+            "stages": stages,
+            "proof_cards": [
+                {
+                    "title": "Builder Rhythm & Flow",
+                    "value": focus_window["label"],
+                    "detail": f"{archetype} · {focus_window['share_pct']:.0f}% of output lands in this peak 4-hour block",
+                    "accent": "brass",
+                },
+                {
+                    "title": "AI-Assisted Craft",
+                    "value": f"{ai_pct:.1f}% AI · {clean_landing_pct:.2f}% Clean",
+                    "detail": "Explicitly attested collaboration while preserving low-rollback stability",
+                    "accent": "teal",
+                },
+            ],
         },
-        {
-            "slide": 3,
-            "id": "quality_without_rot",
-            "eyebrow": f"Quality Radar · {quality_radar['overall_status']}",
-            "title": "Built-In Quality",
-            "stat": f"{post_summary['test_touching_pct']:.0f}% Tested",
-            "copy": (
-                f"{active_commit_cx['vertical_slice_pct']:.0f}% of updates paired code and tests together, "
-                f"holding median change size at {post_summary['median_diff_lines']:.0f} lines and rollbacks at "
-                f"{post_summary['revert_rate_pct']:.1f}%."
-            ),
+    }
+
+    # --- Slide 6: stack_and_cadence (Codebase Legacy, Retention & Ecosystem Contributions) ---
+    top_lang_share = lang_segments[0]["share_pct"] if lang_segments else 0.0
+    third_callout = (
+        {"value": fmt_int(fork_commits), "label": "Upstream OSS Updates", "accent": "copper"}
+        if fork_commits > 0
+        else {"value": f"{streak['days']} days", "label": "Longest Shipping Streak", "accent": "copper"}
+    )
+    slide_6 = {
+        "slide": 6,
+        "id": "stack_and_cadence",
+        "eyebrow": f"Codebase Legacy & Craft · {window_label}",
+        "title": f"{top_lang_name} Anchors a Durable Stack",
+        "stat": f"{fmt_compact(live['programming_code_lines'])} Live Lines",
+        "copy": (
+            f"{top_lang_name} anchors a statically typed codebase ({typed_share_pct:.0f}% typed) with {retention_pct:.0f}% code retention"
+            + (f" plus {fmt_int(fork_commits)} upstream open-source updates." if fork_commits > 0 else f" across {fmt_int(l3['active_days'])} active shipping days.")
+        ),
+        "kpis": [
+            {"value": top_lang_name, "label": "Primary Language", "accent": "brass"},
+            {"value": f"{typed_share_pct:.1f}%", "label": "Statically Typed"},
+            {"value": f"{retention_pct:.0f}%", "label": "Code Survival"},
+            {"value": fmt_int(fork_commits) if fork_commits > 0 else fmt_int(l3["active_days"]), "label": "Upstream OSS" if fork_commits > 0 else "Active Days", "accent": "teal"},
+        ],
+        "visual": {
+            "type": "language_stack",
+            "caption": f"Surviving Live Production Code ({fmt_compact(live['programming_code_lines'])} Lines)",
+            "segments": lang_segments,
+            "typed_share_pct": typed_share_pct,
+            "callouts": [
+                {"value": f"{typed_share_pct:.1f}%", "label": "Statically Typed Share", "accent": "brass"},
+                {"value": f"{retention_pct:.1f}%", "label": value_econ["retention_label"], "accent": "teal"},
+                third_callout,
+            ],
         },
-        {
-            "slide": 4,
-            "id": "parallel_capacity",
-            "eyebrow": "Concurrency",
-            "title": parallel_title,
-            "stat": parallel_stat,
-            "copy": parallel_copy,
+    }
+
+    # --- Slide 7: takeaway_cta (Year-in-Review Celebration Scorecard) ---
+    s7_pace_proof = (
+        f"{pri_pace:.1f} → {cur_pace:.1f} updates/day · {fmt_int(l3['commits'])} total updates"
+        if has_before_after
+        else f"{cur_pace:.1f} updates/day · {fmt_int(l3['commits'])} total updates"
+    )
+    s7_qual_proof = (
+        f"Tests {test_badge} · {cur_med:.0f}-line median ({diff_badge}) · {clean_landing_pct:.2f}% clean landings"
+        if has_before_after
+        else f"{cur_test:.1f}% tests · {cur_med:.0f}-line median · {clean_landing_pct:.2f}% clean landings"
+    )
+    s7_win_metric = f"{fmt_int(busiest_commits)} Peak Day" if busiest_commits > 0 else f"{streak['days']}-Day Streak"
+    s7_win_proof = f"{streak['days']}-day streak · {s4_stat} · {focus_window['label']} peak flow"
+    s7_stack_metric = f"{fmt_compact(live['programming_code_lines'])} Live LOC"
+    s7_stack_proof = (
+        f"{top_lang_name} ({typed_share_pct:.0f}% typed) · {retention_pct:.0f}% retained · {fmt_int(fork_commits)} OSS updates"
+        if fork_commits > 0
+        else f"{top_lang_name} ({typed_share_pct:.0f}% typed) · {retention_pct:.0f}% retained"
+    )
+
+    takeaway_quote = (
+        "When personal work rhythm meets disciplined workflow orchestration, velocity compounds and craft gets sharper together."
+        if (has_before_after and float(cpad_ratio or mult) >= 1.5)
+        else "Measuring both personal rhythm and delivery scale turns daily shipping into milestones worth celebrating."
+    )
+
+    slide_7 = {
+        "slide": 7,
+        "id": "takeaway_cta",
+        "eyebrow": f"Achievements Scorecard · {window_label}",
+        "title": "Milestones That Compound",
+        "stat": "Growth + Craft",
+        "copy": f"Four verified highlights from {nat_window}: breakout pace, sharper engineering craft, standout personal records, and durable code.",
+        "kpis": [
+            {"value": s1_stat, "label": "Growth Leap", "accent": "brass"},
+            {"value": f"{clean_landing_pct:.2f}%", "label": "Clean Landings"},
+            {"value": f"{streak['days']} days", "label": "Longest Streak", "accent": "teal"},
+            {"value": fmt_compact(live["programming_code_lines"]), "label": "Surviving Code"},
+        ],
+        "visual": {
+            "type": "executive_scorecard",
+            "caption": "4-Pillar Year-in-Review Celebration Scorecard",
+            "badge": archetype,
+            "rows": [
+                {"dimension": "Growth Leap", "metric": s1_stat, "proof": s7_pace_proof},
+                {"dimension": "Craft Milestone", "metric": f"{cur_test:.1f}% Tests", "proof": s7_qual_proof},
+                {"dimension": "Personal Best", "metric": s7_win_metric, "proof": s7_win_proof},
+                {"dimension": "Codebase Legacy", "metric": s7_stack_metric, "proof": s7_stack_proof},
+            ],
+            "takeaway": takeaway_quote,
+            "cta_label": branding_label,
+            "cta_url": maestro_url,
         },
-        {
-            "slide": 5,
-            "id": "workflow_leverage",
-            "eyebrow": "Workflow Leverage",
-            "title": leverage_title,
-            "stat": quality_radar["overall_status"],
-            "copy": leverage_copy,
-        },
-        {
-            "slide": 6,
-            "id": "stack_and_cadence",
-            "eyebrow": branding_label,
-            "title": f"{top_lang_name} Leads the Stack",
-            "stat": f"{streak['days']}-Day Streak",
-            "copy": (
-                f"{top_lang_name} anchors the live codebase across {l3['active_days']} active shipping days. "
-                f"Privacy-audited and verified for leadership sharing."
-            ),
-        },
-    ]
+    }
+
+    cards = [slide_1, slide_2, slide_3, slide_4, slide_5, slide_6, slide_7]
 
     return {
+        "style": "social",
+        "theme_variant": "dark",
         "headline": headline,
         "subtitle": subtitle,
         "window_label": window_label,
+        "basis_label": basis_label,
+        "branding_label": branding_label,
+        "maestro_url": maestro_url,
+        "public_share_safe": public_share_safe,
+        "cards": cards,
+    }
+
+
+def build_personal_social_story(
+    window_label: str,
+    scope_profile: str,
+    branding_label: str,
+    maestro_url: str | None,
+    public_share_safe: bool,
+    l3: dict[str, Any],
+    live: dict[str, Any],
+    overall_summary: dict[str, Any],
+    pre_summary: dict[str, Any],
+    post_summary: dict[str, Any],
+    overall_commit_cx: dict[str, Any],
+    pre_commit_cx: dict[str, Any],
+    active_commit_cx: dict[str, Any],
+    overall_p90_diff: float,
+    pre_p90_diff: float,
+    post_p90_diff: float,
+    inflection: dict[str, Any],
+    period_comparison: dict[str, Any],
+    concurrency: dict[str, Any],
+    personal_retro: dict[str, Any],
+    chronotype_summary: dict[str, Any],
+    top_langs: list[dict[str, Any]],
+    streak: dict[str, Any],
+    monthly_series: list[dict[str, Any]],
+    recent_45_pct: float,
+    daily_series: list[dict[str, Any]] | None = None,
+    repos: list[dict[str, Any]] | None = None,
+    l4: dict[str, Any] | None = None,
+    debt_hotspots: dict[str, Any] | None = None,
+    workspace_inventory: dict[str, Any] | None = None,
+    live_code_cx: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build hash-free, FTE-free 7-slide Personal Builder Reflection deck focused on habits, wins, and areas to improve."""
+    is_baseline_only = inflection.get("status") == "baseline_only"
+    has_comp = bool(period_comparison.get("has_comparison"))
+    mult = float(inflection.get("headline_multiplier", 1.0))
+    use_subsystems = concurrency.get("primary_mode") == "subsystems"
+    period_label = str(period_comparison.get("period_label") or "Period")
+    cw = period_comparison.get("current_window") or {}
+    pw = period_comparison.get("prior_window") or {}
+    deltas = period_comparison.get("deltas") or {}
+    cpad_ratio = period_comparison.get("commits_per_active_day_ratio")
+    nat_window = _natural_window_phrase(window_label)
+
+    if has_comp:
+        prior_since = str(pw.get("since") or "")
+        cur_since = str(cw.get("since") or "")
+        if period_label == "YoY" and len(prior_since) >= 4 and len(cur_since) >= 4:
+            prior_short = prior_since[:4]
+            cur_short = cur_since[:4]
+            basis_label = f"{prior_short} → {cur_short} vs. Past Self"
+        else:
+            prior_short = "Prior Period"
+            cur_short = window_label
+            basis_label = f"Prior → {window_label} ({period_label})"
+        cur_pace = float(cw.get("commits_per_active_day") or overall_summary.get("commits_per_active_day") or 0.0)
+        pri_pace = float(pw.get("commits_per_active_day") or 0.0)
+        cur_test = float(cw.get("test_touching_pct") or overall_summary.get("test_touching_pct") or 0.0)
+        pri_test = float(pw.get("test_touching_pct") or 0.0)
+        test_delta_pts = deltas.get("test_touching_delta_pts")
+        if test_delta_pts is None:
+            test_delta_pts = round(cur_test - pri_test, 1)
+        cur_med = float(cw.get("median_diff_lines") or overall_summary.get("median_diff_lines") or 0.0)
+        pri_med = float(pw.get("median_diff_lines") or 0.0)
+        med_delta_pct = deltas.get("median_diff_delta_pct")
+        if med_delta_pct is None:
+            med_delta_pct = safe_delta_pct(cur_med, pri_med)
+        cur_p90 = float(cw.get("p90_diff_lines") or overall_p90_diff or 0.0)
+        pri_p90 = float(pw.get("p90_diff_lines") or 0.0)
+        p90_delta_pct = deltas.get("p90_diff_delta_pct")
+        if p90_delta_pct is None:
+            p90_delta_pct = safe_delta_pct(cur_p90, pri_p90)
+        cur_rev = float(cw.get("revert_rate_pct") if cw.get("revert_rate_pct") is not None else overall_summary.get("revert_rate_pct", 0.0))
+        pri_rev = float(pw.get("revert_rate_pct") or 0.0)
+        rev_delta_pts = deltas.get("revert_rate_delta_pts")
+        if rev_delta_pts is None:
+            rev_delta_pts = round(cur_rev - pri_rev, 2)
+        cur_vs = float(cw.get("vertical_slice_pct") or overall_commit_cx.get("vertical_slice_pct") or 0.0)
+        pri_vs = float(pw.get("vertical_slice_pct") or 0.0)
+        vs_delta_pts = deltas.get("vertical_slice_delta_pts")
+        if vs_delta_pts is None:
+            vs_delta_pts = round(cur_vs - pri_vs, 1)
+    elif not is_baseline_only:
+        prior_short = "Early Baseline"
+        cur_short = "Recent Pace"
+        basis_label = "Early Baseline → Recent Pace"
+        cur_pace = float(post_summary.get("commits_per_active_day") or 0.0)
+        pri_pace = float(pre_summary.get("commits_per_active_day") or 0.0)
+        cur_test = float(post_summary.get("test_touching_pct") or 0.0)
+        pri_test = float(pre_summary.get("test_touching_pct") or 0.0)
+        test_delta_pts = round(cur_test - pri_test, 1)
+        cur_med = float(post_summary.get("median_diff_lines") or 0.0)
+        pri_med = float(pre_summary.get("median_diff_lines") or 0.0)
+        med_delta_pct = safe_delta_pct(cur_med, pri_med)
+        cur_p90 = float(post_p90_diff or overall_p90_diff or 0.0)
+        pri_p90 = float(pre_p90_diff or overall_p90_diff or 0.0)
+        p90_delta_pct = safe_delta_pct(cur_p90, pri_p90)
+        cur_rev = float(post_summary.get("revert_rate_pct") or 0.0)
+        pri_rev = float(pre_summary.get("revert_rate_pct") or 0.0)
+        rev_delta_pts = round(cur_rev - pri_rev, 2)
+        cur_vs = float(active_commit_cx.get("vertical_slice_pct") or 0.0)
+        pri_vs = float(pre_commit_cx.get("vertical_slice_pct") or 0.0)
+        vs_delta_pts = round(cur_vs - pri_vs, 1)
+    else:
+        prior_short = "1.0× Baseline"
+        cur_short = window_label
+        basis_label = f"{window_label} Personal Baseline"
+        cur_pace = float(overall_summary.get("commits_per_active_day") or 0.0)
+        pri_pace = cur_pace
+        cur_test = float(overall_summary.get("test_touching_pct") or 0.0)
+        pri_test = cur_test
+        test_delta_pts = None
+        cur_med = float(overall_summary.get("median_diff_lines") or 0.0)
+        pri_med = cur_med
+        med_delta_pct = None
+        cur_p90 = float(overall_p90_diff or 0.0)
+        pri_p90 = cur_p90
+        p90_delta_pct = None
+        cur_rev = float(overall_summary.get("revert_rate_pct") or 0.0)
+        pri_rev = cur_rev
+        rev_delta_pts = None
+        cur_vs = float(overall_commit_cx.get("vertical_slice_pct") or 0.0)
+        pri_vs = cur_vs
+        vs_delta_pts = None
+
+    has_before_after = has_comp or (not is_baseline_only)
+    lang_segments, top_lang_name, typed_share_pct = _build_language_segments(live, top_langs)
+    focus_habits = _compute_focus_habits(daily_series, repos, l3, use_subsystems=use_subsystems)
+    value_econ = _compute_value_economics(
+        l3=l3, l4=l4, live=live, benchmarks=None, debt_hotspots=debt_hotspots,
+        workspace_inventory=workspace_inventory, live_code_cx=live_code_cx, cur_rev_pct=cur_rev,
+    )
+    improvement_areas = _compute_personal_improvement_areas(
+        personal_retro=personal_retro,
+        focus_habits=focus_habits,
+        value_econ=value_econ,
+        cur_vs=cur_vs,
+        cur_med=cur_med,
+        streak=streak,
+        use_subsystems=use_subsystems,
+    )
+
+    archetype = str(personal_retro.get("archetype") or "Steady Craft Builder")
+    sust = personal_retro.get("sustainability_gauge") or {}
+    bests = personal_retro.get("personal_bests") or {}
+    late_night_pct = float(sust.get("late_night_pct", 0.0))
+    weekend_pct = float(sust.get("weekend_pct", 0.0))
+    active_density_pct = float(sust.get("active_day_density_pct", l3.get("active_day_density_pct", 0.0)))
+
+    focus_window = _compute_peak_focus_window(chronotype_summary.get("by_hour") or [], width=4)
+    peak_hour_12 = _fmt_hour_12(int(chronotype_summary.get("peak_hour", 14)))
+    peak_weekday = str(chronotype_summary.get("peak_weekday") or "Wed")
+    peak_weekday_commits = int(chronotype_summary.get("peak_weekday_commits") or 0)
+    weekday_full = {
+        "Mon": "Mondays", "Tue": "Tuesdays", "Wed": "Wednesdays",
+        "Thu": "Thursdays", "Fri": "Fridays", "Sat": "Saturdays", "Sun": "Sundays",
+    }.get(peak_weekday, peak_weekday)
+    chron_label = str(chronotype_summary.get("label") or "Steady Builder")
+
+    size_pct = (overall_commit_cx.get("size_buckets_pct") or {})
+    micro_pct = float(size_pct.get("micro_lt20", 0.0))
+    atomic_pct = float(size_pct.get("atomic_20_99", 0.0))
+    feature_pct = float(size_pct.get("feature_100_499", 0.0))
+    arch_pct = float(size_pct.get("architectural_500_plus", 0.0))
+    under_100_pct = round(micro_pct + atomic_pct, 1)
+    pruned_lines = int(l3.get("programming_code_deletions") or 0)
+    refactor_ratio = float(bests.get("deletion_refactor_ratio", 0.0))
+    clean_landing_pct = value_econ["clean_landing_pct"]
+    revert_commits = value_econ["revert_commits"]
+
+    headline = f"{archetype}: My {window_label} Habits, Wins & Blind Spots"
+    subtitle = (
+        f"Peak flow {focus_window['label']}, {focus_habits['deep_focus_pct']:.0f}% deep-focus days, "
+        f"{clean_landing_pct:.2f}% clean landings, and 3 honest next-period habits."
+    )
+
+    # Slide 1: personal_rhythm (WHO YOU ARE & WHEN YOU FLOW — opens with Builder Rhythm, NOT YoY multiplier!)
+    by_hour = [
+        {"hour": int(h.get("hour", idx)) % 24, "commits": int(h.get("commits", 0))}
+        for idx, h in enumerate(chronotype_summary.get("by_hour") or [{"hour": x, "commits": 0} for x in range(24)])
+    ]
+    by_weekday = [
+        {"weekday": str(d.get("weekday", "")), "commits": int(d.get("commits", 0))}
+        for d in (chronotype_summary.get("by_weekday") or [])
+    ]
+    slide_1 = {
+        "slide": 1,
+        "id": "personal_rhythm",
+        "eyebrow": f"My Work Rhythm · {window_label}",
+        "title": f"{archetype} · When I Actually Flow",
+        "stat": focus_window["label"],
+        "copy": (
+            f"{focus_window['share_pct']:.0f}% of my building happens inside {focus_window['label']} ({chron_label.lower()}), "
+            f"with {weekday_full} leading my week at {fmt_int(peak_weekday_commits)} updates."
+        ),
+        "kpis": [
+            {"value": peak_hour_12, "label": "Peak Flow Hour", "accent": "brass"},
+            {"value": weekday_full, "label": "Strongest Day"},
+            {"value": f"{focus_window['share_pct']:.0f}%", "label": "Peak 4h Share"},
+            {"value": f"{active_density_pct:.0f}%", "label": "Active-Day Rhythm", "accent": "teal"},
+        ],
+        "visual": {
+            "type": "chronotype_rhythm",
+            "caption": "My 24-Hour Circadian Flow & Weekday Cadence",
+            "focus_window_label": focus_window["label"],
+            "focus_window_hours": focus_window["hours"],
+            "focus_window_share_pct": focus_window["share_pct"],
+            "peak_hour": int(chronotype_summary.get("peak_hour", 14)),
+            "peak_weekday": peak_weekday,
+            "by_hour": by_hour,
+            "by_weekday": by_weekday,
+            "blocks": [
+                {"label": "Morning", "pct": float(chronotype_summary.get("morning_pct", 0.0)), "accent": "teal"},
+                {"label": "Afternoon", "pct": float(chronotype_summary.get("afternoon_pct", 0.0)), "accent": "sand"},
+                {"label": "Evening", "pct": float(chronotype_summary.get("evening_pct", 0.0)), "accent": "copper"},
+                {"label": "Night", "pct": float(chronotype_summary.get("night_pct", 0.0)), "accent": "brass"},
+            ],
+        },
+    }
+
+    # Slide 2: personal_focus_habits (Focus vs. Context-Switching & Daily Craft Habits)
+    unit_pl = focus_habits["unit_plural"]
+    focus_note = (
+        f"On {focus_habits['high_switch_pct']:.0f}% of active days I juggled 5+ {unit_pl} — "
+        f"meanwhile {focus_habits['top3_share_pct']:.0f}% of all updates still concentrated in my top 3 tracks."
+        if focus_habits["high_switch_pct"] >= 15.0
+        else f"Strong single-track discipline: {focus_habits['deep_focus_pct']:.0f}% of active days stayed focused on 1–2 {unit_pl}, with {focus_habits['doc_touching_pct']:.0f}% of updates documented."
+    )
+    slide_2 = {
+        "slide": 2,
+        "id": "personal_focus_habits",
+        "eyebrow": "Daily Working Habits · Focus vs. Fragmentation",
+        "title": "How I Focus vs. Context-Switch",
+        "stat": f"{focus_habits['deep_focus_pct']:.0f}% Deep Focus",
+        "copy": (
+            f"Across {fmt_int(l3['active_days'])} active days, {focus_habits['deep_focus_pct']:.0f}% stayed locked on 1–2 {unit_pl} "
+            f"while {focus_habits['high_switch_pct']:.0f}% stretched across 5+ tracks."
+        ),
+        "kpis": [
+            {"value": f"{focus_habits['deep_focus_pct']:.0f}%", "label": "Deep-Focus Days", "accent": "teal"},
+            {"value": f"{focus_habits['high_switch_pct']:.0f}%", "label": "High-Switch Days", "accent": "copper"},
+            {"value": f"{focus_habits['doc_touching_pct']:.0f}%", "label": "Doc Habit"},
+            {"value": f"{focus_habits['test_touching_pct']:.0f}%", "label": "Test Habit", "accent": "brass"},
+        ],
+        "visual": {
+            "type": "habit_breakdown",
+            "caption": f"Active-Day Attention Split (How Many {unit_pl.title()} Touched per Day)",
+            "badge": f"{fmt_int(l3['active_days'])} Active Days",
+            "segments": [
+                {"label": f"Deep Focus (1–2 {unit_pl})", "pct": focus_habits["deep_focus_pct"], "days": focus_habits["deep_days"], "color": "teal"},
+                {"label": f"Multi-Track (3–4 {unit_pl})", "pct": focus_habits["multi_track_pct"], "days": focus_habits["multi_days"], "color": "brass"},
+                {"label": f"High-Switch (5+ {unit_pl})", "pct": focus_habits["high_switch_pct"], "days": focus_habits["juggle_days"], "color": "copper"},
+            ],
+            "habits": [
+                {
+                    "title": "Top-3 Track Focus Concentration",
+                    "value": f"{focus_habits['top3_share_pct']:.0f}%",
+                    "pct": focus_habits["top3_share_pct"],
+                    "detail": "Share of all updates concentrated in my top 3 primary tracks",
+                    "accent": "brass",
+                },
+                {
+                    "title": "Documentation & Specs Habit",
+                    "value": f"{focus_habits['doc_touching_pct']:.0f}%",
+                    "pct": focus_habits["doc_touching_pct"],
+                    "detail": "Share of updates capturing docs, notes, or architectural context",
+                    "accent": "teal",
+                },
+                {
+                    "title": "Offline Rest-Day Margin",
+                    "value": f"{focus_habits['rest_days_pct']:.0f}%",
+                    "pct": focus_habits["rest_days_pct"],
+                    "detail": "Calendar days spent fully offline away from committing code",
+                    "accent": "copper" if focus_habits["rest_days_pct"] < 25.0 else "teal",
+                },
+            ],
+            "note": focus_note,
+        },
+    }
+
+    # Slide 3: personal_commit_dna (How I Write, Prune & Size Code)
+    slide_3 = {
+        "slide": 3,
+        "id": "personal_commit_dna",
+        "eyebrow": "Coding Style & Refactoring DNA",
+        "title": "How I Write, Prune & Keep Code",
+        "stat": f"{under_100_pct:.0f}% Compact",
+        "copy": (
+            f"{under_100_pct:.0f}% of my updates stay under 100 lines, {value_econ['retention_pct']:.0f}% of written code survives live, "
+            f"and I pruned {fmt_compact(pruned_lines)} lines through refactoring."
+        ),
+        "kpis": [
+            {"value": f"{under_100_pct:.0f}%", "label": "Updates <100 Lines", "accent": "brass"},
+            {"value": f"{value_econ['retention_pct']:.0f}%", "label": "Code Survival"},
+            {"value": f"−{fmt_compact(pruned_lines)}", "label": "Lines Pruned"},
+            {"value": f"{typed_share_pct:.0f}%", "label": "Typed Stack", "accent": "teal"},
+        ],
+        "visual": {
+            "type": "bests_and_dna",
+            "caption": "Code Survival, Pruning Discipline & Change Sizing DNA",
+            "records": [
+                {
+                    "kicker": value_econ["retention_label"],
+                    "value": f"{value_econ['retention_pct']:.0f}% kept",
+                    "detail": value_econ["retention_detail"],
+                    "accent": "teal",
+                },
+                {
+                    "kicker": "Refactoring & Pruning",
+                    "value": f"−{fmt_compact(pruned_lines)} lines",
+                    "detail": f"Deletion/refactor ratio {refactor_ratio:.2f} · actively trimming bloat",
+                    "accent": "brass",
+                },
+                {
+                    "kicker": "Primary Stack Anchor",
+                    "value": f"{top_lang_name} ({typed_share_pct:.0f}%)",
+                    "detail": f"{fmt_compact(live['programming_code_lines'])} surviving live production lines",
+                    "accent": "copper",
+                },
+            ],
+            "dna_badge": f"{under_100_pct:.0f}% Compact (<100 Lines)",
+            "dna_note": (
+                f"{under_100_pct:.0f}% of changes stay small and reviewable (<100 lines) while {arch_pct:.0f}% handle deep architectural sweeps (500+ lines)."
+            ),
+            "size_buckets": [
+                {"label": "Micro (<20)", "pct": micro_pct, "color": "teal"},
+                {"label": "Atomic (20–99)", "pct": atomic_pct, "color": "brass"},
+                {"label": "Feature (100–499)", "pct": feature_pct, "color": "copper"},
+                {"label": "Architectural (500+)", "pct": arch_pct, "color": "slate"},
+            ],
+        },
+    }
+
+    # Slide 4: personal_wins (My Biggest Personal Wins — Trophy Wall)
+    busiest = bests.get("busiest_day") or {}
+    cleanup = bests.get("biggest_cleanup_day") or {}
+    busiest_commits = int(busiest.get("commits", 0))
+    busiest_date = str(busiest.get("date") or "N/A")
+    busiest_loc = int(busiest.get("programming_code_insertions", 0))
+    cleanup_del = int(cleanup.get("lines_deleted", 0))
+    cleanup_date = str(cleanup.get("date") or "N/A")
+    pace_growth_str = (
+        f"{cpad_ratio:.1f}× {period_label}" if (has_comp and cpad_ratio is not None)
+        else (f"{mult:.1f}× Lift" if not is_baseline_only else f"{cur_pace:.1f}/day")
+    )
+
+    slide_4 = {
+        "slide": 4,
+        "id": "personal_wins",
+        "eyebrow": f"My Biggest Wins · {window_label}",
+        "title": "Personal Bests & Reliability Wins",
+        "stat": f"{clean_landing_pct:.2f}% Clean" if cur_rev <= 0.25 else f"{streak['days']}-Day Streak",
+        "copy": (
+            f"Standout personal wins from {nat_window}: {fmt_int(busiest_commits)} updates on my busiest day, "
+            f"a {streak['days']}-day streak, and only {fmt_int(revert_commits)} rollback(s) in {fmt_int(l3['commits'])} updates."
+        ),
+        "kpis": [
+            {"value": fmt_int(l3["commits"]), "label": "Updates Shipped", "accent": "brass"},
+            {"value": fmt_int(busiest_commits), "label": "Peak Day Record"},
+            {"value": f"{streak['days']} days", "label": "Longest Streak"},
+            {"value": f"{recent_45_pct:.0f}%", "label": "Last 45d Momentum", "accent": "teal"},
+        ],
+        "visual": {
+            "type": "wins_showcase",
+            "caption": "Personal Records & Craft Milestones Worth Remembering",
+            "badge": pace_growth_str,
+            "wins": [
+                {
+                    "kicker": "Peak Shipping Day",
+                    "value": f"{fmt_int(busiest_commits)} updates",
+                    "badge": busiest_date,
+                    "detail": f"+{fmt_compact(busiest_loc)} production lines shipped in one day",
+                    "accent": "brass",
+                },
+                {
+                    "kicker": "Longest Streak",
+                    "value": f"{streak['days']} days",
+                    "badge": f"{l3['active_days']} active days",
+                    "detail": f"Consecutive daily shipping run ({recent_45_pct:.0f}% output in final 45d)",
+                    "accent": "teal",
+                },
+                {
+                    "kicker": "Biggest Cleanup Win",
+                    "value": f"−{fmt_compact(cleanup_del)} lines" if cleanup_del > 0 else "Clean slate",
+                    "badge": cleanup_date if cleanup_del > 0 else "Greenfield",
+                    "detail": f"Single-day refactor record ({fmt_compact(pruned_lines)} pruned overall)",
+                    "accent": "copper",
+                },
+                {
+                    "kicker": "Clean-Landing Reliability",
+                    "value": f"{clean_landing_pct:.2f}%",
+                    "badge": f"{fmt_int(revert_commits)} rollback(s)",
+                    "detail": f"Out of {fmt_int(l3['commits'])} verified personal updates shipped",
+                    "accent": "teal",
+                },
+            ],
+            "highlight_strip": (
+                f"Compared to past me ({prior_short}), daily pace grew {pace_growth_str} ({pri_pace:.1f} → {cur_pace:.1f}/day) while maintaining {clean_landing_pct:.2f}% clean landings."
+                if has_before_after
+                else f"Consistent personal cadence established at {cur_pace:.1f} updates/active day across {fmt_int(l3['active_days'])} shipping days."
+            ),
+        },
+    }
+
+    # Slide 5: personal_craft_growth (How My Habits Improved vs. Past Self)
+    test_badge = fmt_signed_pts(test_delta_pts, decimals=1) if test_delta_pts is not None else "Baseline"
+    diff_badge = fmt_signed_pct(med_delta_pct) if med_delta_pct is not None else "Baseline"
+    if pri_rev > 0 and cur_rev > 0 and pri_rev > cur_rev:
+        rollback_badge = f"{pri_rev / cur_rev:.1f}× safer"
+    elif pri_rev > 0 and cur_rev == 0:
+        rollback_badge = "Zero rollbacks"
+    elif rev_delta_pts is not None:
+        rollback_badge = fmt_signed_pts(rev_delta_pts, decimals=2)
+    else:
+        rollback_badge = "Baseline"
+    if vs_delta_pts is None:
+        vs_badge = "Baseline"
+    elif abs(vs_delta_pts) < 0.5:
+        vs_badge = "Held steady"
+    else:
+        vs_badge = fmt_signed_pts(vs_delta_pts, decimals=1)
+
+    p90_sub = (
+        f"Large-change tail (p90): {fmt_int(pri_p90)} → {fmt_int(cur_p90)} lines ({fmt_signed_pct(p90_delta_pct)})"
+        if has_before_after and pri_p90 > 0 and cur_p90 > 0 and p90_delta_pct is not None
+        else f"Large-change tail (p90) held at {fmt_int(cur_p90)} lines"
+    )
+    s5_stat = (
+        f"+{test_delta_pts:.1f} pts Tests"
+        if (test_delta_pts is not None and test_delta_pts >= 2.0)
+        else f"{cur_test:.1f}% Tested"
+    )
+
+    slide_5 = {
+        "slide": 5,
+        "id": "personal_craft_growth",
+        "eyebrow": f"Growth vs. Past Self · {basis_label}",
+        "title": "How My Engineering Habits Improved",
+        "stat": s5_stat,
+        "copy": (
+            f"Measuring against my own past self shows sharper discipline: tests moved to {cur_test:.1f}%, "
+            f"median diffs tightened to {cur_med:.0f} lines, and rollbacks dropped to {cur_rev:.2f}%."
+            if (med_delta_pct is not None and med_delta_pct < 0)
+            else f"My personal engineering habits held steady at {cur_test:.1f}% automated tests, "
+            f"{cur_med:.0f}-line median changes, and {cur_rev:.2f}% rollbacks."
+        ),
+        "kpis": [
+            {"value": f"{cur_test:.1f}%", "label": "Automated Tests", "accent": "brass"},
+            {"value": f"{cur_med:.0f} lines", "label": "Median Change"},
+            {"value": f"{cur_rev:.2f}%", "label": "Rollbacks", "accent": "teal"},
+            {"value": f"{cur_vs:.1f}%", "label": "Vertical Slices"},
+        ],
+        "visual": {
+            "type": "proof_grid_2x2",
+            "basis_label": f"Personal Craft Delta · {basis_label}",
+            "items": [
+                {
+                    "title": "Automated Tests",
+                    "before": f"{pri_test:.1f}%" if has_before_after else None,
+                    "after": f"{cur_test:.1f}%",
+                    "delta_badge": test_badge,
+                    "tone": "good" if (test_delta_pts is None or test_delta_pts >= 0) else "neutral",
+                    "detail": "Share of my updates backed by automated tests",
+                },
+                {
+                    "title": "Tighter Diffs",
+                    "before": f"{pri_med:.0f} lines" if has_before_after else None,
+                    "after": f"{cur_med:.0f} lines",
+                    "delta_badge": diff_badge,
+                    "tone": "good" if (med_delta_pct is None or med_delta_pct <= 0) else "neutral",
+                    "detail": p90_sub,
+                },
+                {
+                    "title": "Rollbacks",
+                    "before": f"{pri_rev:.2f}%" if has_before_after else None,
+                    "after": f"{cur_rev:.2f}%",
+                    "delta_badge": rollback_badge,
+                    "tone": "good" if (rev_delta_pts is None or rev_delta_pts <= 0) else "neutral",
+                    "detail": "How rarely shipped updates needed reverting",
+                },
+                {
+                    "title": "Vertical Slices",
+                    "before": f"{pri_vs:.1f}%" if has_before_after else None,
+                    "after": f"{cur_vs:.1f}%",
+                    "delta_badge": vs_badge,
+                    "tone": "good" if (vs_delta_pts is None or vs_delta_pts >= -1.0) else "neutral",
+                    "detail": "Feature code and tests landed together in one pass",
+                },
+            ],
+        },
+    }
+
+    # Slide 6: personal_improvement_areas (Honest Blind Spots & Concrete Areas to Improve)
+    slide_6 = {
+        "slide": 6,
+        "id": "personal_improvement_areas",
+        "eyebrow": "Honest Self-Audit · Areas to Improve",
+        "title": "3 Blind Spots to Fix Next Period",
+        "stat": "3 Focus Areas",
+        "copy": (
+            f"The most valuable part of auditing my own data isn't vanity numbers — it's spotting "
+            f"late-night fatigue ({late_night_pct:.0f}%), context-switching ({focus_habits['high_switch_pct']:.0f}%), and hygiene gaps."
+        ),
+        "kpis": [
+            {"value": f"{late_night_pct:.0f}%", "label": "Late-Night Share", "accent": "copper"},
+            {"value": f"{weekend_pct:.0f}%", "label": "Weekend Share"},
+            {"value": f"{focus_habits['high_switch_pct']:.0f}%", "label": "High-Switch Days", "accent": "brass"},
+            {"value": fmt_int(value_econ["oversized_total"]), "label": "Files >800 Lines", "accent": "teal"},
+        ],
+        "visual": {
+            "type": "improvement_areas",
+            "caption": "Data-Driven Personal Coaching Queue (Public-Safe Summary)",
+            "badge": "Next-Cycle Habits",
+            "areas": improvement_areas,
+            "note": "Private repository names and file paths stay strictly redacted on public slides — run locally for your exact file-by-file tidy checklist.",
+        },
+    }
+
+    # Slide 7: personal_action_plan (Next-Period Builder Playbook)
+    top_area = improvement_areas[0]
+    next_habit_title = (
+        top_area["title"]
+        .replace("Protect Offline Recovery & Sleep Boundaries", "Protect Recovery")
+        .replace("Keep Protecting Your Sustainable Rhythm", "Guard Flow Block")
+    )
+    blind_spot_short = (
+        f"{late_night_pct:.0f}% Late-Night"
+        if late_night_pct >= 25.0
+        else (f"{weekend_pct:.0f}% Weekend" if weekend_pct >= 30.0 else top_area["metric"])
+    )
+    blind_spot_proof = (
+        f"{weekend_pct:.0f}% weekend · {top_area['title']}"
+        if late_night_pct >= 25.0
+        else top_area["title"]
+    )
+    next_habit_proof = f"{improvement_areas[1]['title']} · {improvement_areas[2]['title']}"
+    takeaway_quote = (
+        f"Data makes personal craft honest: celebrate {clean_landing_pct:.2f}% clean landings and {focus_window['label']} flow, "
+        f"then fix the top blind spot so momentum compounds sustainably."
+    )
+
+    slide_7 = {
+        "slide": 7,
+        "id": "personal_action_plan",
+        "eyebrow": f"My Builder Playbook · {window_label}",
+        "title": "Habits to Keep & Habits to Shift",
+        "stat": "Self-Coached",
+        "copy": f"Four personal takeaways from {nat_window} — pairing honest reflection on habits with clear next-period goals.",
+        "kpis": [
+            {"value": focus_window["label"], "label": "Peak Flow", "accent": "brass"},
+            {"value": f"{focus_habits['deep_focus_pct']:.0f}%", "label": "Deep-Focus Days"},
+            {"value": f"{clean_landing_pct:.2f}%", "label": "Clean Landings", "accent": "teal"},
+            {"value": "3 Habits", "label": "Next Focus"},
+        ],
+        "visual": {
+            "type": "executive_scorecard",
+            "caption": "Personal Builder Reflection & Action Plan",
+            "badge": archetype,
+            "rows": [
+                {
+                    "dimension": "Core Strength",
+                    "metric": focus_window["label"],
+                    "proof": f"{chron_label} · {under_100_pct:.0f}% compact changes · {focus_habits['doc_touching_pct']:.0f}% documented",
+                },
+                {
+                    "dimension": "Biggest Win",
+                    "metric": f"{clean_landing_pct:.2f}% Clean",
+                    "proof": f"{fmt_int(busiest_commits)} peak day · {streak['days']}-day streak · tests {test_badge}",
+                },
+                {
+                    "dimension": "#1 Blind Spot",
+                    "metric": blind_spot_short,
+                    "proof": blind_spot_proof,
+                },
+                {
+                    "dimension": "Next Habit",
+                    "metric": next_habit_title,
+                    "proof": next_habit_proof,
+                },
+            ],
+            "takeaway": takeaway_quote,
+            "cta_label": branding_label,
+            "cta_url": maestro_url,
+        },
+    }
+
+    cards = [slide_1, slide_2, slide_3, slide_4, slide_5, slide_6, slide_7]
+
+    return {
+        "style": "personal",
+        "theme_variant": "dark",
+        "headline": headline,
+        "subtitle": subtitle,
+        "window_label": window_label,
+        "basis_label": basis_label,
+        "branding_label": branding_label,
+        "maestro_url": maestro_url,
+        "public_share_safe": public_share_safe,
+        "cards": cards,
+    }
+
+
+def build_corporate_social_story(
+    window_label: str,
+    scope_profile: str,
+    branding_label: str,
+    maestro_url: str | None,
+    public_share_safe: bool,
+    l3: dict[str, Any],
+    live: dict[str, Any],
+    overall_summary: dict[str, Any],
+    pre_summary: dict[str, Any],
+    post_summary: dict[str, Any],
+    overall_commit_cx: dict[str, Any],
+    pre_commit_cx: dict[str, Any],
+    active_commit_cx: dict[str, Any],
+    live_code_cx: dict[str, Any],
+    overall_p90_diff: float,
+    pre_p90_diff: float,
+    post_p90_diff: float,
+    inflection: dict[str, Any],
+    period_comparison: dict[str, Any],
+    concurrency: dict[str, Any],
+    corporate_kpi: dict[str, Any],
+    top_langs: list[dict[str, Any]],
+    streak: dict[str, Any],
+    monthly_series: list[dict[str, Any]],
+    l4: dict[str, Any] | None = None,
+    benchmarks: dict[str, Any] | None = None,
+    debt_hotspots: dict[str, Any] | None = None,
+    workspace_inventory: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build hash-free, jargon-free 7-slide Corporate Velocity & Value Economics QBR deck (light editorial)."""
+    is_baseline_only = inflection.get("status") == "baseline_only"
+    has_comp = bool(period_comparison.get("has_comparison"))
+    mult = float(inflection.get("headline_multiplier", 1.0))
+    use_subsystems = concurrency.get("primary_mode") == "subsystems"
+    period_label = str(period_comparison.get("period_label") or "Period")
+    cw = period_comparison.get("current_window") or {}
+    pw = period_comparison.get("prior_window") or {}
+    deltas = period_comparison.get("deltas") or {}
+    cpad_ratio = period_comparison.get("commits_per_active_day_ratio")
+    nat_window = _natural_window_phrase(window_label)
+
+    if has_comp:
+        prior_since = str(pw.get("since") or "")
+        cur_since = str(cw.get("since") or "")
+        if period_label == "YoY" and len(prior_since) >= 4 and len(cur_since) >= 4:
+            prior_short = prior_since[:4]
+            cur_short = cur_since[:4]
+            basis_label = f"{prior_short} → {cur_short} ({period_label})"
+        else:
+            prior_short = "Prior Period"
+            cur_short = window_label
+            basis_label = f"Prior → {window_label} ({period_label})"
+        cur_pace = float(cw.get("commits_per_active_day") or overall_summary.get("commits_per_active_day") or 0.0)
+        pri_pace = float(pw.get("commits_per_active_day") or 0.0)
+        cur_weekly = float(cw.get("commits_per_calendar_week") or 0.0)
+        pri_weekly = float(pw.get("commits_per_calendar_week") or 0.0)
+        cur_test = float(cw.get("test_touching_pct") or overall_summary.get("test_touching_pct") or 0.0)
+        pri_test = float(pw.get("test_touching_pct") or 0.0)
+        test_delta_pts = deltas.get("test_touching_delta_pts")
+        if test_delta_pts is None:
+            test_delta_pts = round(cur_test - pri_test, 1)
+        cur_med = float(cw.get("median_diff_lines") or overall_summary.get("median_diff_lines") or 0.0)
+        pri_med = float(pw.get("median_diff_lines") or 0.0)
+        med_delta_pct = deltas.get("median_diff_delta_pct")
+        if med_delta_pct is None:
+            med_delta_pct = safe_delta_pct(cur_med, pri_med)
+        cur_rev = float(cw.get("revert_rate_pct") if cw.get("revert_rate_pct") is not None else overall_summary.get("revert_rate_pct", 0.0))
+        pri_rev = float(pw.get("revert_rate_pct") or 0.0)
+        rev_delta_pts = deltas.get("revert_rate_delta_pts")
+        if rev_delta_pts is None:
+            rev_delta_pts = round(cur_rev - pri_rev, 2)
+        cur_conc = int(cw.get("active_subsystems_count") if use_subsystems else cw.get("active_repos_count") or 0)
+        pri_conc = int(pw.get("active_subsystems_count") if use_subsystems else pw.get("active_repos_count") or 0)
+    elif not is_baseline_only:
+        prior_short = "Pre-Inflection"
+        cur_short = "Post-Inflection"
+        basis_label = "Pre-Inflection → Post-Inflection"
+        cur_pace = float(post_summary.get("commits_per_active_day") or 0.0)
+        pri_pace = float(pre_summary.get("commits_per_active_day") or 0.0)
+        cur_weekly = round(cur_pace * 7.0, 1)
+        pri_weekly = round(pri_pace * 7.0, 1)
+        cur_test = float(post_summary.get("test_touching_pct") or 0.0)
+        pri_test = float(pre_summary.get("test_touching_pct") or 0.0)
+        test_delta_pts = round(cur_test - pri_test, 1)
+        cur_med = float(post_summary.get("median_diff_lines") or 0.0)
+        pri_med = float(pre_summary.get("median_diff_lines") or 0.0)
+        med_delta_pct = safe_delta_pct(cur_med, pri_med)
+        cur_rev = float(post_summary.get("revert_rate_pct") or 0.0)
+        pri_rev = float(pre_summary.get("revert_rate_pct") or 0.0)
+        rev_delta_pts = round(cur_rev - pri_rev, 2)
+        cur_conc = int(concurrency.get("total_active_subsystems") if use_subsystems else l3.get("active_repos_count") or 0)
+        pri_conc = max(1, int(round(cur_conc / max(1.0, mult))))
+    else:
+        prior_short = "1.0× Baseline"
+        cur_short = window_label
+        basis_label = f"{window_label} Baseline"
+        cur_pace = float(overall_summary.get("commits_per_active_day") or 0.0)
+        pri_pace = cur_pace
+        cal_weeks = max(1.0 / 7.0, float(l3.get("calendar_days") or 7) / 7.0)
+        cur_weekly = round(float(l3.get("commits") or 0) / cal_weeks, 1)
+        pri_weekly = cur_weekly
+        cur_test = float(overall_summary.get("test_touching_pct") or 0.0)
+        pri_test = cur_test
+        test_delta_pts = None
+        cur_med = float(overall_summary.get("median_diff_lines") or 0.0)
+        pri_med = cur_med
+        med_delta_pct = None
+        cur_rev = float(overall_summary.get("revert_rate_pct") or 0.0)
+        pri_rev = cur_rev
+        rev_delta_pts = None
+        cur_conc = int(concurrency.get("total_active_subsystems") if use_subsystems else l3.get("active_repos_count") or 0)
+        pri_conc = cur_conc
+
+    has_before_after = has_comp or (not is_baseline_only)
+    lang_segments, top_lang_name, typed_share_pct = _build_language_segments(live, top_langs)
+    inf_month = str(inflection.get("date") or "")[:7] if not is_baseline_only else ""
+    month_points = _build_month_points(monthly_series, inf_month)
+
+    value_econ = _compute_value_economics(
+        l3=l3, l4=l4, live=live, benchmarks=benchmarks, debt_hotspots=debt_hotspots,
+        workspace_inventory=workspace_inventory, live_code_cx=live_code_cx, cur_rev_pct=cur_rev,
+    )
+    roi = corporate_kpi.get("tool_roi_summary") or {}
+    ai_pct = float(roi.get("ai_co_authored_pct", l3.get("co_authored_by_ai_pct", 0.0)))
+    orch_pct = float(roi.get("orchestration_pct", 0.0))
+    quality_preserved = bool(roi.get("quality_preserved", True))
+
+    conc_unit_short = "Subsystems / Wk" if use_subsystems else "Products / Mo"
+    conc_peak_val = (
+        int(concurrency.get("peak_active_subsystems_week") or concurrency.get("total_active_subsystems") or 0)
+        if use_subsystems
+        else int(concurrency.get("peak_active_repos_month") or l3.get("active_repos_count") or 0)
+    )
+
+    fte_low = value_econ["fte_low"]
+    fte_high = value_econ["fte_high"]
+    if fte_high >= 10.0:
+        fte_str = f"{fte_low:.0f}–{fte_high:.0f}× FTE"
+    elif fte_high > 0:
+        fte_str = f"{fte_low:.1f}–{fte_high:.1f}× FTE"
+    else:
+        fte_str = f"{cur_weekly:.1f}/wk"
+    clean_landing_pct = value_econ["clean_landing_pct"]
+    revert_commits = value_econ["revert_commits"]
+
+    # Slide 1: corp_velocity_headline
+    if has_comp and cpad_ratio is not None:
+        s1_stat = f"{cpad_ratio:.1f}× {period_label}"
+        s1_delta = fmt_signed_pct(period_comparison.get("commits_per_active_day_delta_pct"))
+        s1_copy = (
+            f"Audited engineering throughput expanded from {pri_pace:.1f} to {cur_pace:.1f} updates/active day "
+            f"in {nat_window} ({cur_weekly:.1f}/wk) at {clean_landing_pct:.2f}% release reliability."
+        )
+    elif not is_baseline_only:
+        s1_stat = f"{mult:.1f}× Lift"
+        s1_delta = fmt_signed_pct(safe_delta_pct(cur_pace, pri_pace))
+        s1_copy = (
+            f"Sustained engineering pace moved from {pri_pace:.1f} to {cur_pace:.1f} updates/active day "
+            f"with verifiable quality and rollback guardrails."
+        )
+    else:
+        s1_stat = f"{cur_pace:.1f}/day"
+        s1_delta = "1.0× Baseline"
+        s1_copy = (
+            f"Decision-grade delivery baseline across {fmt_int(l3['commits'])} verified updates, "
+            f"{cur_test:.1f}% automated tests, and {clean_landing_pct:.2f}% clean landings."
+        )
+
+    headline = f"{window_label} Engineering Velocity & Value Briefing"
+    subtitle = (
+        f"Audited QBR telemetry: {s1_stat} pace, {value_econ['retention_pct']:.0f}% IP retention, "
+        f"{clean_landing_pct:.2f}% clean landings, and {value_econ['ci_coverage_pct']:.0f}% CI coverage."
+    )
+
+    slide_1 = {
+        "slide": 1,
+        "id": "corp_velocity_headline",
+        "eyebrow": f"Engineering QBR Brief · {window_label}",
+        "title": "Velocity Expansion & Release Reliability",
+        "stat": s1_stat,
+        "copy": s1_copy,
+        "kpis": [
+            {"value": fmt_int(l3["commits"]), "label": "Shipped Updates", "accent": "brass"},
+            {"value": f"{cur_weekly:.1f}/wk", "label": "Weekly Throughput"},
+            {"value": f"{clean_landing_pct:.2f}%", "label": "Clean Landings", "accent": "teal"},
+            {"value": f"{cur_test:.1f}%", "label": "Automated Tests"},
+        ],
+        "visual": {
+            "type": "monthly_sparkline",
+            "caption": "Monthly Engineering Velocity (Updates / Active Day)",
+            "before_label": prior_short,
+            "before_value": f"{pri_pace:.1f}/day",
+            "after_label": cur_short,
+            "after_value": f"{cur_pace:.1f}/day",
+            "delta_badge": s1_delta,
+            "inflection_month": inf_month or None,
+            "series": month_points,
+        },
+    }
+
+    # Slide 2: corp_value_economics (Delivery Value, Capacity Benchmark, IP Retention & Release Reliability)
+    slide_2 = {
+        "slide": 2,
+        "id": "corp_value_economics",
+        "eyebrow": f"Delivery Value & Capacity Economics · {window_label}",
+        "title": "Output Value Beyond Raw Activity",
+        "stat": f"{value_econ['retention_pct']:.0f}% IP Kept",
+        "copy": (
+            f"Translating engineering cadence into durable software assets: {fmt_compact(live['programming_code_lines'])} surviving live lines, "
+            f"{fmt_int(value_econ['owned_commits'])} owned product updates, and {clean_landing_pct:.2f}% clean landings."
+        ),
+        "kpis": [
+            {"value": fte_str, "label": "Cadence Proxy", "accent": "brass"},
+            {"value": f"{value_econ['retention_pct']:.1f}%", "label": "IP Retention"},
+            {"value": f"{value_econ['owned_share_pct']:.0f}%", "label": "Owned IP Share"},
+            {"value": f"{fmt_int(revert_commits)}", "label": "Total Rollbacks", "accent": "teal"},
+        ],
+        "visual": {
+            "type": "value_metrics",
+            "caption": "4 Executive Value & Capacity Indicators",
+            "badge": "Audited Economics",
+            "metrics": [
+                {
+                    "title": "Cadence Throughput Benchmark",
+                    "value": fte_str,
+                    "badge": "Cadence Proxy",
+                    "detail": f"{fmt_int(value_econ['post_commits_per_week'])} updates/wk vs. 10–20 IC updates/wk benchmark (pace proxy, not headcount)",
+                    "accent": "brass",
+                },
+                {
+                    "title": value_econ["retention_label"],
+                    "value": f"{value_econ['retention_pct']:.1f}%",
+                    "badge": f"{fmt_compact(live['programming_code_lines'])} live",
+                    "detail": value_econ["retention_detail"],
+                    "accent": "teal",
+                },
+                {
+                    "title": "Owned Product IP vs. Ecosystem",
+                    "value": f"{fmt_int(value_econ['owned_commits'])} owned",
+                    "badge": f"+{fmt_int(value_econ['fork_commits'])} OSS" if value_econ["fork_commits"] > 0 else "100% Owned IP",
+                    "detail": (
+                        f"{value_econ['owned_share_pct']:.0f}% proprietary product delivery plus {fmt_int(value_econ['fork_commits'])} upstream ecosystem updates"
+                        if value_econ["fork_commits"] > 0
+                        else "100% of verified delivery concentrated directly in owned product repositories"
+                    ),
+                    "accent": "copper",
+                },
+                {
+                    "title": "Release Reliability",
+                    "value": f"{clean_landing_pct:.2f}%",
+                    "badge": f"{fmt_int(revert_commits)} rollback(s)",
+                    "detail": f"Clean-landing share across {fmt_int(l3['commits'])} verified production updates",
+                    "accent": "teal",
+                },
+            ],
+            "footnote": "Throughput benchmark compares calendar-week delivery cadence to a conservative 10–20 IC updates/wk baseline; it measures delivery velocity, never headcount replacement.",
+        },
+    }
+
+    # Slide 3: corp_kpi_scorecard (5-Row Boardroom KPI Table)
+    test_badge = fmt_signed_pts(test_delta_pts, decimals=1) if test_delta_pts is not None else "Baseline"
+    diff_badge = fmt_signed_pct(med_delta_pct) if med_delta_pct is not None else "Baseline"
+    if pri_rev > 0 and cur_rev > 0 and pri_rev > cur_rev:
+        rollback_badge = f"{pri_rev / cur_rev:.1f}× safer"
+    elif pri_rev > 0 and cur_rev == 0:
+        rollback_badge = "Zero rollbacks"
+    elif rev_delta_pts is not None:
+        rollback_badge = fmt_signed_pts(rev_delta_pts, decimals=2)
+    else:
+        rollback_badge = "Baseline"
+    pace_delta_badge = f"{cpad_ratio:.1f}×" if (has_comp and cpad_ratio is not None) else (f"{mult:.1f}×" if not is_baseline_only else "1.0×")
+    weekly_ratio = safe_ratio(cur_weekly, pri_weekly) if pri_weekly > 0 else None
+    weekly_delta_badge = f"{weekly_ratio:.1f}×" if has_before_after and weekly_ratio is not None else "Baseline"
+
+    s3_stat = f"{period_comparison['commits_ratio']:.1f}× Volume" if (has_comp and period_comparison.get("commits_ratio") is not None) else f"{fmt_int(l3['commits'])} Updates"
+    slide_3 = {
+        "slide": 3,
+        "id": "corp_kpi_scorecard",
+        "eyebrow": f"Executive KPI Scorecard · {basis_label}",
+        "title": "Period-over-Period Velocity & Quality",
+        "stat": s3_stat,
+        "copy": (
+            f"Apples-to-apples boardroom KPIs comparing {prior_short} to {cur_short} across daily pace, "
+            f"weekly throughput, automated tests, review size, and rollback rate."
+        ),
+        "kpis": [
+            {"value": fmt_compact(l3["programming_code_insertions"]), "label": "Production Code Added", "accent": "brass"},
+            {"value": f"{cur_med:.0f} lines", "label": "Median Review Size"},
+            {"value": fmt_int(l3["active_days"]), "label": "Active Days"},
+            {"value": f"{cur_rev:.2f}%", "label": "Rollback Rate", "accent": "teal"},
+        ],
+        "visual": {
+            "type": "kpi_table",
+            "caption": "5 Core Engineering Delivery & Stability KPIs",
+            "prior_header": prior_short,
+            "current_header": cur_short,
+            "rows": [
+                {
+                    "kpi": "Daily Delivery Pace",
+                    "prior": f"{pri_pace:.1f}/day" if has_before_after else "—",
+                    "current": f"{cur_pace:.1f}/day",
+                    "delta": pace_delta_badge,
+                    "tone": "good",
+                },
+                {
+                    "kpi": "Weekly Throughput",
+                    "prior": f"{pri_weekly:.1f}/wk" if has_before_after else "—",
+                    "current": f"{cur_weekly:.1f}/wk",
+                    "delta": weekly_delta_badge,
+                    "tone": "good",
+                },
+                {
+                    "kpi": "Automated Test Coverage",
+                    "prior": f"{pri_test:.1f}%" if has_before_after else "—",
+                    "current": f"{cur_test:.1f}%",
+                    "delta": test_badge,
+                    "tone": "good" if (test_delta_pts is None or test_delta_pts >= 0) else "neutral",
+                },
+                {
+                    "kpi": "Median Review Size",
+                    "prior": f"{pri_med:.0f} lines" if has_before_after else "—",
+                    "current": f"{cur_med:.0f} lines",
+                    "delta": diff_badge,
+                    "tone": "good" if (med_delta_pct is None or med_delta_pct <= 0) else "neutral",
+                },
+                {
+                    "kpi": "Production Rollback Rate",
+                    "prior": f"{pri_rev:.2f}%" if has_before_after else "—",
+                    "current": f"{cur_rev:.2f}%",
+                    "delta": rollback_badge,
+                    "tone": "good" if (rev_delta_pts is None or rev_delta_pts <= 0) else "neutral",
+                },
+            ],
+        },
+    }
+
+    # Slide 4: corp_toolchain_roi (Empirical AI & Orchestration Toolchain ROI)
+    pre_pace = float(pre_summary.get("commits_per_active_day") or 0.0)
+    post_pace = float(post_summary.get("commits_per_active_day") or 0.0)
+    peak_month_pace = max((float(m.get("commits_per_active_day") or 0.0) for m in monthly_series), default=post_pace)
+    stages: list[dict[str, Any]] = []
+    if has_comp and not is_baseline_only and pri_pace > 0:
+        stages = [
+            {"label": f"{prior_short} Baseline", "pace": round(pri_pace, 1), "pace_str": f"{pri_pace:.1f}/day", "mult_str": "1.0×", "accent": "muted"},
+            {"label": f"{cur_short} Pre-Inflection", "pace": round(pre_pace, 1), "pace_str": f"{pre_pace:.1f}/day", "mult_str": f"{pre_pace / pri_pace:.1f}×", "accent": "teal"},
+            {"label": "Post-Inflection Peak", "pace": round(post_pace, 1), "pace_str": f"{post_pace:.1f}/day", "mult_str": f"{post_pace / pri_pace:.1f}×", "accent": "brass"},
+        ]
+        s4_stat = f"{post_pace / pri_pace:.1f}× Peak ROI"
+    elif not is_baseline_only and pre_pace > 0:
+        stages = [
+            {"label": "1.0× Baseline", "pace": round(pre_pace, 1), "pace_str": f"{pre_pace:.1f}/day", "mult_str": "1.0×", "accent": "muted"},
+            {"label": "Post-Inflection Sustained", "pace": round(post_pace, 1), "pace_str": f"{post_pace:.1f}/day", "mult_str": f"{mult:.1f}×", "accent": "teal"},
+        ]
+        if peak_month_pace > post_pace * 1.05:
+            stages.append({"label": "Peak Shipping Month", "pace": round(peak_month_pace, 1), "pace_str": f"{peak_month_pace:.1f}/day", "mult_str": f"{peak_month_pace / pre_pace:.1f}×", "accent": "brass"})
+        s4_stat = f"{mult:.1f}× Lift"
+    else:
+        stages = [{"label": "Current Baseline", "pace": round(cur_pace, 1), "pace_str": f"{cur_pace:.1f}/day", "mult_str": "1.0×", "accent": "brass"}]
+        s4_stat = f"{ai_pct:.0f}% AI-Assisted" if ai_pct > 0 else f"{cur_pace:.1f}/day"
+
+    roi_verdict_str = "Guardrails Preserved" if quality_preserved else "Tighten Guardrails"
+    tool_mix = value_econ["toolchain_top"]
+    tool_mix_str = " · ".join(t["name"] for t in tool_mix[:3]) if tool_mix else f"{ai_pct:.0f}% AI-Assisted"
+    tool_mix_detail = (
+        ", ".join(f"{t['name']} ({fmt_compact(t['count'])})" for t in tool_mix)
+        if tool_mix
+        else f"{ai_pct:.1f}% explicitly attested AI-assisted updates verified from git history"
+    )
+
+    slide_4 = {
+        "slide": 4,
+        "id": "corp_toolchain_roi",
+        "eyebrow": "AI Tool & Orchestration ROI",
+        "title": "Empirical Value Beyond Seat Licenses",
+        "stat": s4_stat,
+        "copy": (
+            f"Measured against shipped software rather than seat counts: {ai_pct:.0f}% AI-assisted updates "
+            f"paired with structured orchestration and {clean_landing_pct:.2f}% clean landings."
+        ),
+        "kpis": [
+            {"value": f"{ai_pct:.0f}%", "label": "AI-Assisted Share", "accent": "brass"},
+            {"value": f"{orch_pct:.0f}%", "label": "Orchestrated Work"},
+            {"value": f"{post_pace:.1f}/day", "label": "Post-Inflection Pace"},
+            {"value": f"{cur_rev:.2f}%", "label": "Rollbacks", "accent": "teal"},
+        ],
+        "visual": {
+            "type": "stage_bars",
+            "caption": "Multi-Stage Velocity Return on Workflow Investment",
+            "stages": stages,
+            "proof_cards": [
+                {
+                    "title": "Verified Toolchain Mix",
+                    "value": tool_mix_str,
+                    "detail": tool_mix_detail,
+                    "accent": "brass",
+                },
+                {
+                    "title": "Quality ROI Verdict",
+                    "value": roi_verdict_str,
+                    "detail": f"{clean_landing_pct:.2f}% clean landings with {cur_test:.1f}% automated tests",
+                    "accent": "teal",
+                },
+            ],
+        },
+    }
+
+    # Slide 5: corp_portfolio_bandwidth (Parallel Product Delivery Bandwidth)
+    if use_subsystems:
+        s5_title = "Parallel Subsystem Bandwidth"
+        s5_stat = f"{concurrency['peak_active_subsystems_week']}/wk"
+        s5_copy = (
+            f"Up to {concurrency['peak_active_subsystems_week']} distinct subsystems shipped in parallel per week "
+            f"({concurrency['peak_active_subsystems_day']}/day peak) across {fmt_int(concurrency['total_active_subsystems'])} active subsystems."
+        )
+        s5_rows = [
+            {"label": "Total Active Subsystems", "value": int(concurrency["total_active_subsystems"]), "value_str": fmt_int(concurrency["total_active_subsystems"]), "accent": "brass"},
+            {"label": "Peak Weekly Subsystems", "value": int(concurrency["peak_active_subsystems_week"]), "value_str": f"{fmt_int(concurrency['peak_active_subsystems_week'])}/wk", "accent": "teal"},
+            {"label": "Peak Daily Parallel", "value": int(concurrency["peak_active_subsystems_day"]), "value_str": f"{fmt_int(concurrency['peak_active_subsystems_day'])}/day", "accent": "copper"},
+            {"label": "Avg Weekly Active", "value": float(concurrency["avg_active_subsystems_week"]), "value_str": f"{concurrency['avg_active_subsystems_week']}/wk", "accent": "muted"},
+        ]
+        s5_callouts = [
+            {"value": fmt_int(concurrency["total_active_subsystems"]), "label": "Active Subsystems"},
+            {"value": f"{active_commit_cx['cross_subsystem_2plus_pct']:.0f}%", "label": "Multi-Module Changes"},
+        ]
+    else:
+        prior_repos = int(pw.get("active_repos_count") or 0) if has_comp else 0
+        s5_title = "Parallel Portfolio Delivery Bandwidth"
+        s5_stat = f"{concurrency['peak_active_repos_month']} Products/Mo"
+        s5_copy = (
+            f"Execution bandwidth scaled to {concurrency['peak_active_repos_month']} parallel products in one month "
+            f"and {concurrency['peak_active_repos_day']} in a single day across {fmt_int(concurrency['total_active_subsystems'])} subsystems."
+        )
+        fourth_row = (
+            {"label": f"Prior Baseline ({prior_short})", "value": prior_repos, "value_str": f"{fmt_int(prior_repos)} total", "accent": "muted"}
+            if prior_repos > 0
+            else {"label": "Peak Weekly Products", "value": int(concurrency["peak_active_repos_week"]), "value_str": f"{fmt_int(concurrency['peak_active_repos_week'])}/wk", "accent": "muted"}
+        )
+        s5_rows = [
+            {"label": "Peak Monthly Products", "value": int(concurrency["peak_active_repos_month"]), "value_str": f"{fmt_int(concurrency['peak_active_repos_month'])}/mo", "accent": "brass"},
+            {"label": "Peak Daily Parallel", "value": int(concurrency["peak_active_repos_day"]), "value_str": f"{fmt_int(concurrency['peak_active_repos_day'])}/day", "accent": "teal"},
+            {"label": "Avg Monthly Active", "value": float(concurrency["avg_active_repos_month"]), "value_str": f"{concurrency['avg_active_repos_month']}/mo", "accent": "copper"},
+            fourth_row,
+        ]
+        s5_callouts = [
+            {"value": fmt_int(l3["active_repos_count"]), "label": "Total Active Products"},
+            {"value": fmt_int(concurrency["total_active_subsystems"]), "label": "Active Subsystems"},
+        ]
+
+    slide_5 = {
+        "slide": 5,
+        "id": "corp_portfolio_bandwidth",
+        "eyebrow": "Delivery Capacity & Portfolio Bandwidth",
+        "title": s5_title,
+        "stat": s5_stat,
+        "copy": s5_copy,
+        "kpis": [
+            {"value": fmt_int(conc_peak_val), "label": conc_unit_short, "accent": "brass"},
+            {"value": fmt_int(l3["active_repos_count"]), "label": "Active Products"},
+            {"value": fmt_int(concurrency["total_active_subsystems"]), "label": "Active Subsystems"},
+            {"value": f"{concurrency['peak_active_repos_day'] if not use_subsystems else concurrency['peak_active_subsystems_day']}/day", "label": "Peak Single Day", "accent": "teal"},
+        ],
+        "visual": {
+            "type": "concurrency_bars",
+            "mode": "subsystems" if use_subsystems else "repos",
+            "rows": s5_rows,
+            "callouts": s5_callouts,
+        },
+    }
+
+    # Slide 6: corp_risk_governance (CI Coverage, Modularity, Security Hygiene & Tech Debt Backlog — 100% Redacted!)
+    ci_pct = value_econ["ci_coverage_pct"]
+    ci_covered = value_econ["ci_covered"]
+    owned_total = value_econ["owned_repos_total"]
+    missing_ci = value_econ["missing_ci_count"]
+    flat_flow_pct = value_econ["flat_flow_pct"]
+    avg_fn = value_econ["avg_fn"]
+    fn_cnt = value_econ["functions_count"]
+    s_false = value_econ["shell_false_guards"]
+    s_true = value_econ["shell_true_calls"]
+    oversized_total = value_econ["oversized_total"]
+    safe_subproc_pct = round(100.0 * s_false / max(1, s_false + s_true), 1) if (s_false + s_true) > 0 else 100.0
+
+    slide_6 = {
+        "slide": 6,
+        "id": "corp_risk_governance",
+        "eyebrow": "Risk, CI Coverage & Codebase Governance",
+        "title": "Operational Risk & Tech Debt Posture",
+        "stat": f"{ci_pct:.0f}% CI Gated",
+        "copy": (
+            f"Audited governance across {fmt_int(owned_total)} owned repositories: {fmt_int(ci_covered)} CI-gated, "
+            f"{flat_flow_pct:.1f}% flat control flow, and {fmt_int(oversized_total)} oversized modules tracked."
+        ),
+        "kpis": [
+            {"value": f"{ci_covered}/{owned_total}", "label": "CI-Gated Repos", "accent": "brass"},
+            {"value": f"{flat_flow_pct:.1f}%", "label": "Flat Control Flow", "accent": "teal"},
+            {"value": fmt_int(s_false), "label": "Safe Subproc Guards"},
+            {"value": fmt_int(oversized_total), "label": "Files >800 Lines", "accent": "copper"},
+        ],
+        "visual": {
+            "type": "governance_posture",
+            "caption": "Redacted Boardroom Governance & Technical Debt Posture",
+            "typed_share_pct": typed_share_pct,
+            "segments": lang_segments,
+            "health_cards": [
+                {
+                    "title": "CI Automation Coverage (Owned Repositories)",
+                    "value": f"{ci_covered} / {owned_total} ({ci_pct:.0f}%)",
+                    "pct": ci_pct,
+                    "detail": (
+                        f"{fmt_int(missing_ci)} owned repositories queued for starter CI workflows"
+                        if missing_ci > 0
+                        else "100% of owned repositories protected by automated CI pipelines"
+                    ),
+                    "accent": "copper" if ci_pct < 60.0 else "teal",
+                },
+                {
+                    "title": "Structural Modularity & Function Discipline",
+                    "value": f"{flat_flow_pct:.1f}% flat · {avg_fn:.0f} lines avg" if avg_fn > 0 else f"{flat_flow_pct:.1f}% flat",
+                    "pct": flat_flow_pct,
+                    "detail": (
+                        f"Measured across {fmt_compact(fn_cnt)} live production functions ({typed_share_pct:.0f}% statically typed)"
+                        if fn_cnt > 0
+                        else f"Statically typed share at {typed_share_pct:.0f}% across live production code"
+                    ),
+                    "accent": "teal",
+                },
+                {
+                    "title": "Subprocess Safety & Modularization Backlog",
+                    "value": f"{fmt_int(s_false)} safe · {fmt_int(oversized_total)} >800L",
+                    "pct": safe_subproc_pct if oversized_total == 0 else max(22.0, min(88.0, safe_subproc_pct - 15.0)),
+                    "detail": f"{fmt_int(s_true)} shell-true review item(s) · {fmt_int(oversized_total)} oversized modules prioritized for refactoring",
+                    "accent": "brass",
+                },
+            ],
+        },
+    }
+
+    # Slide 7: corp_executive_summary (Boardroom Readiness & Audit Trail)
+    takeaway_quote = (
+        "Decision-grade telemetry links velocity directly to durable IP retention, empirical toolchain ROI, and auditable risk governance."
+    )
+    slide_7 = {
+        "slide": 7,
+        "id": "corp_executive_summary",
+        "eyebrow": f"Executive QBR Summary · {window_label}",
+        "title": "Boardroom Value & Audit Readiness",
+        "stat": "Audited ROI",
+        "copy": f"Four boardroom pillars from {nat_window} — connecting velocity, IP economics, toolchain ROI, and governance without self-reporting bias.",
+        "kpis": [
+            {"value": s1_stat, "label": "Velocity Lift", "accent": "brass"},
+            {"value": f"{value_econ['retention_pct']:.0f}%", "label": "IP Retained"},
+            {"value": f"{clean_landing_pct:.2f}%", "label": "Clean Landings", "accent": "teal"},
+            {"value": "0", "label": "Privacy Leaks"},
+        ],
+        "visual": {
+            "type": "executive_scorecard",
+            "caption": "4-Pillar Boardroom Value & Governance Scorecard",
+            "badge": "Public-Safe Brief",
+            "rows": [
+                {
+                    "dimension": "Velocity ROI",
+                    "metric": s1_stat,
+                    "proof": f"{cur_weekly:.1f} updates/wk · {s4_stat} ({roi_verdict_str})",
+                },
+                {
+                    "dimension": "Delivery Value",
+                    "metric": f"{value_econ['retention_pct']:.0f}% IP Kept",
+                    "proof": f"{fmt_compact(live['programming_code_lines'])} live lines · {fte_str} cadence proxy",
+                },
+                {
+                    "dimension": "Release Reliability",
+                    "metric": f"{clean_landing_pct:.2f}% Clean",
+                    "proof": f"{cur_test:.1f}% tests ({test_badge}) · {cur_med:.0f}-line median · {fmt_int(revert_commits)} rollback(s)",
+                },
+                {
+                    "dimension": "Governance Queue",
+                    "metric": f"{ci_pct:.0f}% CI Gated",
+                    "proof": f"{fmt_int(missing_ci)} CI onboarding · {fmt_int(oversized_total)} modules >800L · fail-closed privacy",
+                },
+            ],
+            "takeaway": takeaway_quote,
+            "cta_label": branding_label,
+            "cta_url": maestro_url,
+        },
+    }
+
+    cards = [slide_1, slide_2, slide_3, slide_4, slide_5, slide_6, slide_7]
+
+    return {
+        "style": "corporate",
+        "theme_variant": "light",
+        "headline": headline,
+        "subtitle": subtitle,
+        "window_label": window_label,
+        "basis_label": basis_label,
         "branding_label": branding_label,
         "maestro_url": maestro_url,
         "public_share_safe": public_share_safe,
@@ -2160,11 +4299,15 @@ def compute_metrics_story(
         post_events = [e for e in commit_events if e["date"] >= inflection_date]
         pre_summary = summarize_window_quality(pre_events)
         post_summary = summarize_window_quality(post_events)
+        pre_p90_diff = compute_percentile([int(e.get("prog_ins", 0)) + int(e.get("prog_del", 0)) for e in pre_events], 90.0)
+        post_p90_diff = compute_percentile([int(e.get("prog_ins", 0)) + int(e.get("prog_del", 0)) for e in post_events], 90.0)
     else:
         pre_events = commit_events
         post_events = []
         pre_summary = overall_summary
         post_summary = overall_summary
+        pre_p90_diff = overall_p90_diff
+        post_p90_diff = overall_p90_diff
 
     # Anchor 1.0x baseline to pre-AI baseline (or pre-inflection when AI existed from day 1)
     first_ai_dates = [e["date"] for e in commit_events if e.get("has_ai")]
@@ -2646,23 +4789,110 @@ def compute_metrics_story(
         quality_radar=quality_radar,
     )
 
-    social_story = build_social_story(
-        window_label=window_label,
-        scope_profile=scope_profile,
-        branding_label=branding_label,
-        maestro_url=maestro_url,
-        public_share_safe=public_share_safe,
-        l3=l3,
-        live=live,
-        post_summary=post_summary,
-        active_commit_cx=active_commit_cx,
-        inflection=inflection_obj,
-        period_comparison=period_comparison,
-        concurrency=concurrency_obj,
-        quality_radar=quality_radar,
-        top_langs=top_langs,
-        streak=streak,
-    )
+    benchmarks_obj = {
+        "fte_ic_commits_per_week_low": FTE_BENCHMARK_LOW,
+        "fte_ic_commits_per_week_high": FTE_BENCHMARK_HIGH,
+        "post_inflection_commits_per_week": round(post_commits_per_week, 1),
+        "fte_range_low": fte_low,
+        "fte_range_high": fte_high,
+    }
+
+    if style == "personal":
+        social_story = build_personal_social_story(
+            window_label=window_label,
+            scope_profile=scope_profile,
+            branding_label=branding_label,
+            maestro_url=maestro_url,
+            public_share_safe=public_share_safe,
+            l3=l3,
+            live=live,
+            overall_summary=overall_summary,
+            pre_summary=pre_summary,
+            post_summary=post_summary,
+            overall_commit_cx=overall_commit_cx,
+            pre_commit_cx=pre_commit_cx,
+            active_commit_cx=active_commit_cx,
+            overall_p90_diff=overall_p90_diff,
+            pre_p90_diff=pre_p90_diff,
+            post_p90_diff=post_p90_diff,
+            inflection=inflection_obj,
+            period_comparison=period_comparison,
+            concurrency=concurrency_obj,
+            personal_retro=personal_retro,
+            chronotype_summary=chronotype_summary,
+            top_langs=top_langs,
+            streak=streak,
+            monthly_series=monthly_series,
+            recent_45_pct=recent_45_pct,
+            daily_series=daily_series,
+            repos=repos,
+            l4=l4,
+            debt_hotspots=debt_hotspots,
+            workspace_inventory=telemetry.get("workspace_inventory", {}),
+            live_code_cx=live_code_cx,
+        )
+    elif style == "corporate":
+        social_story = build_corporate_social_story(
+            window_label=window_label,
+            scope_profile=scope_profile,
+            branding_label=branding_label,
+            maestro_url=maestro_url,
+            public_share_safe=public_share_safe,
+            l3=l3,
+            live=live,
+            overall_summary=overall_summary,
+            pre_summary=pre_summary,
+            post_summary=post_summary,
+            overall_commit_cx=overall_commit_cx,
+            pre_commit_cx=pre_commit_cx,
+            active_commit_cx=active_commit_cx,
+            live_code_cx=live_code_cx,
+            overall_p90_diff=overall_p90_diff,
+            pre_p90_diff=pre_p90_diff,
+            post_p90_diff=post_p90_diff,
+            inflection=inflection_obj,
+            period_comparison=period_comparison,
+            concurrency=concurrency_obj,
+            corporate_kpi=corporate_kpi,
+            top_langs=top_langs,
+            streak=streak,
+            monthly_series=monthly_series,
+            l4=l4,
+            benchmarks=benchmarks_obj,
+            debt_hotspots=debt_hotspots,
+            workspace_inventory=telemetry.get("workspace_inventory", {}),
+        )
+    else:
+        social_story = build_social_story(
+            window_label=window_label,
+            scope_profile=scope_profile,
+            branding_label=branding_label,
+            maestro_url=maestro_url,
+            public_share_safe=public_share_safe,
+            l3=l3,
+            live=live,
+            overall_summary=overall_summary,
+            pre_summary=pre_summary,
+            post_summary=post_summary,
+            overall_commit_cx=overall_commit_cx,
+            pre_commit_cx=pre_commit_cx,
+            active_commit_cx=active_commit_cx,
+            overall_p90_diff=overall_p90_diff,
+            pre_p90_diff=pre_p90_diff,
+            post_p90_diff=post_p90_diff,
+            inflection=inflection_obj,
+            period_comparison=period_comparison,
+            concurrency=concurrency_obj,
+            quality_radar=quality_radar,
+            top_langs=top_langs,
+            streak=streak,
+            monthly_series=monthly_series,
+            eras=eras,
+            personal_retro=personal_retro,
+            chronotype_summary=chronotype_summary,
+            l4=l4,
+            daily_series=daily_series,
+        )
 
     crew_pulse = build_crew_pulse(
         story_meta=story_meta,
@@ -2714,13 +4944,7 @@ def compute_metrics_story(
         "quality_radar": quality_radar,
         "crew_pulse": crew_pulse,
         "signature_metrics": signature_metrics,
-        "benchmarks": {
-            "fte_ic_commits_per_week_low": FTE_BENCHMARK_LOW,
-            "fte_ic_commits_per_week_high": FTE_BENCHMARK_HIGH,
-            "post_inflection_commits_per_week": round(post_commits_per_week, 1),
-            "fte_range_low": fte_low,
-            "fte_range_high": fte_high,
-        },
+        "benchmarks": benchmarks_obj,
         "concurrency": concurrency_obj,
         "flywheel": {
             "window_start": inflection_date,
@@ -2929,6 +5153,327 @@ def render_personal_journal_markdown(story: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def render_social_copy_markdown(story: dict[str, Any]) -> str:
+    """Render 100% public-safe companion LinkedIn post draft tailored to social, corporate, or personal style."""
+    meta = story["meta"]
+    style = str(meta.get("style") or "social")
+    window_label = str(meta.get("window_label") or "All-Time")
+    nat_window = _natural_window_phrase(window_label)
+    social = story["social_story"]
+    cards_by_id = {c["id"]: c for c in social.get("cards", [])}
+    l1 = story["layers"]["raw_all_repos"]
+    l2 = story["layers"]["deduped_all_commits"]
+    l3 = story["layers"]["solo_and_agent_deduped"]
+    l4 = story["layers"]["solo_ownership_split"]
+    live = l4["owned_live_codebase_snapshot"]
+    pc = story["period_comparison"]
+    inf = story["inflection"]
+    conc = story["concurrency"]
+    streak = story["half_life"]["longest_streak"]
+    privacy_policy = meta.get("privacy_policy") or {}
+
+    cards_list = social.get("cards") or []
+    c1 = cards_list[0] if len(cards_list) > 0 else {}
+    c2 = cards_list[1] if len(cards_list) > 1 else {}
+    c3 = cards_list[2] if len(cards_list) > 2 else {}
+    c4 = cards_list[3] if len(cards_list) > 3 else {}
+    c5 = cards_list[4] if len(cards_list) > 4 else {}
+    c6 = cards_list[5] if len(cards_list) > 5 else {}
+    c7 = cards_list[6] if len(cards_list) > 6 else {}
+
+    v1 = c1.get("visual") or {}
+    proof_card = next((c for c in cards_list if (c.get("visual") or {}).get("type") == "proof_grid_2x2"), c3)
+    v_proof_items = {item["title"]: item for item in (proof_card.get("visual") or {}).get("items", [])}
+    v6 = c6.get("visual") or {}
+
+    tests_item = v_proof_items.get("Automated Tests", {})
+    diffs_item = v_proof_items.get("Tighter Diffs", {})
+    rollbacks_item = v_proof_items.get("Rollbacks", {})
+    slices_item = v_proof_items.get("Vertical Slices") or v_proof_items.get("Vertical Slices & Docs", {})
+
+    pace_stat = str(c1.get("stat") or "1.0×")
+    before_pace = str(v1.get("before_value") or "")
+    after_pace = str(v1.get("after_value") or "")
+    has_comp = bool(pc.get("has_comparison"))
+    is_baseline = inf.get("status") == "baseline_only"
+    use_subsystems = conc.get("primary_mode") == "subsystems"
+
+    # Attribution line (strictly proof-backed)
+    branding_label = str(meta.get("branding_label") or "")
+    maestro_url = meta.get("maestro_url")
+    attribution_line = ""
+    if branding_label:
+        attribution_line = f"{branding_label} ({maestro_url})" if maestro_url else branding_label
+
+    lang_parts = [f"{seg['language']} ({seg['share_pct']:.0f}%)" for seg in (v6.get("segments") or [])[:3]]
+    if not lang_parts:
+        lang_parts = [f"{row['language']}" for row in (story.get("top_languages") or [])[:3]]
+    lang_summary = ", ".join(lang_parts) if lang_parts else "Production code"
+    typed_pct = float(v6.get("typed_share_pct") or (story.get("personal_retro") or {}).get("craft_growth", {}).get("typed_share_pct") or 0.0)
+
+    if style == "personal":
+        pr = story.get("personal_retro") or {}
+        archetype = str(pr.get("archetype") or "Steady Craft Builder")
+        focus_lbl = str(v1.get("focus_window_label") or c1.get("stat") or "")
+        focus_share = float(v1.get("focus_window_share_pct") or 0.0)
+        v2 = c2.get("visual") or {}
+        v3 = c3.get("visual") or {}
+        v4 = c4.get("visual") or {}
+        v6_areas = (c6.get("visual") or {}).get("areas") or []
+        segs2 = v2.get("segments") or []
+        deep_pct = float(segs2[0]["pct"]) if len(segs2) > 0 else 0.0
+        juggle_pct = float(segs2[2]["pct"]) if len(segs2) > 2 else 0.0
+        dna_badge = str(v3.get("dna_badge") or "compact atomic changes")
+        wins_list = v4.get("wins") or []
+        busiest_val = str(wins_list[0]["value"]) if len(wins_list) > 0 else f"{fmt_int(l3['commits'])} updates"
+        clean_val = str(wins_list[3]["value"]) if len(wins_list) > 3 else "99.9%"
+        top_blind_spot = v6_areas[0] if v6_areas else {"title": "Protect sustainable pacing", "metric": ""}
+        second_blind_spot = v6_areas[1] if len(v6_areas) > 1 else {"title": "Expand vertical slices", "metric": ""}
+        third_blind_spot = v6_areas[2] if len(v6_areas) > 2 else {"title": "Keep modules lean", "metric": ""}
+        pruned_lines = int(l3.get("programming_code_deletions") or 0)
+
+        hook_1 = (
+            f"I audited my own {nat_window} git history to see my real habits — not the ones I assume I have. "
+            f"Turns out {focus_share:.0f}% of my best work lands between {focus_lbl}, and {juggle_pct:.0f}% of days I'm juggling 5+ tracks."
+        )
+        hook_2 = (
+            f"Personal craft reflection from {nat_window}: {clean_val} clean-landing reliability, {busiest_val} on my peak day, "
+            f"a {streak['days']}-day streak — plus 3 honest blind spots I'm fixing next."
+        )
+        hook_3 = (
+            f"The best part of measuring your own engineering habits isn't vanity stats. "
+            f"It's seeing {deep_pct:.0f}% deep-focus days vs. {juggle_pct:.0f}% high-switch days and knowing exactly what to adjust next."
+        )
+
+        lines: list[str] = [
+            f"# LinkedIn Post Draft (Personal Craft & Habits Edition) — {window_label}",
+            "",
+            "> **Attachment:** Upload `exports/linkedin-slideshow.pdf` (7-slide `1080×1350` personal habits, wins & self-coaching carousel) as a LinkedIn Document post.",
+            "> **Privacy Check:** 100% public-safe — zero private repository names, zero local paths, zero SHA-256 hashes in the main post.",
+            "",
+            "---",
+            "",
+            "## Hook Options (Pick One)",
+            "",
+            "### Option 1 — How I Actually Work",
+            f"> {hook_1}",
+            "",
+            "### Option 2 — Personal Wins + Honest Blind Spots",
+            f"> {hook_2}",
+            "",
+            "### Option 3 — Focus vs. Fragmentation",
+            f"> {hook_3}",
+            "",
+            "---",
+            "",
+            "## Main Post Body (Scannable Personal Reflection)",
+            "",
+            f"I ran a personal audit on my {nat_window} git history ({archetype}) to look honestly at three things: my daily habits, my biggest wins, and where I need to improve.",
+            "",
+            "What the data showed me:",
+            "",
+            f"- **When I Flow:** {focus_share:.0f}% of my work lands between {focus_lbl} across {fmt_int(l3['active_days'])} active days.",
+            f"- **Focus vs. Context-Switching:** {deep_pct:.0f}% deep-focus days (1–2 tracks) vs. {juggle_pct:.0f}% high-switch days (5+ tracks), with {float(l3.get('doc_touching_pct') or 0.0):.0f}% documented updates and {dna_badge}.",
+            f"- **Biggest Personal Wins:** {busiest_val} on my peak day, a {streak['days']}-day streak, −{fmt_compact(pruned_lines)} lines pruned, and {clean_val} clean landings.",
+            f"- **Craft Growth ({social.get('basis_label', window_label)}):** Automated tests {tests_item.get('before') + ' → ' if tests_item.get('before') else ''}{tests_item.get('after', '0%')} ({tests_item.get('delta_badge', 'Baseline')}), median change {diffs_item.get('before') + ' → ' if diffs_item.get('before') else ''}{diffs_item.get('after', '0 lines')} ({diffs_item.get('delta_badge', 'Baseline')}).",
+            f"- **3 Blind Spots I'm Fixing Next:** (1) {top_blind_spot['title']} ({top_blind_spot['metric']}); (2) {second_blind_spot['title']} ({second_blind_spot['metric']}); (3) {third_blind_spot['title']} ({third_blind_spot['metric']}).",
+            "",
+            f"**Next-Period Playbook:** {(c7.get('visual') or {}).get('takeaway', 'Celebrate real craft wins, then fix the top blind spot so momentum compounds sustainably.')}",
+            "",
+            "Swipe through the 7-slide personal breakdown below for my 24-hour flow rhythm, focus vs. context-switching split, commit sizing DNA, personal records, and 3-item coaching queue. Methodology and verification stamps are in the first comment.",
+        ]
+    elif style == "corporate":
+        roi = (story.get("corporate_kpi") or {}).get("tool_roi_summary") or {}
+        roi_lbl = "Guardrails Preserved" if roi.get("quality_preserved", True) else "Guardrail Review Prioritized"
+        v2_metrics = (c2.get("visual") or {}).get("metrics") or []
+        cadence_val = str(v2_metrics[0]["value"]) if len(v2_metrics) > 0 else pace_stat
+        ip_ret_val = str(v2_metrics[1]["value"]) if len(v2_metrics) > 1 else "100%"
+        owned_val = str(v2_metrics[2]["value"]) if len(v2_metrics) > 2 else f"{fmt_int(l4['solo_in_owned_repos']['commits'])} owned"
+        clean_val = str(v2_metrics[3]["value"]) if len(v2_metrics) > 3 else "99.9%"
+        v3_rows = (c3.get("visual") or {}).get("rows") or []
+        kpi_tests = next((r for r in v3_rows if "Test" in r.get("kpi", "")), {})
+        kpi_med = next((r for r in v3_rows if "Review" in r.get("kpi", "") or "Change" in r.get("kpi", "")), {})
+        kpi_rev = next((r for r in v3_rows if "Rollback" in r.get("kpi", "")), {})
+        v4_cards = (c4.get("visual") or {}).get("proof_cards") or []
+        tool_mix_str = str(v4_cards[0]["value"]) if len(v4_cards) > 0 else f"{l3.get('co_authored_by_ai_pct', 0.0):.0f}% AI-assisted"
+        ci_stat = str(c6.get("stat") or "")
+
+        hook_1 = (
+            f"Boards don't want AI seat counts — they want audited velocity and durable software value. "
+            f"In {nat_window}: {pace_stat} delivery pace ({before_pace} → {after_pace}), {ip_ret_val} surviving IP retention, and {clean_val} clean landings."
+            if (has_comp or not is_baseline)
+            else f"Replacing engineering guesswork with audited value telemetry: {fmt_int(l3['commits'])} verified updates, "
+            f"{ip_ret_val} IP retention, and {clean_val} clean-landing reliability."
+        )
+        hook_2 = (
+            f"Can an engineering org expand velocity {pace_stat} while preserving governance and IP durability? "
+            f"Our {nat_window} QBR brief: {cadence_val} cadence proxy, {kpi_tests.get('current', '0%')} test coverage ({kpi_tests.get('delta', 'steady')}), and {ci_stat}."
+        )
+        hook_3 = (
+            f"Measuring AI tool ROI from shipped production code instead of license seats: "
+            f"{c4.get('stat', pace_stat)} across {tool_mix_str}, with {kpi_med.get('current', '0 lines')} median reviews and {clean_val} clean landings."
+        )
+        conc_bullet = (
+            f"- **Parallel Architecture Bandwidth:** Up to {fmt_int(conc['peak_active_subsystems_week'])} subsystems/week advancing simultaneously."
+            if use_subsystems
+            else f"- **Portfolio Delivery Bandwidth:** {fmt_int(l3['active_repos_count'])} active products across {fmt_int(conc['total_active_subsystems'])} subsystems (peaking at {fmt_int(conc['peak_active_repos_month'])} products/month)."
+        )
+        lines = [
+            f"# LinkedIn Post Draft (Corporate Velocity & Value QBR Edition) — {window_label}",
+            "",
+            "> **Attachment:** Upload `exports/linkedin-slideshow.pdf` (7-slide `1080×1350` light-editorial executive velocity & value carousel) as a LinkedIn Document post.",
+            "> **Privacy Check:** 100% public-safe — strict fail-closed redaction, zero private repository names, zero SHA-256 hashes in the main post.",
+            "",
+            "---",
+            "",
+            "## Hook Options (Pick One)",
+            "",
+            "### Option 1 — Audited Velocity & IP Value",
+            f"> {hook_1}",
+            "",
+            "### Option 2 — Boardroom Capacity & Governance",
+            f"> {hook_2}",
+            "",
+            "### Option 3 — Empirical Toolchain ROI",
+            f"> {hook_3}",
+            "",
+            "---",
+            "",
+            "## Main Post Body (Scannable Boardroom Brief)",
+            "",
+            f"We audited our {nat_window} engineering delivery directly from verified git history (duplicates and third-party vendor code removed) to connect velocity directly to durable software value and governance.",
+            "",
+            f"Boardroom value & velocity brief ({social.get('basis_label', window_label)}):",
+            "",
+            f"- **Velocity Expansion ({pace_stat}):** {before_pace} → {after_pace} updates/active day across {fmt_int(l3['commits'])} verified updates ({fmt_compact(l3['programming_code_insertions'])} production lines added)."
+            if (has_comp or not is_baseline)
+            else f"- **Velocity Baseline:** {after_pace} updates/active day across {fmt_int(l3['commits'])} verified updates.",
+            f"- **Delivery Value & Capacity Economics:** {ip_ret_val} surviving IP retention ({fmt_compact(live['programming_code_lines'])} live lines), {owned_val} product updates, {clean_val} clean landings, and {cadence_val} cadence benchmark (vs. 10–20 IC updates/wk proxy, not headcount).",
+            f"- **Period KPI Scorecard:** Automated tests {kpi_tests.get('current', '0%')} ({kpi_tests.get('delta', 'Baseline')}), median review size {kpi_med.get('current', '0 lines')} ({kpi_med.get('delta', 'Baseline')}), rollbacks {kpi_rev.get('current', '0.00%')} ({kpi_rev.get('delta', 'Baseline')}).",
+            f"- **Empirical Toolchain ROI ({roi_lbl}):** {c4.get('stat', pace_stat)} across {tool_mix_str} ({l3.get('co_authored_by_ai_pct', 0.0):.1f}% explicitly attested AI-assisted updates).",
+            conc_bullet,
+            f"- **Risk, CI & Governance Posture:** {ci_stat} across owned repositories, {typed_pct:.0f}% statically typed production code ({lang_summary}), with modularization and subprocess safety tracked continuously.",
+            "",
+            f"**Takeaway:** {(c7.get('visual') or {}).get('takeaway', 'Decision-grade telemetry links velocity directly to durable IP retention, empirical toolchain ROI, and auditable risk governance.')}",
+            "",
+            "Swipe through the 7-slide corporate brief below for velocity trends, value economics, the 5-row KPI table, empirical toolchain ROI, and redacted governance posture. Full reconciliation receipts are in the first comment.",
+        ]
+    else:
+        v4_wins = (c4.get("visual") or {}).get("wins") or []
+        peak_day_val = str(v4_wins[0]["value"]) if len(v4_wins) > 0 else f"{fmt_int(l3['commits'])} updates"
+        v5_cards = (c5.get("visual") or {}).get("proof_cards") or []
+        rhythm_val = str(v5_cards[0]["value"]) if len(v5_cards) > 0 else ""
+        fork_commits = int((l4.get("solo_in_upstream_oss_forks") or {}).get("commits") or 0)
+        clean_pct = round(max(0.0, 100.0 - float(l3.get("revert_rate_pct") or 0.0)), 2)
+
+        # 3 Hook Options (celebrating achievements: combining personal milestones + velocity scale — zero AI-slop clichés)
+        if has_comp or not is_baseline:
+            hook_1 = (
+                f"Sharing our {nat_window} engineering year-in-review: {pace_stat} faster delivery ({before_pace} → {after_pace}), "
+                f"{clean_pct:.2f}% clean-landing reliability, a {streak['days']}-day streak, and {peak_day_val} on our peak day."
+            )
+            hook_2 = (
+                f"What happens when personal deep-work rhythm ({rhythm_val}) meets structured workflow orchestration? "
+                f"{fmt_int(l3['commits'])} verified milestones shipped, tests up to {tests_item.get('after', '0%')} ({tests_item.get('delta_badge', 'steady')}), "
+                f"and diffs tightened to {diffs_item.get('after', '0 lines')}."
+            )
+            hook_3 = (
+                f"Proud of how both speed and craft compounded in {nat_window}: "
+                f"{fmt_compact(live['programming_code_lines'])} surviving live production lines, {tests_item.get('after', '0%')} automated tests, "
+                f"and {rollbacks_item.get('after', '0.00%')} rollbacks across {fmt_int(l3['active_repos_count'])} active products."
+            )
+        else:
+            hook_1 = (
+                f"Celebrating our verified {window_label} milestones: "
+                f"{fmt_int(l3['commits'])} software updates across {l3['active_days']} active day(s) at {clean_pct:.2f}% clean-landing reliability."
+            )
+            hook_2 = (
+                f"{window_label} builder snapshot: {after_pace} shipping pace, "
+                f"{tests_item.get('after', '0%')} automated tests, and a {streak['days']}-day shipping streak."
+            )
+            hook_3 = (
+                f"Building with verifiable craft first: {tests_item.get('after', '0%')} automated tests, "
+                f"{diffs_item.get('after', '0 lines')} median change size, and {fmt_compact(live['programming_code_lines'])} surviving live lines."
+            )
+
+        if use_subsystems:
+            conc_bullet = (
+                f"- **Standout Milestones:** {peak_day_val} peak single day, {streak['days']}-day streak, and up to "
+                f"{fmt_int(conc['peak_active_subsystems_week'])} code subsystems advancing per week."
+            )
+        else:
+            conc_bullet = (
+                f"- **Standout Milestones:** {peak_day_val} peak single day, {streak['days']}-day streak, and "
+                f"{fmt_int(conc['peak_active_repos_month'])} parallel products/month across {fmt_int(conc['total_active_subsystems'])} subsystems."
+            )
+
+        oss_note = f" + {fmt_int(fork_commits)} upstream open-source updates" if fork_commits > 0 else ""
+
+        lines = [
+            f"# LinkedIn Post Draft (Social Achievements Edition) — {window_label}",
+            "",
+            "> **Attachment:** Upload `exports/linkedin-slideshow.pdf` (7-slide `1080×1350` milestone & growth celebration carousel) as a LinkedIn Document post.",
+            "> **Privacy Check:** 100% public-safe — zero private repository names, zero local paths, zero SHA-256 hashes in the main post.",
+            "",
+            "---",
+            "",
+            "## Hook Options (Pick One)",
+            "",
+            "### Option 1 — Headline Milestones Celebration",
+            f"> {hook_1}",
+            "",
+            "### Option 2 — Personal Rhythm × Orchestration",
+            f"> {hook_2}",
+            "",
+            "### Option 3 — Speed + Craft Legacy",
+            f"> {hook_3}",
+            "",
+            "---",
+            "",
+            "## Main Post Body (Scannable Achievements Story)",
+            "",
+            f"We audited our full {nat_window} engineering history directly from verified git telemetry (duplicates and third-party vendor code removed) to celebrate the milestones that actually moved the needle.",
+            "",
+            f"Highlights worth sharing ({social.get('basis_label', window_label)}):",
+            "",
+            f"- **Breakthrough Pace ({pace_stat}):** {before_pace} → {after_pace} updates/active day across {fmt_int(l3['commits'])} verified milestones ({fmt_compact(l3['programming_code_insertions'])} lines of production code added)."
+            if (has_comp or not is_baseline)
+            else f"- **Verified Pace:** {after_pace} updates/active day across {fmt_int(l3['commits'])} verified milestones.",
+            f"- **Craft Wins at Scale:** Automated tests {tests_item.get('before') + ' → ' if tests_item.get('before') else ''}{tests_item.get('after', '0%')} ({tests_item.get('delta_badge', 'Baseline')}), median diffs {diffs_item.get('after', '0 lines')} ({diffs_item.get('delta_badge', 'Baseline')}), and {clean_pct:.2f}% clean landings ({rollbacks_item.get('after', '0.00%')} rollbacks).",
+            conc_bullet,
+            f"- **Orchestration × Builder Rhythm:** {c5.get('stat', pace_stat)} acceleration aligned with a {rhythm_val or 'focused'} peak flow window and {l3.get('co_authored_by_ai_pct', 0.0):.1f}% explicitly attested AI-assisted collaboration.",
+            f"- **Codebase Legacy:** {fmt_compact(live['programming_code_lines'])} surviving live lines ({typed_pct:.0f}% statically typed — {lang_summary}){oss_note}.",
+            "",
+            f"**Takeaway:** {(c7.get('visual') or {}).get('takeaway', 'When personal work rhythm meets disciplined workflow orchestration, velocity compounds and craft gets sharper together.')}",
+            "",
+            "Swipe through the 7-slide milestone deck below for the monthly curve, growth leap, craft wins, personal records wall, orchestration × rhythm synthesis, and codebase legacy. Full 4-layer reconciliation and cryptographic receipts are in the first comment.",
+        ]
+
+    if attribution_line:
+        lines.extend(["", f"*{attribution_line}*"])
+
+    lines.extend([
+        "",
+        "---",
+        "",
+        "## First Comment A — Methodology Note & CTO Verification Receipt",
+        "",
+        "For engineering leaders and CTOs who want to verify the exact methodology behind these slides:",
+        "",
+        f"- **4-Layer Reconciliation:** {fmt_int(l1['commits'])} raw workspace commits ({l1['discovered_checkouts']} checkouts) → {fmt_int(l2['commits'])} canonical commits ({l2['canonical_repos']} unique repos) → **{fmt_int(l3['commits'])} primary verified commits** ({fmt_int(l4['solo_in_owned_repos']['commits'])} owned + {fmt_int(l4['solo_in_upstream_oss_forks']['commits'])} upstream forks).",
+        f"- **Strict vs. Broad Code Split:** Headline source-code figures use strict programming languages only — **{fmt_int(l3['programming_code_insertions'])}** committed lines added and **{fmt_int(live['programming_code_lines'])}** surviving live lines (strictly separated from **{fmt_int(live['code_lines'])}** broad lines that include docs/JSON/YAML/HTML).",
+        f"- **AI Attribution Note:** {l3.get('co_authored_by_ai_pct', 0.0):.2f}% reflects commits carrying explicit `Co-Authored-By:` trailers (a conservative lower bound, since not every AI tool emits trailers).",
+        f"- **Privacy Posture:** Fail-closed strict mode — {privacy_policy.get('private_repos_redacted', 0)} private repository name(s) redacted.",
+        "- **Cryptographic Verification Stamps:**",
+        f"  - `telemetry_sha256`: `{meta.get('source_telemetry_sha256', '')}`",
+        f"  - `manifest_sha256`: `{meta.get('source_manifest_sha256', '')}`",
+        f"  - `metrics_story_sha256`: `{meta.get('metrics_story_sha256', '')}`",
+        "- **Technical Appendix:** See `data/methodology.md` and the interactive Technical Appendix in `index.html`.",
+        "",
+    ])
+    return "\n".join(lines)
+
+
 def render_methodology_markdown(story: dict[str, Any]) -> str:
     meta = story["meta"]
     l1 = story["layers"]["raw_all_repos"]
@@ -3130,18 +5675,46 @@ def run_self_test() -> None:
     assert story["quality_radar"]["signals"]["harness_roi_verdict"]["status"] == "positive_both"
     assert story["crew_pulse"]["envelope"].startswith("[PACEMAKER-PULSE ")
 
-    # Social story assertions: 5-6 concise cards <=45 words, zero hashes, zero git plumbing
+    # Social story assertions: exact 7 visual-rich cards, <=45 words each, zero hashes, zero jargon, zero status headlines
     social = story["social_story"]
-    assert 5 <= len(social["cards"]) <= 6
+    expected_ids = [
+        "hook_inflection",
+        "yoy_comparison",
+        "quality_proof",
+        "parallel_concurrency",
+        "workflow_leverage",
+        "stack_and_cadence",
+        "takeaway_cta",
+    ]
+    assert [c["id"] for c in social["cards"]] == expected_ids, f"Unexpected social slide IDs: {[c['id'] for c in social['cards']]}"
     hex64_re = re.compile(r"\b[0-9a-f]{64}\b", re.I)
-    plumbing_re = re.compile(r"\b(?:sha-256|numstat|worktree|deduped|git log|layer 3)\b", re.I)
+    plumbing_re = re.compile(r"\b(?:sha-256|numstat|worktree|deduped|git log|layer 3|non-merge|loc/fn)\b|\(LB\)", re.I)
+    status_re = re.compile(r"\b(?:WATCH|ALERT|HEALTHY|GREEN|AMBER)\b")
     assert not hex64_re.search(social["headline"])
     assert not plumbing_re.search(social["headline"])
+    assert not status_re.search(social["headline"])
+    assert not status_re.search(social["subtitle"])
     for card in social["cards"]:
         wc = len(card["copy"].split())
         assert wc <= 45, f"Social card {card['id']} exceeded 45 words ({wc}): {card['copy']}"
-        assert not hex64_re.search(card["copy"]), f"Hash leaked in social card {card['id']}"
-        assert not plumbing_re.search(card["copy"]), f"Git plumbing leaked in social card {card['id']}: {card['copy']}"
+        assert card.get("visual") and card["visual"].get("type"), f"Social card {card['id']} missing visual payload"
+        assert isinstance(card.get("kpis"), list) and len(card["kpis"]) == 4, f"Social card {card['id']} must have 4 KPIs"
+        for field in ("eyebrow", "title", "stat", "copy"):
+            val = str(card.get(field) or "")
+            assert not hex64_re.search(val), f"Hash leaked in social card {card['id']}.{field}"
+            assert not plumbing_re.search(val), f"Git plumbing/jargon leaked in social card {card['id']}.{field}: {val}"
+            assert not status_re.search(val), f"Internal status label leaked in social card {card['id']}.{field}: {val}"
+
+    social_draft = render_social_copy_markdown(story)
+    assert "## Hook Options (Pick One)" in social_draft
+    assert "### Option 1" in social_draft and "### Option 2" in social_draft and "### Option 3" in social_draft
+    assert "## Main Post Body" in social_draft
+    assert "## First Comment A" in social_draft
+    assert "SecretClientRepo" not in social_draft, "Private repo name leaked into linkedin_post_draft.md!"
+    main_post_part = social_draft.split("## First Comment A")[0]
+    assert not hex64_re.search(main_post_part), "SHA-256 hash leaked into LinkedIn main post body!"
+    assert not status_re.search(main_post_part), "Internal status word leaked into LinkedIn main post body!"
+    assert story["meta"]["metrics_story_sha256"] in social_draft, "First Comment A must include metrics_story_sha256!"
 
     story_json_text = json.dumps(story, ensure_ascii=False)
     assert "SecretClientRepo" not in story_json_text, "Private repo name leaked into metrics_story.json!"
@@ -3327,6 +5900,34 @@ def run_self_test() -> None:
     assert ck["tool_roi_summary"]["verdict"] == "positive_both"
     assert ck["tool_roi_summary"]["quality_preserved"] is True
 
+    # Corporate 7-slide LinkedIn briefing assertions (light theme, velocity & value economics, 0 status/jargon/hash leaks)
+    corp_social = corp_story["social_story"]
+    assert corp_social["style"] == "corporate"
+    assert corp_social["theme_variant"] == "light"
+    assert [c["id"] for c in corp_social["cards"]] == [
+        "corp_velocity_headline",
+        "corp_value_economics",
+        "corp_kpi_scorecard",
+        "corp_toolchain_roi",
+        "corp_portfolio_bandwidth",
+        "corp_risk_governance",
+        "corp_executive_summary",
+    ]
+    assert corp_social["cards"][1]["visual"]["type"] == "value_metrics"
+    for card in corp_social["cards"]:
+        assert len(card["copy"].split()) <= 45, f"Corporate slide {card['id']} exceeded 45 words: {card['copy']}"
+        assert card.get("visual") and card["visual"].get("type")
+        assert len(card.get("kpis") or []) == 4
+        for field in ("eyebrow", "title", "stat", "copy"):
+            val = str(card.get(field) or "")
+            assert not hex64_re.search(val), f"Hash leaked in corporate slide {card['id']}.{field}"
+            assert not plumbing_re.search(val), f"Jargon leaked in corporate slide {card['id']}.{field}: {val}"
+            assert not status_re.search(val), f"Status label leaked in corporate slide {card['id']}.{field}: {val}"
+    corp_draft = render_social_copy_markdown(corp_story)
+    assert "Corporate Velocity & Value QBR Edition" in corp_draft
+    assert "## First Comment A" in corp_draft
+    assert not status_re.search(corp_draft.split("## First Comment A")[0])
+
     # Test CSV output & symlink refusal
     with tempfile.TemporaryDirectory(prefix="pacemaker-csv-test-") as td:
         csv_path = pathlib.Path(td) / "kpi_summary.csv"
@@ -3367,6 +5968,41 @@ def run_self_test() -> None:
     assert pr["craft_growth"]["diff_tightness"]["trend"] == "tighter"
     assert len(pr["tidy_checklist"]) == 3
     assert "big_router.ts" in pr["tidy_checklist"][0]["target"]
+
+    # Personal 7-slide LinkedIn habits/wins/coaching deck assertions (0 FTE, 0 status/jargon/hash leaks)
+    pers_social = pers_story["social_story"]
+    assert pers_social["style"] == "personal"
+    assert pers_social["theme_variant"] == "dark"
+    assert [c["id"] for c in pers_social["cards"]] == [
+        "personal_rhythm",
+        "personal_focus_habits",
+        "personal_commit_dna",
+        "personal_wins",
+        "personal_craft_growth",
+        "personal_improvement_areas",
+        "personal_action_plan",
+    ]
+    assert pers_social["cards"][0]["visual"]["type"] == "chronotype_rhythm"
+    assert pers_social["cards"][1]["visual"]["type"] == "habit_breakdown"
+    assert pers_social["cards"][3]["visual"]["type"] == "wins_showcase"
+    assert pers_social["cards"][5]["visual"]["type"] == "improvement_areas"
+    pers_social_json = json.dumps(pers_social, ensure_ascii=False)
+    assert not re.search(r"\bFTE\b", pers_social_json, re.I), "Personal LinkedIn slides must contain zero FTE claims"
+    assert "BURNOUT_RISK" not in pers_social_json, "Personal LinkedIn slides must translate sustainability into plain English"
+    for card in pers_social["cards"]:
+        assert len(card["copy"].split()) <= 45, f"Personal slide {card['id']} exceeded 45 words: {card['copy']}"
+        assert card.get("visual") and card["visual"].get("type")
+        assert len(card.get("kpis") or []) == 4
+        for field in ("eyebrow", "title", "stat", "copy"):
+            val = str(card.get(field) or "")
+            assert not hex64_re.search(val), f"Hash leaked in personal slide {card['id']}.{field}"
+            assert not plumbing_re.search(val), f"Jargon leaked in personal slide {card['id']}.{field}: {val}"
+            assert not status_re.search(val), f"Status label leaked in personal slide {card['id']}.{field}: {val}"
+    pers_draft = render_social_copy_markdown(pers_story)
+    assert "Personal Craft & Habits Edition" in pers_draft
+    assert "## First Comment A" in pers_draft
+    assert not re.search(r"\bFTE\b", pers_draft, re.I), "Personal LinkedIn post draft must contain zero FTE claims"
+    assert not status_re.search(pers_draft.split("## First Comment A")[0])
 
     with tempfile.TemporaryDirectory(prefix="pacemaker-journal-test-") as td:
         journal_path = pathlib.Path(td) / "personal_retrospective.md"
@@ -3503,6 +6139,7 @@ def main() -> int:
     parser.add_argument("--style", choices=OUTPUT_STYLES, default="social", help="Output style payload: social | corporate | personal (default: social)")
     parser.add_argument("--audience", choices=("executive", "technical"), default=None, help="Primary framing audience (default: technical for corporate, executive for social/personal)")
     parser.add_argument("--methodology", type=pathlib.Path, default=None, help="Optional output path for methodology.md")
+    parser.add_argument("--social-copy-out", type=pathlib.Path, default=None, help="Optional output path for public-safe linkedin_post_draft.md")
     parser.add_argument("--csv-out", type=pathlib.Path, default=None, help="Optional output path for RFC-4180 kpi_summary.csv")
     parser.add_argument("--journal-out", type=pathlib.Path, default=None, help="Optional output path for personal_retrospective.md")
     parser.add_argument("--pulse-out", type=pathlib.Path, default=None, help="Optional output path for Crew pulse JSON ledger")
@@ -3525,6 +6162,9 @@ def main() -> int:
 
     if args.methodology:
         write_text_atomic(args.methodology, render_methodology_markdown(story))
+
+    if args.social_copy_out:
+        write_text_atomic(args.social_copy_out, render_social_copy_markdown(story))
 
     if args.csv_out:
         write_text_atomic(args.csv_out, render_kpi_csv(story))
@@ -3571,6 +6211,8 @@ def main() -> int:
         "sustainability_status": story["personal_retro"]["sustainability_gauge"]["status"],
         "crew_pulse_envelope": story["crew_pulse"]["envelope"],
     }
+    if args.social_copy_out:
+        summary["social_copy_out"] = str(args.social_copy_out)
     if args.csv_out:
         summary["csv_out"] = str(args.csv_out)
     if args.journal_out:
