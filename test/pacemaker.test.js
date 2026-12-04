@@ -2,6 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const { EventEmitter } = require('node:events');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -9,7 +10,7 @@ const { execFileSync } = require('node:child_process');
 const { pathToFileURL } = require('node:url');
 
 const ROOT = path.resolve(__dirname, '..');
-const EXPECTED_VERSION = '0.3.0';
+const EXPECTED_VERSION = '0.3.1';
 
 const EXCLUDED_DIRS = new Set([
   '.git',
@@ -19,6 +20,7 @@ const EXCLUDED_DIRS = new Set([
   'rustygraphify-out',
 ]);
 const EXCLUDED_FILES = new Set([
+  '.git',
   'CLAUDE.md',
   '.DS_Store',
 ]);
@@ -57,7 +59,7 @@ function commitFile(repoDir, fileRel, content, msg, dateIso, name = 'Jordan Dev'
   );
 }
 
-test('all 11 manifests and scripts/install-all.js are version-aligned (0.3.0); crew-persona.json validates v0.3.0 schema', () => {
+test('all 11 manifests and scripts/install-all.js are version-aligned (0.3.1); crew-persona.json validates v0.3.x schema', () => {
   const versionedManifests = [
     'package.json',
     'crew-persona.json',
@@ -190,7 +192,7 @@ test('install-all.js --dry-run and live sync cover all 10 harnesses including cu
       { env: isoEnv, encoding: 'utf8' }
     );
     const dryReport = JSON.parse(dryStdout);
-    assert.equal(dryReport.version, EXPECTED_VERSION, 'install-all.js --dry-run must report 0.3.0');
+    assert.equal(dryReport.version, EXPECTED_VERSION, 'install-all.js --dry-run must report 0.3.1');
     assert.equal(dryReport.results.length, 10, 'Expected all 10 harnesses in report');
     assert.equal(dryReport.antigravityMode, 'skills', 'Antigravity should default to 1x skills mode');
     const cliEntry = dryReport.results.find((r) => r.id === 'cursor-cli');
@@ -1056,6 +1058,49 @@ test('armored multi-folder (--root dirA --root dirA/repo1 --root dirB) overlap d
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('launchBrowser passes macOS keychain-safe flags (--use-mock-keychain, --password-store=basic, --metrics-recording-only)', async () => {
+  const renderMod = await import(pathToFileURL(path.join(ROOT, 'engine', 'render_exports.mjs')).href);
+  const invocations = [];
+  const mockSpawn = (cmd, args, options) => {
+    invocations.push({ cmd, args, options });
+    const child = new EventEmitter();
+    child.stderr = new EventEmitter();
+    child.stdio = [null, null, null, new EventEmitter(), new EventEmitter()];
+    child.exitCode = 0;
+    child.killed = false;
+    child.kill = () => {};
+    return child;
+  };
+
+  renderMod.launchBrowser(
+    { path: '/mock/Google Chrome', isHeadlessShell: false },
+    '/tmp/pacemaker-profile-chrome',
+    mockSpawn
+  );
+  renderMod.launchBrowser(
+    { path: '/mock/chrome-headless-shell', isHeadlessShell: true },
+    '/tmp/pacemaker-profile-shell',
+    mockSpawn
+  );
+
+  assert.equal(invocations.length, 2);
+
+  const [fullChrome, headlessShell] = invocations;
+  assert.equal(fullChrome.cmd, '/mock/Google Chrome');
+  assert.equal(fullChrome.options.env.HOME, '/tmp/pacemaker-profile-chrome');
+  assert.ok(fullChrome.args.includes('--headless=new'), 'Full Chrome launch must include --headless=new');
+  assert.ok(fullChrome.args.includes('--password-store=basic'), 'launchBrowser must include --password-store=basic');
+  assert.ok(fullChrome.args.includes('--use-mock-keychain'), 'launchBrowser must include --use-mock-keychain');
+  assert.ok(fullChrome.args.includes('--metrics-recording-only'), 'launchBrowser must include --metrics-recording-only');
+
+  assert.equal(headlessShell.cmd, '/mock/chrome-headless-shell');
+  assert.equal(headlessShell.options.env.HOME, '/tmp/pacemaker-profile-shell');
+  assert.ok(!headlessShell.args.includes('--headless=new'), 'chrome-headless-shell should omit --headless=new');
+  assert.ok(headlessShell.args.includes('--password-store=basic'), 'headless-shell launch must include --password-store=basic');
+  assert.ok(headlessShell.args.includes('--use-mock-keychain'), 'headless-shell launch must include --use-mock-keychain');
+  assert.ok(headlessShell.args.includes('--metrics-recording-only'), 'headless-shell launch must include --metrics-recording-only');
 });
 
 test('zero personal home paths, non-fixture emails, or secret/key prefixes anywhere in tracked/shippable PaceMaker files', () => {
