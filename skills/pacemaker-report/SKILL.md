@@ -1,6 +1,7 @@
 ---
 name: pacemaker-report
-description: "Hydrate and export 3 purpose-built PaceMaker output styles via engine/build_report.mjs and engine/render_exports.mjs: social (dark editorial magazine, 7-slide 1080x1350 data-visualized hash-free LinkedIn Slideshow PDF, 1200x628 hero cards, Wrapped, companion linkedin_post_draft.md via --social-copy-out, Maestro attribution), corporate (light boardroom dashboard, corporate-report.pdf, 16:9 1920x1080 corporate-deck.pdf, kpi_summary.csv, Risk & Tech Debt Register), and personal (warm craft journal, Window Wrapped, Obsidian/Notion personal_retrospective.md)."
+description: "Hydrate and export social, corporate, and personal PaceMaker reports: 1080x1350 LinkedIn PDFs, 16:9 decks, hero cards, and craft journals."
+disable-model-invocation: true
 ---
 
 # PaceMaker Report (`/pacemaker-report`)

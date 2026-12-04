@@ -1,6 +1,7 @@
 ---
 name: pacemaker-inflection
-description: "1.0x Pre-AI baseline anchoring, 6 review window presets (all-time|annual|quarterly|monthly|sprint|custom) with automatic prior-period QoQ/YoY/SoS comparison, statistical era changepoint detection, 6-signal Quality Radar, Corporate Risk & Technical Debt Register, Personal chronotype/sustainability/craft evolution, FTE delivery throughput range, Cognitive Concurrency, Harness Flywheel ROI, and 10-chapter Wrapped payload via engine/compute_metrics.py."
+description: "1.0x baseline anchoring, QoQ/YoY/SoS deltas, era changepoints, 6-signal Quality Radar, Risk Register, and Wrapped metrics via Python."
+disable-model-invocation: true
 ---
 
 # PaceMaker Inflection (`/pacemaker-inflection`)

@@ -1,6 +1,7 @@
 ---
 name: pacemaker-executive
-description: "C-suite and boardroom narrative translation for social and corporate styles: 7-slide 1080x1350 executive LinkedIn carousel contract, hard anti-slop & jargon bans, companion linkedin_post_draft.md (--social-copy-out), and corporate QBR packs while preserving full CTO verification in the Technical Appendix and First Comment A."
+description: "Executive and boardroom translation for social/corporate styles: 7-slide LinkedIn carousels, post drafts, QBR packs, and CTO receipts."
+disable-model-invocation: true
 ---
 
 # PaceMaker Executive (`/pacemaker-executive`)

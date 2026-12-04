@@ -1,6 +1,7 @@
 ---
 name: pacemaker-audit
-description: "Armored 4-layer git telemetry extraction across 1 repo, multiple folders, or 100+ repos with 6 review windows (all-time|annual|quarterly|monthly|sprint|custom): repeatable --root/--roots, overlap deduplication, --all-authors team mode, --exclude, subsystem concurrency, Risk & Technical Debt probes (oversized files, missing CI repos), .neckbeard.json reuse, Maestro detection, fail-closed privacy, and canonical SHA-256 verification via engine/analyze_velocity.py."
+description: "Armored 4-layer git telemetry across 1-to-100+ repos and 6 windows with overlap dedup, risk/debt probes, and fail-closed privacy."
+disable-model-invocation: true
 ---
 
 # PaceMaker Audit (`/pacemaker-audit`)

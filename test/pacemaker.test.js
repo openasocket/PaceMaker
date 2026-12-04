@@ -10,7 +10,7 @@ const { execFileSync } = require('node:child_process');
 const { pathToFileURL } = require('node:url');
 
 const ROOT = path.resolve(__dirname, '..');
-const EXPECTED_VERSION = '0.4.0';
+const EXPECTED_VERSION = '0.4.1';
 
 const EXCLUDED_DIRS = new Set([
   '.git',
@@ -60,7 +60,7 @@ function commitFile(repoDir, fileRel, content, msg, dateIso, name = 'Jordan Dev'
   );
 }
 
-test('all 11 manifests and scripts/install-all.js are version-aligned (0.4.0); crew-persona.json validates v0.4.x schema', () => {
+test('all 11 manifests and scripts/install-all.js are version-aligned (0.4.1); crew-persona.json validates v0.4.x schema', () => {
   const versionedManifests = [
     'package.json',
     'crew-persona.json',
@@ -119,6 +119,20 @@ test('all 11 manifests and scripts/install-all.js are version-aligned (0.4.0); c
   for (const peer of ['headhoncho', 'hipster', 'neckbeard', 'measureup', 'propellerhead', 'edgelord']) {
     assert.ok(persona.collaborators.includes(peer), `${peer} must be in collaborators`);
   }
+  assert.deepEqual(persona.installerTargets, {
+    schemaVersion: 1,
+    flag: '--harness',
+    format: 'csv',
+    harnesses: ['claude', 'codex', 'copilot', 'grok', 'antigravity', 'gemini', 'pi', 'opencode', 'cursor'],
+  });
+
+  const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
+  assert.ok(
+    Array.isArray(pkg.files) &&
+      pkg.files.length > 0 &&
+      pkg.files.every((entry) => typeof entry === 'string' && entry.trim().length > 0),
+    'package.json must declare a non-empty string array "files" field'
+  );
 });
 
 test('all 6 skills (SKILL.md + agents/openai.yaml) and 2 agent cards exist', () => {
@@ -135,7 +149,22 @@ test('all 6 skills (SKILL.md + agents/openai.yaml) and 2 agent cards exist', () 
     const yaml = path.join(ROOT, 'skills', sk, 'agents', 'openai.yaml');
     assert.ok(fs.existsSync(md), `Missing ${md}`);
     assert.ok(fs.existsSync(yaml), `Missing ${yaml}`);
-    assert.match(fs.readFileSync(md, 'utf8'), new RegExp(`^---[\\s\\S]*name:\\s*${sk}`, 'm'));
+    const mdText = fs.readFileSync(md, 'utf8');
+    const fmMatch = mdText.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+    assert.ok(fmMatch, `Missing YAML frontmatter in ${md}`);
+    assert.match(fmMatch[1], new RegExp(`^name:\\s*${sk}\\s*$`, 'm'));
+    assert.match(fmMatch[1], /^disable-model-invocation:\s*true\s*$/m, `${sk}/SKILL.md must set disable-model-invocation: true`);
+    const descMatch = fmMatch[1].match(/^description:\s*(.+)$/m);
+    assert.ok(descMatch, `${sk}/SKILL.md missing single-line description`);
+    let descVal = descMatch[1].trim();
+    assert.ok(!['>', '|', '>-', '|-'].includes(descVal), `${sk}/SKILL.md description must be single-line`);
+    if ((descVal.startsWith('"') && descVal.endsWith('"')) || (descVal.startsWith("'") && descVal.endsWith("'"))) {
+      descVal = descVal.slice(1, -1);
+    }
+    assert.ok(
+      Buffer.byteLength(descVal, 'utf8') <= 140,
+      `${sk}/SKILL.md description is ${Buffer.byteLength(descVal, 'utf8')}B (cap is 140B)`
+    );
     assert.match(fs.readFileSync(yaml, 'utf8'), /allow_implicit_invocation:\s*false/);
   }
 
@@ -193,7 +222,7 @@ test('install-all.js --dry-run and live sync cover all 10 harnesses including cu
       { env: isoEnv, encoding: 'utf8' }
     );
     const dryReport = JSON.parse(dryStdout);
-    assert.equal(dryReport.version, EXPECTED_VERSION, 'install-all.js --dry-run must report 0.4.0');
+    assert.equal(dryReport.version, EXPECTED_VERSION, 'install-all.js --dry-run must report 0.4.1');
     assert.equal(dryReport.results.length, 10, 'Expected all 10 harnesses in report');
     assert.equal(dryReport.antigravityMode, 'skills', 'Antigravity should default to 1x skills mode');
     const cliEntry = dryReport.results.find((r) => r.id === 'cursor-cli');
@@ -225,6 +254,29 @@ test('install-all.js --dry-run and live sync cover all 10 harnesses including cu
     assert.ok(fs.existsSync(path.join(agyDir, 'agents.disabled', 'pacemaker.md')));
     assert.ok(!fs.existsSync(path.join(agyDir, 'agents')));
     assert.ok(fs.existsSync(path.join(tmpHome, '.gemini', 'GEMINI.md')));
+
+    // 3. Crew Setup Wizard selective --harness targeting (--harness csv, --harness=..., repeated --harness, and invalid rejection)
+    const { parseCliArgs } = require(path.join(ROOT, 'scripts', 'install-all.js'));
+    const harnessStdout = execFileSync(
+      process.execPath,
+      [path.join(ROOT, 'scripts', 'install-all.js'), '--dry-run', '--json', '--harness', 'claude,antigravity'],
+      { env: isoEnv, encoding: 'utf8' }
+    );
+    const harnessReport = JSON.parse(harnessStdout);
+    assert.deepEqual(
+      harnessReport.results.map((r) => r.id),
+      ['claude', 'antigravity'],
+      '--harness claude,antigravity must filter to only those harnesses'
+    );
+
+    const repeatedParsed = parseCliArgs(['--harness', 'claude', '--harness=cursor', '--harnesses', 'codex,opencode']);
+    assert.deepEqual([...repeatedParsed.only], ['claude', 'cursor', 'codex', 'opencode']);
+    assert.deepEqual(repeatedParsed.harnesses, ['claude', 'cursor', 'codex', 'opencode']);
+
+    assert.throws(() => parseCliArgs(['--harness']), /Invalid --harness/);
+    assert.throws(() => parseCliArgs(['--harness=']), /Invalid --harness/);
+    assert.throws(() => parseCliArgs(['--harness', 'claude,,codex']), /empty harness entry/);
+    assert.throws(() => parseCliArgs(['--harness', 'unknown-tool']), /Unknown harness in --harness/);
   } finally {
     fs.rmSync(tmpHome, { recursive: true, force: true });
   }
