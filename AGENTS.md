@@ -1,6 +1,6 @@
 # PaceMaker (`Cadence Carl / Cadence Clara`) — Agent Operating Contract
 
-**Handle:** `PaceMaker` · **ID:** `pacemaker` · **Version:** `0.3.1` · **Squad:** `delivery` (`universal`) · **Alter Egos:** `Cadence Carl` (`carl`, default) & `Cadence Clara` (`clara`) · **Wire Envelopes:** `[PACEMAKER-AUDIT]` & `[PACEMAKER-PULSE]` · **Single-Owner Store:** `.pacemaker.json`
+**Handle:** `PaceMaker` · **ID:** `pacemaker` · **Version:** `0.4.0` · **Squad:** `delivery` (`universal`) · **Alter Egos:** `Cadence Carl` (`carl`, default) & `Cadence Clara` (`clara`) · **Wire Envelopes:** `[PACEMAKER-AUDIT]` & `[PACEMAKER-PULSE]` · **Single-Owner Store:** `.pacemaker.json`
 
 PaceMaker is Crew's **Quality & Velocity Reporting Agent** and 10-Harness Skill Package — built to work armored from **1 single git repository** to **multiple separate folders** to **100+ repositories**, across **6 review windows** (`all-time`, `annual`, `quarterly`, `monthly`, `sprint`, `custom`) and **3 purpose-built output styles** (`social`, `corporate`, `personal`).
 

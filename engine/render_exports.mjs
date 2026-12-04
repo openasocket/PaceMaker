@@ -9,9 +9,9 @@
  *     [--style auto|social|corporate|personal] [--chrome <path>] [--include-slideshow]
  *
  * Styles:
- *   - social    : 2x DPR cards (1200x628 + 1080x1350), linkedin-slideshow.pdf (1080x1350), report & wrapped previews
- *   - corporate : 2x DPR 16:9 boardroom slides (1920x1080), corporate-deck.pdf (16:9), corporate-report.pdf (Letter), previews
- *   - personal  : desktop previews of index.html & wrapped.html (skips linkedin-slideshow.pdf unless --include-slideshow)
+ *   - social    : 2x DPR cards (2x 1200x628 + 7x 1080x1350), 7-slide linkedin-slideshow.pdf (1080x1350), report & wrapped previews
+ *   - corporate : 2x DPR 16:9 boardroom slides (1920x1080), corporate-deck.pdf (16:9), corporate-report.pdf (Letter), previews (adds 7-slide light-editorial linkedin-slideshow.pdf with --include-slideshow)
+ *   - personal  : desktop previews of index.html & wrapped.html (adds 7-slide personal craft linkedin-slideshow.pdf with --include-slideshow)
  *
  * Hardening guarantees:
  *   - Sibling-prefix-safe path traversal containment in the loopback HTTP server
@@ -206,10 +206,19 @@ function toSafeRelPath(baseRoot, targetPath) {
 
 function findPlaywrightBinaries() {
   const candidates = [];
+  const homes = new Set([os.homedir()]);
+  try {
+    const realHome = os.userInfo().homedir;
+    if (realHome) homes.add(realHome);
+  } catch {
+    // ignore if userInfo is unavailable
+  }
   const cacheDirs = [
     process.env.PLAYWRIGHT_BROWSERS_PATH,
-    path.join(os.homedir(), 'Library', 'Caches', 'ms-playwright'),
-    path.join(os.homedir(), '.cache', 'ms-playwright'),
+    ...[...homes].flatMap((h) => [
+      path.join(h, 'Library', 'Caches', 'ms-playwright'),
+      path.join(h, '.cache', 'ms-playwright'),
+    ]),
   ].filter(Boolean);
 
   for (const cacheDir of cacheDirs) {
@@ -276,7 +285,7 @@ export function resolveBrowserBinary(chromePath = null) {
     '/usr/bin/chromium-browser',
   ].map((p) => ({ path: p, isHeadlessShell: false }));
 
-  for (const cand of [...systemCandidates, ...findPlaywrightBinaries()]) {
+  for (const cand of [...findPlaywrightBinaries(), ...systemCandidates]) {
     if (fs.existsSync(cand.path)) return cand;
   }
 
@@ -730,9 +739,12 @@ export function inspectPdfBuffer(buf) {
   );
   const maxCatalogCount = pagesCountMatches.length > 0 ? Math.max(...pagesCountMatches) : null;
   const pageCount = pageMatches.length > 0 ? pageMatches.length : (maxCatalogCount ?? 0);
+  const uriMatches = [...rawLatin.matchAll(/\/URI\s*\(([^)]+)\)/g)].map((m) => m[1]);
+  const uris = [...new Set(uriMatches)];
   return {
     pdf_header_verified: headerOk,
     page_count: pageCount,
+    uris,
   };
 }
 
@@ -871,6 +883,7 @@ async function renderSlideshowPdf(cdp, transportState, reportDir, exportsDir, ex
         page_count: pdfCheck.page_count,
         pdf_header_verified: pdfCheck.pdf_header_verified,
         exact_page_count_verified: pdfCheck.page_count === targetPages,
+        uris: pdfCheck.uris,
       },
       health: session.health,
     };
@@ -937,6 +950,7 @@ async function renderCorporateDeck(cdp, transportState, reportDir, exportsDir, d
         page_count: pdfCheck.page_count,
         pdf_header_verified: pdfCheck.pdf_header_verified,
         exact_page_count_verified: pdfCheck.page_count === targetPages,
+        uris: pdfCheck.uris,
       },
       health: session.health,
     };
@@ -1372,6 +1386,18 @@ export async function runExports({
         previews.push(...reportRun.previews);
         allHealth.index_desktop = reportRun.health.index_desktop;
         allHealth.index_mobile = reportRun.health.index_mobile;
+      }
+      if (includeSlideshow && fs.existsSync(path.join(reportDir, 'cards.html'))) {
+        const cardRun = await renderCards(cdp, transportState, reportDir, exportsDir, dpr);
+        cards = cardRun.cards;
+        allHealth.cards = cardRun.health;
+        const carouselCount = cards.filter((c) => String(c.name || '').startsWith('carousel-')).length;
+        const portraitCount = carouselCount > 0
+          ? carouselCount
+          : cards.filter((c) => c.expected_css_px?.width === 1080 && c.expected_css_px?.height === 1350).length;
+        const pdfRun = await renderSlideshowPdf(cdp, transportState, reportDir, exportsDir, portraitCount);
+        linkedinSlideshowPdf = pdfRun.pdf;
+        allHealth.slideshow_pdf = pdfRun.health;
       }
     } else if (resolvedStyle === 'personal') {
       const personalRun = await renderPersonalPreviews(cdp, transportState, reportDir, previewsDir, dpr);

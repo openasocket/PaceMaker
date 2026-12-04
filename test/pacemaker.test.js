@@ -10,7 +10,7 @@ const { execFileSync } = require('node:child_process');
 const { pathToFileURL } = require('node:url');
 
 const ROOT = path.resolve(__dirname, '..');
-const EXPECTED_VERSION = '0.3.1';
+const EXPECTED_VERSION = '0.4.0';
 
 const EXCLUDED_DIRS = new Set([
   '.git',
@@ -18,6 +18,7 @@ const EXCLUDED_DIRS = new Set([
   '__pycache__',
   '.maestro',
   'rustygraphify-out',
+  'out',
 ]);
 const EXCLUDED_FILES = new Set([
   '.git',
@@ -59,7 +60,7 @@ function commitFile(repoDir, fileRel, content, msg, dateIso, name = 'Jordan Dev'
   );
 }
 
-test('all 11 manifests and scripts/install-all.js are version-aligned (0.3.1); crew-persona.json validates v0.3.x schema', () => {
+test('all 11 manifests and scripts/install-all.js are version-aligned (0.4.0); crew-persona.json validates v0.4.x schema', () => {
   const versionedManifests = [
     'package.json',
     'crew-persona.json',
@@ -192,7 +193,7 @@ test('install-all.js --dry-run and live sync cover all 10 harnesses including cu
       { env: isoEnv, encoding: 'utf8' }
     );
     const dryReport = JSON.parse(dryStdout);
-    assert.equal(dryReport.version, EXPECTED_VERSION, 'install-all.js --dry-run must report 0.3.1');
+    assert.equal(dryReport.version, EXPECTED_VERSION, 'install-all.js --dry-run must report 0.4.0');
     assert.equal(dryReport.results.length, 10, 'Expected all 10 harnesses in report');
     assert.equal(dryReport.antigravityMode, 'skills', 'Antigravity should default to 1x skills mode');
     const cliEntry = dryReport.results.find((r) => r.id === 'cursor-cli');
@@ -459,6 +460,7 @@ test('v0.3.0 E2E 3-style suite (social, corporate, personal) + non-Maestro brand
     assert.equal(trustReuse.graph_artifacts_ingested, 1);
 
     const socialStoryPath = path.join(socialData, 'metrics_story.json');
+    const socialCopyPath = path.join(socialData, 'linkedin_post_draft.md');
     execFileSync(
       'python3',
       [
@@ -467,6 +469,7 @@ test('v0.3.0 E2E 3-style suite (social, corporate, personal) + non-Maestro brand
         '--manifest', path.join(socialData, 'repo_manifest.json'),
         '--out', socialStoryPath,
         '--methodology', path.join(socialData, 'methodology.md'),
+        '--social-copy-out', socialCopyPath,
         '--style', 'social',
       ],
       { stdio: 'pipe' }
@@ -475,8 +478,42 @@ test('v0.3.0 E2E 3-style suite (social, corporate, personal) + non-Maestro brand
     assert.equal(socialStory.meta.public_share_safe, true);
     assert.equal(socialStory.meta.maestro_detected, true);
     assert.ok(!JSON.stringify(socialStory).includes('SecretWidget'), 'SecretWidget must not leak in social story');
-    assert.ok(!/sha-?256/i.test(JSON.stringify(socialStory.social_story)), 'social_story cards must contain 0 SHA-256 hashes');
-    assert.ok(!/\b[0-9a-f]{64}\b/i.test(JSON.stringify(socialStory.social_story)), 'social_story cards must contain 0 64-hex hashes');
+    assert.deepEqual(
+      socialStory.social_story.cards.map((c) => c.id),
+      [
+        'hook_inflection',
+        'yoy_comparison',
+        'quality_proof',
+        'parallel_concurrency',
+        'workflow_leverage',
+        'stack_and_cadence',
+        'takeaway_cta',
+      ],
+      'social_story must emit the exact 7-slide executive carousel contract'
+    );
+    const socialStoryJson = JSON.stringify(socialStory.social_story);
+    assert.ok(!/sha-?256/i.test(socialStoryJson), 'social_story cards must contain 0 SHA-256 hashes');
+    assert.ok(!/\b[0-9a-f]{64}\b/i.test(socialStoryJson), 'social_story cards must contain 0 64-hex hashes');
+    assert.ok(!/\b(?:WATCH|ALERT|HEALTHY|GREEN|AMBER)\b/.test(socialStoryJson), 'social_story must never leak internal status labels');
+    assert.ok(!/\(LB\)|\b(?:LOC\/fn|non-merge)\b/i.test(socialStoryJson), 'social_story must never leak banned jargon');
+    for (const card of socialStory.social_story.cards) {
+      assert.ok(card.visual && card.visual.type, `Slide ${card.id} must have bespoke visual payload`);
+      assert.equal(card.kpis.length, 4, `Slide ${card.id} must have 4 KPIs`);
+    }
+
+    assert.ok(fs.existsSync(socialCopyPath), 'linkedin_post_draft.md must be generated via --social-copy-out');
+    const socialCopyMd = fs.readFileSync(socialCopyPath, 'utf8');
+    assert.ok(!socialCopyMd.includes('SecretWidget'), 'SecretWidget must not leak in linkedin_post_draft.md');
+    assert.match(socialCopyMd, /## Hook Options/);
+    assert.match(socialCopyMd, /### Option 1/);
+    assert.match(socialCopyMd, /### Option 2/);
+    assert.match(socialCopyMd, /### Option 3/);
+    assert.match(socialCopyMd, /## Main Post Body/);
+    assert.match(socialCopyMd, /## First Comment A/);
+    const mainPostSection = socialCopyMd.split('## First Comment A')[0];
+    assert.ok(!/\b[0-9a-f]{64}\b/i.test(mainPostSection), 'Main LinkedIn post body must contain 0 SHA-256 hashes');
+    assert.ok(!/\b(?:WATCH|ALERT|HEALTHY|GREEN|AMBER)\b/.test(mainPostSection), 'Main LinkedIn post body must contain 0 internal status labels');
+    assert.ok(socialCopyMd.includes(socialStory.meta.metrics_story_sha256), 'First Comment A must include metrics_story_sha256');
 
     const socialBuild = JSON.parse(
       execFileSync(
@@ -523,9 +560,7 @@ test('v0.3.0 E2E 3-style suite (social, corporate, personal) + non-Maestro brand
       assert.equal(embedded.social_story.maestro_url, null);
       assert.ok(!content.includes('Built with Crew · PaceMaker'), `--no-branding failed on ${htmlFile}`);
       assert.ok(!content.includes('https://runmaestro.ai'), `--no-branding must strip https://runmaestro.ai from ${htmlFile}`);
-      if (htmlFile !== 'cards.html') {
-        assert.ok(!content.includes('runmaestro.ai'), `--no-branding must strip runmaestro.ai from ${htmlFile}`);
-      }
+      assert.ok(!content.includes('runmaestro.ai'), `--no-branding must strip runmaestro.ai from ${htmlFile}`);
     }
 
     // =========================================================================
@@ -716,9 +751,7 @@ test('v0.3.0 E2E 3-style suite (social, corporate, personal) + non-Maestro brand
       assert.equal(embedded.meta.maestro_url, null);
       assert.ok(content.includes('Built with Crew · PaceMaker'), `Missing PaceMaker branding in non-Maestro ${htmlFile}`);
       assert.ok(!content.includes('https://runmaestro.ai'), `Non-Maestro ${htmlFile} must NOT include https://runmaestro.ai`);
-      if (htmlFile !== 'cards.html') {
-        assert.ok(!content.includes('runmaestro.ai'), `Non-Maestro ${htmlFile} must NOT include runmaestro.ai`);
-      }
+      assert.ok(!content.includes('runmaestro.ai'), `Non-Maestro ${htmlFile} must NOT include runmaestro.ai`);
     }
 
     execFileSync(
@@ -792,8 +825,9 @@ test('v0.3.0 E2E 3-style suite (social, corporate, personal) + non-Maestro brand
       assert.equal(socialExportOut.status, 'PASS');
       assert.equal(socialExportOut.style, 'social');
       assert.equal(socialExportOut.public_share_safe, true);
+      assert.equal(socialExportOut.cards_count, 9, 'Expected 2 landscape + 7 portrait carousel plates');
       assert.equal(socialExportOut.linkedin_slideshow_pdf_verified, true);
-      assert.equal(socialExportOut.linkedin_slideshow_pdf_pages, 6);
+      assert.equal(socialExportOut.linkedin_slideshow_pdf_pages, 7);
       assert.equal(socialExportOut.console_errors_and_exceptions, 0);
       assert.equal(socialExportOut.broken_images, 0);
       assert.equal(socialExportOut.card_overflow_count, 0);
@@ -807,8 +841,11 @@ test('v0.3.0 E2E 3-style suite (social, corporate, personal) + non-Maestro brand
       const socialPdfBuf = fs.readFileSync(socialPdfPath);
       const socialPdfCheck = renderMod.inspectPdfBuffer(socialPdfBuf);
       assert.equal(socialPdfCheck.pdf_header_verified, true);
-      assert.equal(socialPdfCheck.page_count, 6);
-      assert.ok(socialPdfBuf.toString('latin1').includes('runmaestro.ai'), 'Social slideshow PDF should preserve clickable runmaestro.ai URI');
+      assert.equal(socialPdfCheck.page_count, 7);
+      assert.ok(
+        socialPdfCheck.uris.some((u) => u.startsWith('https://runmaestro.ai')),
+        `Social slideshow PDF should preserve clickable https://runmaestro.ai URI (got: ${JSON.stringify(socialPdfCheck.uris)})`
+      );
 
       // 2. Corporate export via CLI (--style auto -> corporate)
       const corpExportOut = JSON.parse(
@@ -900,6 +937,126 @@ test('v0.3.0 E2E 3-style suite (social, corporate, personal) + non-Maestro brand
       assert.equal(persOverrideOut.status, 'PASS');
       assert.equal(persOverrideOut.linkedin_slideshow_pdf_verified, true);
       assert.ok(fs.existsSync(path.join(persOverrideOutDir, 'linkedin-slideshow.pdf')));
+
+      // 5. Public-safe (--privacy strict) 7-slide LinkedIn decks for BOTH corporate (light editorial) & personal (craft insights)
+      const corpPublicStoryPath = path.join(tmpDir, 'corp-public-story.json');
+      const corpPublicCopyPath = path.join(tmpDir, 'corp-public-draft.md');
+      const corpPublicReport = path.join(tmpDir, 'report-corp-public');
+      execFileSync(
+        'python3',
+        [
+          path.join(ROOT, 'engine', 'compute_metrics.py'),
+          '--telemetry', path.join(socialData, 'raw_telemetry.json'),
+          '--manifest', path.join(socialData, 'repo_manifest.json'),
+          '--out', corpPublicStoryPath,
+          '--social-copy-out', corpPublicCopyPath,
+          '--style', 'corporate',
+        ],
+        { stdio: 'pipe' }
+      );
+      const corpPublicStory = JSON.parse(fs.readFileSync(corpPublicStoryPath, 'utf8'));
+      assert.equal(corpPublicStory.meta.public_share_safe, true);
+      assert.equal(corpPublicStory.social_story.theme_variant, 'light');
+      assert.equal(corpPublicStory.social_story.cards.length, 7);
+      assert.deepEqual(
+        corpPublicStory.social_story.cards.map((c) => c.id),
+        [
+          'corp_velocity_headline',
+          'corp_value_economics',
+          'corp_kpi_scorecard',
+          'corp_toolchain_roi',
+          'corp_portfolio_bandwidth',
+          'corp_risk_governance',
+          'corp_executive_summary',
+        ]
+      );
+      assert.equal(corpPublicStory.social_story.cards[1].visual.type, 'value_metrics');
+      assert.ok(!JSON.stringify(corpPublicStory).includes('SecretWidget'));
+      assert.ok(!fs.readFileSync(corpPublicCopyPath, 'utf8').includes('SecretWidget'));
+
+      execFileSync(
+        process.execPath,
+        [path.join(ROOT, 'engine', 'build_report.mjs'), '--metrics', corpPublicStoryPath, '--out', corpPublicReport, '--style', 'corporate'],
+        { stdio: 'pipe' }
+      );
+      const corpPublicExport = JSON.parse(
+        execFileSync(
+          process.execPath,
+          [path.join(ROOT, 'engine', 'render_exports.mjs'), '--report-dir', corpPublicReport, '--style', 'auto', '--include-slideshow'],
+          { encoding: 'utf8', timeout: 120000 }
+        )
+      );
+      assert.equal(corpPublicExport.status, 'PASS');
+      assert.equal(corpPublicExport.style, 'corporate');
+      assert.equal(corpPublicExport.public_share_safe, true);
+      assert.equal(corpPublicExport.linkedin_slideshow_pdf_verified, true);
+      assert.equal(corpPublicExport.linkedin_slideshow_pdf_pages, 7);
+      assert.equal(corpPublicExport.card_overflow_count, 0);
+      assert.equal(corpPublicExport.console_errors_and_exceptions, 0);
+      const corpLinkedinPdf = renderMod.inspectPdfBuffer(fs.readFileSync(path.join(corpPublicReport, 'exports', 'linkedin-slideshow.pdf')));
+      assert.equal(corpLinkedinPdf.page_count, 7);
+      assert.ok(corpLinkedinPdf.uris.some((u) => u.startsWith('https://runmaestro.ai')));
+
+      const persPublicStoryPath = path.join(tmpDir, 'pers-public-story.json');
+      const persPublicCopyPath = path.join(tmpDir, 'pers-public-draft.md');
+      const persPublicReport = path.join(tmpDir, 'report-pers-public');
+      execFileSync(
+        'python3',
+        [
+          path.join(ROOT, 'engine', 'compute_metrics.py'),
+          '--telemetry', path.join(socialData, 'raw_telemetry.json'),
+          '--manifest', path.join(socialData, 'repo_manifest.json'),
+          '--out', persPublicStoryPath,
+          '--social-copy-out', persPublicCopyPath,
+          '--style', 'personal',
+        ],
+        { stdio: 'pipe' }
+      );
+      const persPublicStory = JSON.parse(fs.readFileSync(persPublicStoryPath, 'utf8'));
+      assert.equal(persPublicStory.meta.public_share_safe, true);
+      assert.equal(persPublicStory.social_story.cards.length, 7);
+      assert.deepEqual(
+        persPublicStory.social_story.cards.map((c) => c.id),
+        [
+          'personal_rhythm',
+          'personal_focus_habits',
+          'personal_commit_dna',
+          'personal_wins',
+          'personal_craft_growth',
+          'personal_improvement_areas',
+          'personal_action_plan',
+        ]
+      );
+      assert.equal(persPublicStory.social_story.cards[0].visual.type, 'chronotype_rhythm');
+      assert.equal(persPublicStory.social_story.cards[1].visual.type, 'habit_breakdown');
+      assert.equal(persPublicStory.social_story.cards[3].visual.type, 'wins_showcase');
+      assert.equal(persPublicStory.social_story.cards[5].visual.type, 'improvement_areas');
+      assert.ok(!JSON.stringify(persPublicStory).includes('SecretWidget'));
+      assert.ok(!/\bFTE\b/i.test(JSON.stringify(persPublicStory.social_story)));
+      assert.ok(!/\bFTE\b/i.test(fs.readFileSync(persPublicCopyPath, 'utf8')));
+
+      execFileSync(
+        process.execPath,
+        [path.join(ROOT, 'engine', 'build_report.mjs'), '--metrics', persPublicStoryPath, '--out', persPublicReport, '--style', 'personal'],
+        { stdio: 'pipe' }
+      );
+      const persPublicExport = JSON.parse(
+        execFileSync(
+          process.execPath,
+          [path.join(ROOT, 'engine', 'render_exports.mjs'), '--report-dir', persPublicReport, '--style', 'auto', '--include-slideshow'],
+          { encoding: 'utf8', timeout: 120000 }
+        )
+      );
+      assert.equal(persPublicExport.status, 'PASS');
+      assert.equal(persPublicExport.style, 'personal');
+      assert.equal(persPublicExport.public_share_safe, true);
+      assert.equal(persPublicExport.linkedin_slideshow_pdf_verified, true);
+      assert.equal(persPublicExport.linkedin_slideshow_pdf_pages, 7);
+      assert.equal(persPublicExport.card_overflow_count, 0);
+      assert.equal(persPublicExport.console_errors_and_exceptions, 0);
+      const persLinkedinPdf = renderMod.inspectPdfBuffer(fs.readFileSync(path.join(persPublicReport, 'exports', 'linkedin-slideshow.pdf')));
+      assert.equal(persLinkedinPdf.page_count, 7);
+      assert.ok(persLinkedinPdf.uris.some((u) => u.startsWith('https://runmaestro.ai')));
     }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
