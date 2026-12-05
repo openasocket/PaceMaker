@@ -6144,7 +6144,7 @@ def run_self_test() -> None:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="PaceMaker v0.3.0 adaptive inflection, style-aware KPI/retro, Crew quality radar & Wrapped metrics engine")
+    parser = argparse.ArgumentParser(description="PaceMaker adaptive inflection, style-aware KPI/retro, Crew quality radar & Wrapped metrics engine")
     parser.add_argument("--telemetry", type=pathlib.Path, help="Path to raw_telemetry.json")
     parser.add_argument("--manifest", type=pathlib.Path, help="Path to repo_manifest.json")
     parser.add_argument("--out", type=pathlib.Path, help="Output path for metrics_story.json")

@@ -10,7 +10,7 @@ const { execFileSync } = require('node:child_process');
 const { pathToFileURL } = require('node:url');
 
 const ROOT = path.resolve(__dirname, '..');
-const EXPECTED_VERSION = '0.4.4';
+const EXPECTED_VERSION = '0.4.5';
 
 const EXCLUDED_DIRS = new Set([
   '.git',
@@ -66,7 +66,7 @@ function commitFile(repoDir, fileRel, content, msg, dateIso, name = 'Jordan Dev'
   );
 }
 
-test('all 11 manifests and scripts/install-all.js are version-aligned (0.4.4); crew-persona.json validates v0.4.x schema', () => {
+test('all 11 manifests and scripts/install-all.js are version-aligned (0.4.5); crew-persona.json validates v0.4.x schema', () => {
   const versionedManifests = [
     'package.json',
     'crew-persona.json',
@@ -133,6 +133,9 @@ test('all 11 manifests and scripts/install-all.js are version-aligned (0.4.4); c
   });
 
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
+  const installerMod = require(path.join(ROOT, 'scripts', 'install-all.js'));
+  assert.equal(installerMod.REPO_SLUG, 'openasocket/PaceMaker');
+  assert.equal(pkg.repository, installerMod.REPO_URL, 'package.json repository must match installer REPO_URL');
   assert.ok(
     Array.isArray(pkg.files) &&
       pkg.files.length > 0 &&
@@ -228,7 +231,7 @@ test('install-all.js --dry-run and live sync cover all 10 harnesses including cu
       { env: isoEnv, encoding: 'utf8' }
     );
     const dryReport = JSON.parse(dryStdout);
-    assert.equal(dryReport.version, EXPECTED_VERSION, 'install-all.js --dry-run must report 0.4.4');
+    assert.equal(dryReport.version, EXPECTED_VERSION, 'install-all.js --dry-run must report 0.4.5');
     assert.equal(dryReport.results.length, 10, 'Expected all 10 harnesses in report');
     assert.equal(dryReport.antigravityMode, 'skills', 'Antigravity should default to 1x skills mode');
     const cliEntry = dryReport.results.find((r) => r.id === 'cursor-cli');
@@ -419,7 +422,7 @@ test('installer security hardening: recursive symlink rejection, multiline TOML 
     const claudeSettings = JSON.parse(fs.readFileSync(path.join(freshHome, '.claude', 'settings.json'), 'utf8'));
     assert.equal(claudeSettings.enabledPlugins['pacemaker@pacemaker'], true);
     const claudeKnown = JSON.parse(fs.readFileSync(path.join(freshHome, '.claude', 'plugins', 'known_marketplaces.json'), 'utf8'));
-    assert.equal(claudeKnown.pacemaker.source.repo, 'pacemaker-crew/PaceMaker');
+    assert.equal(claudeKnown.pacemaker.source.repo, 'openasocket/PaceMaker');
     const claudeInstalled = JSON.parse(fs.readFileSync(path.join(freshHome, '.claude', 'plugins', 'installed_plugins.json'), 'utf8'));
     assert.equal(claudeInstalled.plugins['pacemaker@pacemaker'][0].version, EXPECTED_VERSION);
     assert.ok(
@@ -429,7 +432,19 @@ test('installer security hardening: recursive symlink rejection, multiline TOML 
 
     const codexToml = fs.readFileSync(path.join(freshHome, '.codex', 'config.toml'), 'utf8');
     assert.ok(codexToml.includes('[marketplaces.pacemaker]'));
+    assert.ok(codexToml.includes('source = "https://github.com/openasocket/PaceMaker.git"'));
     assert.ok(codexToml.includes('[plugins."pacemaker@pacemaker"]'));
+
+    // Legacy pacemaker-crew/PaceMaker Codex marketplace URL migrates cleanly to openasocket/PaceMaker.git
+    fs.writeFileSync(
+      path.join(freshHome, '.codex', 'config.toml'),
+      '[marketplaces.pacemaker]\nsource_type = "git"\nsource = "https://github.com/pacemaker-crew/PaceMaker.git"\n\n[plugins."pacemaker@pacemaker"]\nenabled = true\n',
+      'utf8'
+    );
+    installer.syncAllHarnesses({ env: freshEnv, home: freshHome, only: 'codex', noPull: true });
+    const migratedCodexToml = fs.readFileSync(path.join(freshHome, '.codex', 'config.toml'), 'utf8');
+    assert.ok(migratedCodexToml.includes('source = "https://github.com/openasocket/PaceMaker.git"'));
+    assert.ok(!migratedCodexToml.includes('pacemaker-crew/PaceMaker'));
 
     const grokToml = fs.readFileSync(path.join(freshHome, '.grok', 'config.toml'), 'utf8');
     assert.ok(grokToml.includes('[plugins]\nenabled = ["pacemaker"]'));
@@ -452,7 +467,7 @@ test('installer security hardening: recursive symlink rejection, multiline TOML 
     // 5. Windows .cmd invocation & shim quoting safety
     const winInv = installer.buildWindowsCmdInvocation(
       'C:\\Program Files (x86)\\Copilot\\copilot.cmd',
-      ['plugin', 'marketplace', 'add', 'pacemaker-crew/PaceMaker'],
+      ['plugin', 'marketplace', 'add', 'openasocket/PaceMaker'],
       { ComSpec: 'C:\\Windows\\System32\\cmd.exe' }
     );
     assert.equal(winInv.command, 'C:\\Windows\\System32\\cmd.exe');

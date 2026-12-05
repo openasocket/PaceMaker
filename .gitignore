@@ -14,3 +14,8 @@ rustygraphify-out/
 .agents/hooks.json
 .agents/mcp_config.json
 *.vibes-backup.json
+.crew/flashmob/
+.env
+.env.*
+.worktrees/
+worktrees/

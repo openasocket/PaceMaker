@@ -47,9 +47,13 @@ const { hasForbiddenDescriptorContent } = require('../hooks/lib');
 
 const ROOT = path.resolve(__dirname, '..');
 const PLUGIN_ID = 'pacemaker';
-const REPO_SLUG = 'pacemaker-crew/PaceMaker';
-const REPO_URL = 'https://github.com/pacemaker-crew/PaceMaker';
-const REPO_GIT_URL = 'https://github.com/pacemaker-crew/PaceMaker.git';
+const REPO_SLUG = 'openasocket/PaceMaker';
+const REPO_URL = 'https://github.com/openasocket/PaceMaker';
+const REPO_GIT_URL = 'https://github.com/openasocket/PaceMaker.git';
+const LEGACY_REPO_URLS = Object.freeze([
+  'https://github.com/pacemaker-crew/PaceMaker.git',
+  'https://github.com/pacemaker-crew/PaceMaker',
+]);
 
 const SYNC_ITEMS = [
   'AGENTS.md',
@@ -137,7 +141,7 @@ function readCurrentVersion(rootDir = ROOT) {
   } catch {
     // fallback
   }
-  return '0.4.4';
+  return '0.4.5';
 }
 
 function getHomeDir(env = process.env) {
@@ -1044,8 +1048,12 @@ function syncCodex(binPath, home, version, opts) {
   if (!toml.includes(`[marketplaces.${PLUGIN_ID}]`)) {
     const prefix = toml.trimEnd();
     toml = `${prefix ? `${prefix}\n\n` : ''}[marketplaces.${PLUGIN_ID}]\nsource_type = "git"\nsource = "${REPO_GIT_URL}"\n`;
-  } else if (toml.includes(`source = "${REPO_URL}"`)) {
-    toml = toml.replace(`source = "${REPO_URL}"`, `source = "${REPO_GIT_URL}"`);
+  } else {
+    for (const staleUrl of [REPO_URL, ...LEGACY_REPO_URLS]) {
+      if (toml.includes(`source = "${staleUrl}"`)) {
+        toml = toml.replace(`source = "${staleUrl}"`, `source = "${REPO_GIT_URL}"`);
+      }
+    }
   }
   if (!toml.includes(`[plugins."${PLUGIN_ID}@${PLUGIN_ID}"]`)) {
     const prefix = toml.trimEnd();
