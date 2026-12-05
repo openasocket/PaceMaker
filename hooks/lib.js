@@ -233,9 +233,10 @@ function rules(level = 'full', persona = DEFAULT_PERSONA) {
     '2. Anchor velocity to 1.0x self-baseline (or honest baseline_only on short histories) and prior-period QoQ/YoY/SoS deltas via engine/compute_metrics.py; evaluate the 6-signal Quality Radar and update .pacemaker.json.',
     '3. Fail closed on private/unverified repos in social/strict modes; assert zero personal paths, emails, secrets, or private repo names leak across all supplied roots.',
     '4. Emit canonical [PACEMAKER-PULSE] and [PACEMAKER-AUDIT] envelopes with SHA-256 digests and keep .pacemaker.json as PaceMaker sole-owner store (compose with Hipster, NeckBeard, HeadHoncho, MeasureUp, PropellerHead, EdgeLord; credit Maestro -> https://runmaestro.ai when detected).',
+    '5. Git commits & releases: every commit MUST have a clear subject, concise bulleted body (changes + verification), and single-line "Crew: PaceMaker <https://thecrewis.here/pacemaker>" trailer (or plan.gitTrailer in FlashMob; skip ONLY if CREW_GIT_TRAILERS=0 or "gitTrailers": false). Every tag/GitHub Release MUST use explicit written Markdown notes (--notes / --notes-file with ## What\'s Changed, highlights, commits, verification, and **Full Changelog**; NEVER bare --generate-notes).',
   ];
   if (resolvedLevel === 'paranoid') {
-    lines.push('5. Paranoid mode: require pacemaker-auditor read-only red-team signoff and 2x DPR render overflow=0 verification before declaring report ready.');
+    lines.push('6. Paranoid mode: require pacemaker-auditor read-only red-team signoff and 2x DPR render overflow=0 verification before declaring report ready.');
   }
   return lines.join('\n');
 }

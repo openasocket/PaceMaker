@@ -1,7 +1,7 @@
 {
   "name": "pacemaker",
   "displayName": "PaceMaker",
-  "version": "0.4.3",
+  "version": "0.4.4",
   "description": "Crew Quality & Velocity Reporting Agent: armored 1-to-100+ repo git auditing across 6 review windows and 3 output styles (social, corporate, personal) — Quality Radar ([PACEMAKER-PULSE]), QoQ/YoY/SoS inflections, 1080x1350 LinkedIn Slideshow PDFs, 16:9 corporate decks & KPI CSVs, and private craft retrospectives.",
   "author": {
     "name": "pacemaker contributors"

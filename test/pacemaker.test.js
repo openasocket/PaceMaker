@@ -10,13 +10,19 @@ const { execFileSync } = require('node:child_process');
 const { pathToFileURL } = require('node:url');
 
 const ROOT = path.resolve(__dirname, '..');
-const EXPECTED_VERSION = '0.4.3';
+const EXPECTED_VERSION = '0.4.4';
 
 const EXCLUDED_DIRS = new Set([
   '.git',
   'node_modules',
   '__pycache__',
   '.maestro',
+  '.agents',
+  '.ai-audit',
+  '.claude',
+  '.crew',
+  '.grok',
+  '.vitest',
   'rustygraphify-out',
   'out',
 ]);
@@ -60,7 +66,7 @@ function commitFile(repoDir, fileRel, content, msg, dateIso, name = 'Jordan Dev'
   );
 }
 
-test('all 11 manifests and scripts/install-all.js are version-aligned (0.4.3); crew-persona.json validates v0.4.x schema', () => {
+test('all 11 manifests and scripts/install-all.js are version-aligned (0.4.4); crew-persona.json validates v0.4.x schema', () => {
   const versionedManifests = [
     'package.json',
     'crew-persona.json',
@@ -222,7 +228,7 @@ test('install-all.js --dry-run and live sync cover all 10 harnesses including cu
       { env: isoEnv, encoding: 'utf8' }
     );
     const dryReport = JSON.parse(dryStdout);
-    assert.equal(dryReport.version, EXPECTED_VERSION, 'install-all.js --dry-run must report 0.4.3');
+    assert.equal(dryReport.version, EXPECTED_VERSION, 'install-all.js --dry-run must report 0.4.4');
     assert.equal(dryReport.results.length, 10, 'Expected all 10 harnesses in report');
     assert.equal(dryReport.antigravityMode, 'skills', 'Antigravity should default to 1x skills mode');
     const cliEntry = dryReport.results.find((r) => r.id === 'cursor-cli');
@@ -1783,4 +1789,32 @@ test('zero personal home paths, non-fixture emails, or secret/key prefixes anywh
   }
 
   assert.deepEqual(violations, [], `Found privacy/PII/secret hygiene leaks:\n${violations.join('\n')}`);
+});
+
+test('persona & agent instruction files enforce Crew git commit trailer, bulleted commit notes, and explicit release notes', () => {
+  const instructionFiles = [
+    'AGENTS.md',
+    'skills/pacemaker/SKILL.md',
+    'agents/pacemaker.md',
+    '.github/copilot-instructions.md',
+    'rules/pacemaker.mdc',
+    'SPEC.md',
+  ];
+  for (const rel of instructionFiles) {
+    const content = fs.readFileSync(path.join(ROOT, rel), 'utf8');
+    assert.ok(
+      content.includes('Crew: PaceMaker <https://thecrewis.here/pacemaker>'),
+      `${rel} must require Crew: PaceMaker trailer`
+    );
+    assert.ok(content.includes('CREW_GIT_TRAILERS=0'), `${rel} must document CREW_GIT_TRAILERS=0 opt-out`);
+    assert.ok(content.includes('"gitTrailers": false'), `${rel} must document "gitTrailers": false opt-out`);
+    assert.ok(content.includes('--generate-notes'), `${rel} must forbid bare --generate-notes releases`);
+    assert.ok(content.includes("## What's Changed"), `${rel} must require ## What's Changed in release notes`);
+  }
+
+  const { rules } = require(path.join(ROOT, 'hooks', 'lib.js'));
+  const activeRules = rules('full', 'carl');
+  assert.ok(activeRules.includes('Crew: PaceMaker <https://thecrewis.here/pacemaker>'));
+  assert.ok(activeRules.includes('CREW_GIT_TRAILERS=0'));
+  assert.ok(activeRules.includes('--generate-notes'));
 });
