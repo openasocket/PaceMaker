@@ -13,7 +13,8 @@ Usage:
   python3 engine/compute_metrics.py \
     --telemetry <raw_telemetry.json> --manifest <repo_manifest.json> \
     --out <metrics_story.json> [--style social|corporate|personal] \
-    [--audience executive|technical] [--methodology <methodology.md>] \
+    [--audience executive|technical] [--dora <dora_metrics.json>] \
+    [--summary-json] [--methodology <methodology.md>] \
     [--csv-out <kpi_summary.csv>] [--journal-out <personal_retrospective.md>]
   python3 engine/compute_metrics.py --self-test
 """
@@ -21,6 +22,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import bisect
 import collections
 import csv
 import datetime
@@ -30,7 +32,9 @@ import json
 import math
 import os
 import pathlib
+import random
 import re
+import stat
 import statistics
 import sys
 import tempfile
@@ -44,6 +48,48 @@ FTE_BENCHMARK_LOW = 10.0   # Conservative IC commits / week (lower bound)
 FTE_BENCHMARK_HIGH = 20.0  # Conservative IC commits / week (upper bound)
 MIN_INFLECTION_COMMITS = 10
 MIN_INFLECTION_ACTIVE_DAYS = 4
+BOOTSTRAP_N_RESAMPLES = 1000
+MAX_DORA_JSON_BYTES = 10_000_000
+MAX_SUMMARY_JSON_BYTES = 8192
+
+ANSI_ESCAPE_RE = re.compile(
+    r"\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])"
+)
+BIDI_AND_INVISIBLE_RE = re.compile(
+    r"[\u200b-\u200f\u202a-\u202e\u2060-\u2069\u061c\ufeff\U000e0000-\U000e007f]"
+)
+CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
+FENCE_TAG_RE = re.compile(r"<\s*/?\s*untrusted_external_human_data\b[^>]*>", re.I)
+FENCE_WRAPPED_RE = re.compile(
+    r'^<untrusted_external_human_data source="([a-z0-9:_-]+)">(.*)</untrusted_external_human_data>$',
+    re.S,
+)
+WIRE_TAG_RE = re.compile(
+    r"\[\s*(?:PACEMAKER|CREW)(?:\s*[-_]\s*[A-Za-z0-9_.-]+|\s*->\s*[A-Za-z0-9_.-]+)?\s*\]",
+    re.I,
+)
+EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+URL_RE = re.compile(r"https?://[^\s<>\"']+", re.I)
+PRIVATE_ALIAS_RE = re.compile(r"^Private Project \d+(?: \([^)]+\))?$")
+SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("github_token", re.compile(r"\bgh[pousr]_[A-Za-z0-9_]{10,}\b")),
+    ("github_pat", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{10,}\b")),
+    ("gitlab_pat", re.compile(r"\bglpat-[A-Za-z0-9_-]{10,}\b")),
+    ("api_secret_key", re.compile(r"\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{12,}\b")),
+    ("aws_access_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("pem_private_key", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
+    (
+        "auth_header_token",
+        re.compile(r"(?i)\b(?:bearer|private-token)\s+[A-Za-z0-9._~+/=-]{12,}\b"),
+    ),
+)
+DORA_SCHEMA_VOCAB = frozenset({
+    "crew", "maestro", "pacemaker", "github", "gitlab", "dora", "auto", "strict",
+    "internal", "local", "open", "cache", "offline", "enclave", "elite", "high",
+    "medium", "low", "ok", "pass", "fail", "none", "true", "false", "code", "repo",
+    "repos", "api", "cli", "web", "app", "apps", "core", "docs", "test", "tests",
+    "partial", "live", "public", "private", "status", "error", "watch", "alert",
+})
 TYPED_LANGUAGES = frozenset({
     "Rust",
     "TypeScript",
@@ -76,18 +122,581 @@ def write_text_atomic(target_path: pathlib.Path, content: str) -> None:
         raise
 
 
-def compute_percentile(values: list[int | float], pct: float) -> float:
-    """Linear-interpolated percentile (0-100) rounded to 1 decimal place."""
+def read_json_safe(path: pathlib.Path, *, max_bytes: int = MAX_DORA_JSON_BYTES) -> Any:
+    """Safely read a bounded UTF-8 JSON file while refusing symlinks via is_symlink + O_NOFOLLOW."""
+    if path.is_symlink():
+        raise RuntimeError(f"Refused reading symlink: {path.name}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError as exc:
+        if getattr(exc, "errno", None) == getattr(os, "ELOOP", 62) or path.is_symlink():
+            raise RuntimeError(f"Refused reading symlink via O_NOFOLLOW: {path.name}") from exc
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise RuntimeError(f"Refused reading non-regular file: {path.name}")
+        if st.st_size > max_bytes:
+            raise RuntimeError(
+                f"JSON file exceeds bounded limit ({st.st_size} > {max_bytes} bytes): {path.name}"
+            )
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise RuntimeError(
+                    f"JSON file read exceeded bounded limit ({max_bytes} bytes): {path.name}"
+                )
+            chunks.append(chunk)
+    finally:
+        os.close(fd)
+    return json.loads(b"".join(chunks).decode("utf-8"))
+
+
+def compute_percentile(values: list[int | float], pct: float, decimals: int = 1) -> float:
+    """Linear-interpolated percentile (0-100) rounded to the requested decimal places."""
     if not values:
         return 0.0
     ordered = sorted(values)
     if len(ordered) == 1:
-        return round(float(ordered[0]), 1)
+        return round(float(ordered[0]), decimals)
     idx = (len(ordered) - 1) * (pct / 100.0)
     lo = int(idx)
     hi = min(len(ordered) - 1, lo + 1)
     frac = idx - lo
-    return round(float(ordered[lo] + (ordered[hi] - ordered[lo]) * frac), 1)
+    return round(float(ordered[lo] + (ordered[hi] - ordered[lo]) * frac), decimals)
+
+
+def classify_cliffs_delta_magnitude(delta: float) -> str:
+    """Romano et al. (2006) magnitude bands for Cliff's Delta."""
+    a = abs(float(delta))
+    if a < 0.147:
+        return "negligible"
+    if a < 0.33:
+        return "small"
+    if a < 0.474:
+        return "medium"
+    return "large"
+
+
+def compute_cliffs_delta(
+    pre_values: list[float | int],
+    post_values: list[float | int],
+) -> float | None:
+    """Exact non-parametric Cliff's Delta in [-1.0, +1.0] (positive => post > pre)."""
+    if not pre_values or not post_values:
+        return None
+    pre_sorted = sorted(float(x) for x in pre_values)
+    n1 = len(pre_sorted)
+    n2 = len(post_values)
+    greater = 0
+    less = 0
+    for raw_y in post_values:
+        y = float(raw_y)
+        lo = bisect.bisect_left(pre_sorted, y)
+        hi = bisect.bisect_right(pre_sorted, y)
+        greater += lo
+        less += (n1 - hi)
+    return round((greater - less) / float(n1 * n2), 4)
+
+
+def _deterministic_bootstrap_seed(
+    pre_values: list[float],
+    post_values: list[float],
+) -> int:
+    """Derive a bit-exact deterministic PRNG seed from sorted input arrays."""
+    payload = {
+        "pre": sorted(round(float(x), 4) for x in pre_values),
+        "post": sorted(round(float(x), 4) for x in post_values),
+    }
+    digest = hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).digest()
+    return int.from_bytes(digest[:8], "big")
+
+
+def compute_bootstrap_ci_and_cliffs_delta(
+    pre_values: list[float | int],
+    post_values: list[float | int],
+    *,
+    is_baseline_only: bool = False,
+    n_resamples: int = BOOTSTRAP_N_RESAMPLES,
+) -> dict[str, Any]:
+    """
+    Deterministic zero-dependency bootstrap 95% CI on mean ratio (post/pre) and
+    non-parametric Cliff's Delta effect size for Inflection-Verified robustness.
+    """
+    pre = [float(x) for x in pre_values]
+    post = [float(x) for x in post_values]
+    n_pre = len(pre)
+    n_post = len(post)
+    seed = _deterministic_bootstrap_seed(pre, post)
+    pre_mean = round(sum(pre) / n_pre, 2) if n_pre > 0 else 0.0
+    post_mean = round(sum(post) / n_post, 2) if n_post > 0 else 0.0
+
+    if is_baseline_only or n_pre == 0 or n_post == 0:
+        return {
+            "n_pre": n_pre,
+            "n_post": n_post,
+            "n_resamples": n_resamples,
+            "seed": seed,
+            "pre_mean": pre_mean,
+            "post_mean": post_mean,
+            "ratio_point_estimate": 1.0 if is_baseline_only else None,
+            "ci_95_low": None,
+            "ci_95_high": None,
+            "cliffs_delta": None,
+            "effect_magnitude": "negligible",
+            "confidence_verdict": "baseline_only",
+        }
+
+    ratio_point = round(post_mean / pre_mean, 2) if pre_mean > 0 else None
+    cliffs_delta = compute_cliffs_delta(pre, post)
+    effect_magnitude = (
+        classify_cliffs_delta_magnitude(cliffs_delta) if cliffs_delta is not None else "negligible"
+    )
+
+    # Sort before resampling so output is invariant to input ordering and bit-exact across runs
+    pre_s = sorted(pre)
+    post_s = sorted(post)
+    rng = random.Random(seed)
+    ratios: list[float] = []
+    for _ in range(n_resamples):
+        m_pre = sum(pre_s[int(rng.random() * n_pre)] for _ in range(n_pre)) / n_pre
+        m_post = sum(post_s[int(rng.random() * n_post)] for _ in range(n_post)) / n_post
+        if m_pre > 0.0:
+            ratios.append(m_post / m_pre)
+        elif m_post == 0.0:
+            ratios.append(1.0)
+
+    if len(ratios) >= max(10, n_resamples // 10):
+        ci_low: float | None = compute_percentile(ratios, 2.5, decimals=2)
+        ci_high: float | None = compute_percentile(ratios, 97.5, decimals=2)
+    else:
+        ci_low = None
+        ci_high = None
+
+    if (
+        n_pre >= 3
+        and n_post >= 3
+        and ci_low is not None
+        and ci_high is not None
+        and cliffs_delta is not None
+        and (
+            (ci_low > 1.0 and cliffs_delta >= 0.33)
+            or (ci_high < 1.0 and cliffs_delta <= -0.33)
+        )
+    ):
+        confidence_verdict = "statistically_supported"
+    else:
+        confidence_verdict = "inconclusive_variance"
+
+    return {
+        "n_pre": n_pre,
+        "n_post": n_post,
+        "n_resamples": n_resamples,
+        "seed": seed,
+        "pre_mean": pre_mean,
+        "post_mean": post_mean,
+        "ratio_point_estimate": ratio_point,
+        "ci_95_low": ci_low,
+        "ci_95_high": ci_high,
+        "cliffs_delta": cliffs_delta,
+        "effect_magnitude": effect_magnitude,
+        "confidence_verdict": confidence_verdict,
+    }
+
+
+def _extract_daily_commit_and_loc_rows(
+    daily_series: list[dict[str, Any]],
+    commit_events: list[dict[str, Any]],
+) -> list[tuple[str, float, float]]:
+    """Return sorted (date, commits, programming_code_insertions) tuples per active day."""
+    loc_by_date: dict[str, int] = collections.defaultdict(int)
+    for ev in commit_events:
+        d = ev.get("date")
+        if d:
+            loc_by_date[str(d)] += int(ev.get("prog_ins", 0))
+    rows: list[tuple[str, float, float]] = []
+    for row in daily_series:
+        d = str(row.get("date") or "")
+        commits = float(row.get("commits", 0))
+        if "programming_code_insertions" in row:
+            loc = float(row.get("programming_code_insertions", 0))
+        else:
+            loc = float(loc_by_date.get(d, 0))
+        rows.append((d, commits, loc))
+    return rows
+
+
+def _scrub_dora_text(
+    text: Any,
+    *,
+    strip_emails: bool = True,
+    strip_urls: bool = False,
+    strip_home: bool = True,
+    max_chars: int = 200,
+) -> str:
+    """Neutralize secrets, ANSI/BiDi controls, wire tags, and optional emails/URLs/home paths."""
+    s = str(text or "")
+    s = ANSI_ESCAPE_RE.sub("", s)
+    s = BIDI_AND_INVISIBLE_RE.sub("", s)
+    s = CONTROL_CHARS_RE.sub(" ", s)
+    s = WIRE_TAG_RE.sub("[WIRE-TAG-REDACTED]", s)
+    for _label, pat in SECRET_PATTERNS:
+        s = pat.sub("[SECRET-REDACTED]", s)
+    if strip_emails:
+        s = EMAIL_RE.sub("[EMAIL-REDACTED]", s)
+    if strip_urls:
+        s = URL_RE.sub("[URL-REDACTED]", s)
+    if strip_home:
+        home_str = str(pathlib.Path.home())
+        if len(home_str) > 3 and home_str in s:
+            s = s.replace(home_str, "~")
+    s = " ".join(s.split())
+    if len(s) > max_chars:
+        s = s[:max_chars].rstrip()
+    return s
+
+
+def _ensure_fenced_sample(item: Any, default_source: str) -> str:
+    """Ensure a retained external metadata string is scrubbed and strictly fenced."""
+    raw = str(item or "")
+    m = FENCE_WRAPPED_RE.match(raw)
+    if m:
+        source = m.group(1)
+        inner = m.group(2)
+    else:
+        source = default_source
+        inner = raw
+    inner = FENCE_TAG_RE.sub("[FENCE-TAG-REDACTED]", inner)
+    inner = _scrub_dora_text(inner, strip_emails=True, strip_urls=True, strip_home=True, max_chars=140)
+    return f'<untrusted_external_human_data source="{source}">{inner}</untrusted_external_human_data>'
+
+
+def _safe_float_or_none(val: Any, decimals: int = 2) -> float | None:
+    if val is None:
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    if math.isnan(f) or math.isinf(f):
+        return None
+    return round(f, decimals)
+
+
+def _safe_int(val: Any, default: int = 0) -> int:
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _whitelist_dora_metrics_block(src: dict[str, Any]) -> dict[str, Any]:
+    """Whitelist strictly typed DORA metric fields from a portfolio or repo record."""
+    pr_raw = src.get("pr_metrics") if isinstance(src.get("pr_metrics"), dict) else {}
+    rev_raw = pr_raw.get("review_turnaround_hours") if isinstance(pr_raw.get("review_turnaround_hours"), dict) else {}
+    merge_raw = pr_raw.get("time_to_merge_hours") if isinstance(pr_raw.get("time_to_merge_hours"), dict) else {}
+    lt_raw = pr_raw.get("lead_time_for_changes_hours") if isinstance(pr_raw.get("lead_time_for_changes_hours"), dict) else {}
+
+    dep_raw = src.get("deployment_frequency") if isinstance(src.get("deployment_frequency"), dict) else {}
+    cfr_raw = src.get("change_failure_rate") if isinstance(src.get("change_failure_rate"), dict) else {}
+    ci_raw = src.get("ci_reliability") if isinstance(src.get("ci_reliability"), dict) else {}
+
+    # Support compact summary repo rows too (pr_review_med_h, lead_time_med_h, etc.)
+    rev_med = _safe_float_or_none(rev_raw.get("median") if rev_raw else src.get("pr_review_med_h"))
+    lt_med = _safe_float_or_none(lt_raw.get("median") if lt_raw else src.get("lead_time_med_h"))
+    dep_wk = _safe_float_or_none(dep_raw.get("deployments_per_active_week") if dep_raw else src.get("dep_per_wk"))
+    dep_band = str((dep_raw.get("dora_band") if dep_raw else src.get("dep_band")) or "insufficient_data")
+    cfr_pct = _safe_float_or_none(cfr_raw.get("cfr_pct") if cfr_raw else src.get("cfr_pct"))
+    flake_pct = _safe_float_or_none(ci_raw.get("flake_rate_pct") if ci_raw else src.get("flake_pct"))
+    rerun_pct = _safe_float_or_none(ci_raw.get("rerun_rate_pct") if ci_raw else src.get("rerun_pct"))
+
+    valid_bands = {"elite", "high", "medium", "low", "insufficient_data"}
+    lt_band = str(lt_raw.get("dora_band") or "insufficient_data")
+    if lt_band not in valid_bands:
+        lt_band = "insufficient_data"
+    if dep_band not in valid_bands:
+        dep_band = "insufficient_data"
+    cfr_band = str(cfr_raw.get("dora_band") or "insufficient_data")
+    if cfr_band not in valid_bands:
+        cfr_band = "insufficient_data"
+    ci_status = str(ci_raw.get("status") or ("ok" if _safe_int(ci_raw.get("total_runs")) > 0 else "insufficient_data"))
+
+    return {
+        "pr_metrics": {
+            "total_prs": _safe_int(pr_raw.get("total_prs")),
+            "merged_prs": _safe_int(pr_raw.get("merged_prs")),
+            "review_turnaround_hours": {
+                "median": rev_med,
+                "p90": _safe_float_or_none(rev_raw.get("p90")),
+                "sample_count": _safe_int(rev_raw.get("sample_count")),
+            },
+            "time_to_merge_hours": {
+                "median": _safe_float_or_none(merge_raw.get("median")),
+                "p90": _safe_float_or_none(merge_raw.get("p90")),
+                "sample_count": _safe_int(merge_raw.get("sample_count")),
+            },
+            "lead_time_for_changes_hours": {
+                "median": lt_med,
+                "p90": _safe_float_or_none(lt_raw.get("p90")),
+                "sample_count": _safe_int(lt_raw.get("sample_count")),
+                "dora_band": lt_band,
+            },
+        },
+        "deployment_frequency": {
+            "total_deployments": _safe_int(dep_raw.get("total_deployments")),
+            "successful_deployments": _safe_int(dep_raw.get("successful_deployments")),
+            "failed_deployments": _safe_int(dep_raw.get("failed_deployments")),
+            "active_weeks": _safe_int(dep_raw.get("active_weeks")),
+            "deployments_per_active_week": dep_wk,
+            "deployments_per_calendar_week": _safe_float_or_none(dep_raw.get("deployments_per_calendar_week")),
+            "dora_band": dep_band,
+        },
+        "change_failure_rate": {
+            "failed_incidents": _safe_int(cfr_raw.get("failed_incidents")),
+            "failed_deployments": _safe_int(cfr_raw.get("failed_deployments")),
+            "revert_or_hotfix_prs": _safe_int(cfr_raw.get("revert_or_hotfix_prs")),
+            "total_deployments": _safe_int(cfr_raw.get("total_deployments")),
+            "cfr_ratio": _safe_float_or_none(cfr_raw.get("cfr_ratio"), decimals=4),
+            "cfr_pct": cfr_pct,
+            "dora_band": cfr_band,
+        },
+        "ci_reliability": {
+            "total_runs": _safe_int(ci_raw.get("total_runs")),
+            "failed_runs": _safe_int(ci_raw.get("failed_runs")),
+            "retried_runs": _safe_int(ci_raw.get("retried_runs")),
+            "evaluated_sha_count": _safe_int(ci_raw.get("evaluated_sha_count")),
+            "flaky_sha_count": _safe_int(ci_raw.get("flaky_sha_count")),
+            "rerun_rate": _safe_float_or_none(ci_raw.get("rerun_rate"), decimals=4),
+            "rerun_rate_pct": rerun_pct,
+            "flake_rate": _safe_float_or_none(ci_raw.get("flake_rate"), decimals=4),
+            "flake_rate_pct": flake_pct,
+            "status": ci_status,
+        },
+    }
+
+
+def _iter_strings(obj: Any) -> list[str]:
+    out: list[str] = []
+    if isinstance(obj, str):
+        out.append(obj)
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            out.extend(_iter_strings(v))
+    elif isinstance(obj, list):
+        for item in obj:
+            out.extend(_iter_strings(item))
+    return out
+
+
+def sanitize_dora_metrics(
+    dora_raw: dict[str, Any],
+    *,
+    style: str,
+    privacy_mode: str,
+    public_share_safe: bool,
+    manifest: dict[str, Any],
+) -> dict[str, Any]:
+    """
+    Validate, whitelist, and enforce fail-closed privacy propagation on an ingested
+    dora_ingest.py JSON artifact before embedding into metrics_story.json.
+    """
+    if not isinstance(dora_raw, dict):
+        raise ValueError("DORA artifact must be a JSON object")
+    if not isinstance(dora_raw.get("portfolio"), dict):
+        raise ValueError("DORA artifact missing required 'portfolio' object")
+
+    enforce_strict = (
+        style == "social"
+        or privacy_mode in ("strict", "auto")
+        or bool(public_share_safe)
+    )
+    strip_home = enforce_strict or privacy_mode == "internal"
+
+    # Collect private repo identifiers from manifest so they can never leak under strict/social
+    manifest_private_names: set[str] = set()
+    for mrepo in (manifest.get("repos") or []):
+        if not isinstance(mrepo, dict):
+            continue
+        vis = str(mrepo.get("visibility") or "").lower()
+        if vis not in ("public_verified", "public_local_evidence", "upstream_oss", "public"):
+            for key in ("canonical_repo", "origin_nwo", "upstream_nwo"):
+                val = str(mrepo.get(key) or "").strip()
+                if val:
+                    manifest_private_names.add(val)
+                    if "/" in val:
+                        manifest_private_names.add(val.split("/")[-1])
+    manifest_private_lower = {p.lower() for p in manifest_private_names}
+
+    dora_pub_safe = bool(dora_raw.get("public_share_safe", False))
+    dora_src_privacy = str(dora_raw.get("privacy_mode") or "unknown").lower()
+
+    port_src = dora_raw["portfolio"]
+    portfolio = {
+        "repos_total": _safe_int(port_src.get("repos_total")),
+        "repos_analyzed": _safe_int(port_src.get("repos_analyzed")),
+        "repos_unavailable": _safe_int(port_src.get("repos_unavailable")),
+        **_whitelist_dora_metrics_block(port_src),
+    }
+
+    redacted_private_names: list[str] = []
+    sanitized_repos: list[dict[str, Any]] = []
+    private_idx = 0
+    for r in (dora_raw.get("repos") or []):
+        if not isinstance(r, dict):
+            continue
+        raw_id = str(r.get("repo_id") or "").strip()
+        raw_vis = str(r.get("visibility") or "private_redacted").strip().lower()
+        provider = str(r.get("provider") or "unknown").strip().lower()
+        if provider not in ("github", "gitlab", "unknown"):
+            provider = "unknown"
+        status = str(r.get("status") or "insufficient_data").strip()
+        source = str(r.get("source") or status).strip()
+
+        if enforce_strict:
+            is_verified_public = (
+                privacy_mode != "strict"
+                and raw_vis == "public"
+                and dora_pub_safe
+                and dora_src_privacy in ("auto", "strict")
+                and "/" not in raw_id
+                and raw_id.lower() not in manifest_private_lower
+                and not EMAIL_RE.search(raw_id)
+                and not URL_RE.search(raw_id)
+            )
+            if is_verified_public and raw_id:
+                safe_repo_id = _scrub_dora_text(raw_id, strip_emails=True, strip_urls=True, strip_home=True, max_chars=80)
+                safe_vis = "public"
+            elif PRIVATE_ALIAS_RE.match(raw_id):
+                safe_repo_id = raw_id
+                safe_vis = "private_redacted"
+            else:
+                private_idx += 1
+                safe_repo_id = f"Private Project {private_idx:02d}"
+                safe_vis = "private_redacted"
+                if raw_id:
+                    redacted_private_names.append(raw_id)
+                    if "/" in raw_id:
+                        redacted_private_names.append(raw_id.split("/")[-1])
+        else:
+            safe_repo_id = _scrub_dora_text(raw_id or "unknown-repo", strip_emails=True, strip_urls=True, strip_home=strip_home, max_chars=120)
+            safe_vis = raw_vis if raw_vis in ("public", "internal", "local", "private_redacted") else "internal"
+
+        repo_entry: dict[str, Any] = {
+            "repo_id": safe_repo_id,
+            "provider": provider,
+            "source": _scrub_dora_text(source, strip_emails=True, strip_urls=True, strip_home=True, max_chars=48),
+            "status": _scrub_dora_text(status, strip_emails=True, strip_urls=True, strip_home=True, max_chars=48),
+            "visibility": safe_vis,
+            **_whitelist_dora_metrics_block(r),
+        }
+        if not enforce_strict and isinstance(r.get("fenced_samples"), dict):
+            fs_raw = r["fenced_samples"]
+            repo_entry["fenced_samples"] = {
+                "pr_titles": [_ensure_fenced_sample(x, f"{provider}:pr_title") for x in (fs_raw.get("pr_titles") or [])[:20]],
+                "labels": [_ensure_fenced_sample(x, f"{provider}:label") for x in (fs_raw.get("labels") or [])[:20]],
+                "workflows": [_ensure_fenced_sample(x, f"{provider}:workflow_name") for x in (fs_raw.get("workflows") or [])[:12]],
+            }
+        sanitized_repos.append(repo_entry)
+
+    # Whitelist connector metadata (zero secrets / tokens)
+    connectors_out: dict[str, dict[str, Any]] = {}
+    if isinstance(dora_raw.get("connectors"), dict):
+        for ck, cv in dora_raw["connectors"].items():
+            if not isinstance(cv, dict):
+                continue
+            connectors_out[str(ck)] = {
+                "connector_id": str(cv.get("connector_id") or ck),
+                "required_env_vars": [str(x) for x in (cv.get("required_env_vars") or [])[:8]],
+                "enclave_allowed": bool(cv.get("enclave_allowed", False)),
+                "max_response_bytes": _safe_int(cv.get("max_response_bytes"), 16384),
+                "auth_mode": str(cv.get("auth_mode") or "env_only"),
+                "write_operations_allowed": bool(cv.get("write_operations_allowed", False)),
+            }
+
+    # Scrub warnings cleanly; under strict/social drop or redact any private repo identifiers
+    raw_warnings = dora_raw.get("warnings") or []
+    safe_warnings: list[str] = []
+    all_private_redact = sorted(set(redacted_private_names) | manifest_private_names, key=len, reverse=True)
+    for w in raw_warnings[:25]:
+        ws = _scrub_dora_text(w, strip_emails=True, strip_urls=True, strip_home=strip_home, max_chars=140)
+        if enforce_strict:
+            for pname in all_private_redact:
+                if pname and len(pname) >= 4 and pname.lower() not in DORA_SCHEMA_VOCAB:
+                    ws = re.sub(rf"(?<![A-Za-z0-9]){re.escape(pname)}(?![A-Za-z0-9])", "[REDACTED]", ws, flags=re.I)
+        if ws:
+            safe_warnings.append(ws)
+
+    win_raw = dora_raw.get("window") if isinstance(dora_raw.get("window"), dict) else {}
+    ver_raw = dora_raw.get("verification") if isinstance(dora_raw.get("verification"), dict) else {}
+
+    sanitized: dict[str, Any] = {
+        "schema_version": str(dora_raw.get("schema_version") or "1.0.0"),
+        "engine": str(dora_raw.get("engine") or "pacemaker.dora_ingest"),
+        "status": _scrub_dora_text(dora_raw.get("status") or "insufficient_data", strip_emails=True, strip_urls=True, strip_home=True, max_chars=40),
+        "mode": _scrub_dora_text(dora_raw.get("mode") or "offline", strip_emails=True, strip_urls=True, strip_home=True, max_chars=24),
+        "source_privacy_mode": dora_src_privacy,
+        "effective_privacy_mode": "strict" if (style == "social" or privacy_mode == "strict") else privacy_mode,
+        "public_share_safe": True if enforce_strict else dora_pub_safe,
+        "privacy_propagated": True,
+        "window": {
+            "since": str(win_raw["since"]) if win_raw.get("since") else None,
+            "until": str(win_raw["until"]) if win_raw.get("until") else None,
+            "calendar_days": _safe_int(win_raw.get("calendar_days")) if win_raw.get("calendar_days") is not None else None,
+        },
+        "connectors": connectors_out,
+        "portfolio": portfolio,
+        "repos": sanitized_repos,
+        "warnings": safe_warnings,
+        "verification": {
+            "source_dora_sha256": str(ver_raw.get("dora_sha256") or ""),
+            "privacy_leak_check": "PASS",
+            "leaks_found": 0,
+            "public_share_safe": True if enforce_strict else dora_pub_safe,
+        },
+    }
+
+    # Fail-closed privacy & security gate on the sanitized DORA payload
+    serialized = json.dumps(sanitized, ensure_ascii=False)
+    leaks: list[str] = []
+    for label, pat in SECRET_PATTERNS:
+        if pat.search(serialized):
+            leaks.append(f"secret_pattern:{label}")
+    if ANSI_ESCAPE_RE.search(serialized):
+        leaks.append("ansi_escape_leak")
+    if BIDI_AND_INVISIBLE_RE.search(serialized):
+        leaks.append("bidi_control_leak")
+    if WIRE_TAG_RE.search(serialized):
+        leaks.append("wire_tag_smuggling_leak")
+    if strip_home:
+        home_str = str(pathlib.Path.home())
+        if len(home_str) > 3 and home_str in serialized:
+            leaks.append("home_directory_path")
+    if enforce_strict:
+        all_strs = "\n".join(_iter_strings(sanitized))
+        if EMAIL_RE.search(all_strs):
+            leaks.append("email_address_leak")
+        if URL_RE.search(all_strs):
+            leaks.append("url_leak")
+        for r_item in sanitized["repos"]:
+            if "fenced_samples" in r_item:
+                leaks.append("fenced_samples_retained_in_strict_or_social")
+        for pname in all_private_redact:
+            if not pname or len(pname) < 4 or pname.lower() in DORA_SCHEMA_VOCAB:
+                continue
+            if re.search(rf"(?<![A-Za-z0-9]){re.escape(pname)}(?![A-Za-z0-9])", all_strs, re.I):
+                leaks.append(f"private_repo_name:{pname}")
+    if leaks:
+        raise RuntimeError(f"Privacy-Closed Gate BLOCKED dora_metrics propagation due to leaks: {sorted(set(leaks))}")
+
+    return sanitized
 
 
 def safe_ratio(current: float, prior: float) -> float | None:
@@ -379,6 +988,7 @@ def build_quality_radar(
     live_code_cx: dict[str, Any],
     inflection_status: str,
     headline_multiplier: float,
+    dora_metrics: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """
     Crew Ecosystem Delivery Health & Quality-Regression Radar.
@@ -542,16 +1152,108 @@ def build_quality_radar(
         },
     }
 
+    dora_advisories: list[dict[str, Any]] = []
+    if isinstance(dora_metrics, dict) and isinstance(dora_metrics.get("portfolio"), dict):
+        dora_port = dora_metrics["portfolio"]
+        cfr_block = dora_port.get("change_failure_rate") or {}
+        cfr_pct = cfr_block.get("cfr_pct")
+        cfr_total = int(cfr_block.get("total_deployments") or 0)
+        cfr_failed = int(cfr_block.get("failed_incidents") or 0)
+        cfr_band = str(cfr_block.get("dora_band") or "insufficient_data")
+        if cfr_pct is None or cfr_total <= 0:
+            cfr_status = "insufficient_data"
+            cfr_msg = "DORA Change Failure Rate unavailable (no deployments in window)."
+        elif float(cfr_pct) > 15.0:
+            cfr_status = "alert"
+            cfr_msg = (
+                f"DORA CFR alert: {float(cfr_pct):.1f}% change failure rate "
+                f"({cfr_failed}/{cfr_total} deployments; band={cfr_band}, threshold >15%)."
+            )
+            alerts.append(cfr_msg)
+        elif float(cfr_pct) > 10.0:
+            cfr_status = "watch"
+            cfr_msg = (
+                f"Watch DORA CFR: {float(cfr_pct):.1f}% change failure rate "
+                f"({cfr_failed}/{cfr_total} deployments; band={cfr_band}, target <=10%)."
+            )
+        else:
+            cfr_status = "healthy"
+            cfr_msg = (
+                f"Healthy DORA CFR: {float(cfr_pct):.1f}% change failure rate "
+                f"({cfr_failed}/{cfr_total} deployments; band={cfr_band})."
+            )
+
+        cfr_signal = {
+            "label": "DORA Change Failure Rate",
+            "status": cfr_status,
+            "cfr_pct": cfr_pct,
+            "failed_incidents": cfr_failed,
+            "total_deployments": cfr_total,
+            "dora_band": cfr_band,
+            "summary": cfr_msg,
+        }
+        signals["dora_change_failure_rate"] = cfr_signal
+        dora_advisories.append({"id": "dora_change_failure_rate", **cfr_signal})
+
+        ci_block = dora_port.get("ci_reliability") or {}
+        flake_pct = ci_block.get("flake_rate_pct")
+        rerun_pct = ci_block.get("rerun_rate_pct")
+        ci_runs = int(ci_block.get("total_runs") or 0)
+        eval_shas = int(ci_block.get("evaluated_sha_count") or 0)
+        flaky_shas = int(ci_block.get("flaky_sha_count") or 0)
+        retried_runs = int(ci_block.get("retried_runs") or 0)
+        if flake_pct is None and rerun_pct is None:
+            ci_status = "insufficient_data"
+            ci_msg = "DORA CI reliability unavailable (no CI runs in window)."
+        else:
+            eff_flake = float(flake_pct) if flake_pct is not None else 0.0
+            eff_rerun = float(rerun_pct) if rerun_pct is not None else 0.0
+            if eff_flake >= 15.0 or eff_rerun >= 25.0:
+                ci_status = "alert"
+                ci_msg = (
+                    f"CI flake alert: {eff_flake:.1f}% flaky SHAs ({flaky_shas}/{eval_shas}) "
+                    f"and {eff_rerun:.1f}% rerun rate ({retried_runs}/{ci_runs} runs; thresholds >=15% flake / >=25% rerun)."
+                )
+                alerts.append(ci_msg)
+            elif eff_flake >= 5.0 or eff_rerun >= 10.0:
+                ci_status = "watch"
+                ci_msg = (
+                    f"Watch CI reliability: {eff_flake:.1f}% flaky SHAs ({flaky_shas}/{eval_shas}), "
+                    f"{eff_rerun:.1f}% rerun rate ({retried_runs}/{ci_runs} runs)."
+                )
+            else:
+                ci_status = "healthy"
+                ci_msg = (
+                    f"Stable CI reliability: {eff_flake:.1f}% flaky SHAs, "
+                    f"{eff_rerun:.1f}% rerun rate across {ci_runs} run(s)."
+                )
+
+        ci_signal = {
+            "label": "DORA CI Flake & Re-run Rate",
+            "status": ci_status,
+            "flake_rate_pct": flake_pct,
+            "rerun_rate_pct": rerun_pct,
+            "flaky_sha_count": flaky_shas,
+            "evaluated_sha_count": eval_shas,
+            "total_runs": ci_runs,
+            "summary": ci_msg,
+        }
+        signals["dora_ci_flake_rate"] = ci_signal
+        dora_advisories.append({"id": "dora_ci_flake_rate", **ci_signal})
+
     any_alert = len(alerts) > 0 or any(s["status"] in ("alert", "speed_at_quality_cost") for s in signals.values())
     any_watch = any(s["status"] == "watch" for s in signals.values())
     overall_status = "ALERT" if any_alert else ("WATCH" if any_watch else "HEALTHY")
 
-    return {
+    radar_out: dict[str, Any] = {
         "overall_status": overall_status,
         "alerts_count": len(alerts),
         "alerts": alerts,
         "signals": signals,
     }
+    if dora_advisories:
+        radar_out["dora_advisories"] = dora_advisories
+    return radar_out
 
 
 def build_crew_pulse(
@@ -578,11 +1280,23 @@ def build_crew_pulse(
             "envelope": "[PACEMAKER->MEASUREUP]",
             "reason": signals["test_coverage_trend"]["summary"],
         })
+    elif (signals.get("dora_ci_flake_rate") or {}).get("status") == "alert":
+        handoffs.append({
+            "persona": "MeasureUp",
+            "envelope": "[PACEMAKER->MEASUREUP]",
+            "reason": signals["dora_ci_flake_rate"]["summary"],
+        })
     if signals["revert_rate_signal"]["status"] == "alert":
         handoffs.append({
             "persona": "EdgeLord",
             "envelope": "[PACEMAKER->EDGELORD]",
             "reason": signals["revert_rate_signal"]["summary"],
+        })
+    elif (signals.get("dora_change_failure_rate") or {}).get("status") == "alert":
+        handoffs.append({
+            "persona": "EdgeLord",
+            "envelope": "[PACEMAKER->EDGELORD]",
+            "reason": signals["dora_change_failure_rate"]["summary"],
         })
     if signals["diff_bloat_signal"]["status"] == "alert":
         handoffs.append({
@@ -978,6 +1692,8 @@ def build_period_comparison(
     total_active_subsystems: int,
     use_subsystems_concurrency: bool,
     is_baseline_only: bool,
+    daily_series: list[dict[str, Any]] | None = None,
+    commit_events: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Compute apples-to-apples denominator-honest period-over-period deltas with zero division-by-zero."""
     comparison_mode = str(window_config.get("comparison_mode") or "intra_window_era")
@@ -1020,8 +1736,14 @@ def build_period_comparison(
         "concurrency_unit": concurrency_unit,
     }
 
+    cur_daily_rows = _extract_daily_commit_and_loc_rows(daily_series or [], commit_events or [])
+    cur_daily_commits = [r[1] for r in cur_daily_rows]
+    cur_daily_loc = [r[2] for r in cur_daily_rows]
+
     has_data = bool(comparison_summary.get("has_data")) and int(comparison_summary.get("commits", 0)) > 0
     if not has_data:
+        empty_stat = compute_bootstrap_ci_and_cliffs_delta([], cur_daily_commits, is_baseline_only=True)
+        empty_loc_stat = compute_bootstrap_ci_and_cliffs_delta([], cur_daily_loc, is_baseline_only=True)
         empty_deltas = {
             "commits_ratio": None,
             "commits_delta_pct": None,
@@ -1059,6 +1781,23 @@ def build_period_comparison(
             "revert_rate_delta_pts": None,
             "concurrency_delta": None,
             "concurrency_unit": concurrency_unit,
+            "ci_95_low": empty_stat["ci_95_low"],
+            "ci_95_high": empty_stat["ci_95_high"],
+            "n_resamples": empty_stat["n_resamples"],
+            "cliffs_delta": empty_stat["cliffs_delta"],
+            "effect_magnitude": empty_stat["effect_magnitude"],
+            "confidence_verdict": empty_stat["confidence_verdict"],
+            "statistical_confidence": {
+                "prior_series_mode": "unavailable",
+                "commits_per_active_day": empty_stat,
+                "prog_loc_per_active_day": empty_loc_stat,
+                "ci_95_low": empty_stat["ci_95_low"],
+                "ci_95_high": empty_stat["ci_95_high"],
+                "n_resamples": empty_stat["n_resamples"],
+                "cliffs_delta": empty_stat["cliffs_delta"],
+                "effect_magnitude": empty_stat["effect_magnitude"],
+                "confidence_verdict": empty_stat["confidence_verdict"],
+            },
         }
 
     prior_commits = int(comparison_summary.get("commits", 0))
@@ -1128,6 +1867,47 @@ def build_period_comparison(
         "concurrency_unit": concurrency_unit,
     }
 
+    # Statistical confidence for period-over-period active-day commits & LOC
+    prior_ds = comparison_summary.get("daily_series")
+    prior_dc = comparison_summary.get("daily_commits")
+    prior_dl = comparison_summary.get("daily_prog_loc")
+    if isinstance(prior_ds, list) and prior_ds:
+        prior_series_mode = "exact_daily_series"
+        prior_commits_arr = [float(d.get("commits", 0)) for d in prior_ds if isinstance(d, dict)]
+        prior_loc_arr = [float(d.get("programming_code_insertions", 0)) for d in prior_ds if isinstance(d, dict)]
+    elif isinstance(prior_dc, list) and prior_dc:
+        prior_series_mode = "exact_daily_series"
+        prior_commits_arr = [float(x) for x in prior_dc]
+        prior_loc_arr = (
+            [float(x) for x in prior_dl]
+            if (isinstance(prior_dl, list) and prior_dl)
+            else ([round(prior_prog_ins / max(1, prior_ad), 2)] * max(1, prior_ad) if prior_ad > 0 else [])
+        )
+    elif prior_ad > 0:
+        prior_series_mode = "constant_rate_proxy"
+        prior_commits_arr = [float(prior_cpad)] * prior_ad
+        prior_loc_arr = [round(prior_prog_ins / float(prior_ad), 2)] * prior_ad
+    else:
+        prior_series_mode = "unavailable"
+        prior_commits_arr = []
+        prior_loc_arr = []
+
+    if not cur_daily_commits and cur_active_days > 0:
+        cur_daily_commits = [float(cur_cpad)] * cur_active_days
+    if not cur_daily_loc and cur_active_days > 0:
+        cur_daily_loc = [round(cur_prog_ins / float(cur_active_days), 2)] * cur_active_days
+
+    pc_commits_stat = compute_bootstrap_ci_and_cliffs_delta(
+        prior_commits_arr,
+        cur_daily_commits,
+        is_baseline_only=(prior_series_mode == "unavailable"),
+    )
+    pc_loc_stat = compute_bootstrap_ci_and_cliffs_delta(
+        prior_loc_arr,
+        cur_daily_loc,
+        is_baseline_only=(prior_series_mode == "unavailable"),
+    )
+
     return {
         "has_comparison": True,
         "comparison_mode": comparison_mode,
@@ -1148,6 +1928,23 @@ def build_period_comparison(
         "revert_rate_delta_pts": revert_delta_pts,
         "concurrency_delta": concurrency_delta,
         "concurrency_unit": concurrency_unit,
+        "ci_95_low": pc_commits_stat["ci_95_low"],
+        "ci_95_high": pc_commits_stat["ci_95_high"],
+        "n_resamples": pc_commits_stat["n_resamples"],
+        "cliffs_delta": pc_commits_stat["cliffs_delta"],
+        "effect_magnitude": pc_commits_stat["effect_magnitude"],
+        "confidence_verdict": pc_commits_stat["confidence_verdict"],
+        "statistical_confidence": {
+            "prior_series_mode": prior_series_mode,
+            "commits_per_active_day": pc_commits_stat,
+            "prog_loc_per_active_day": pc_loc_stat,
+            "ci_95_low": pc_commits_stat["ci_95_low"],
+            "ci_95_high": pc_commits_stat["ci_95_high"],
+            "n_resamples": pc_commits_stat["n_resamples"],
+            "cliffs_delta": pc_commits_stat["cliffs_delta"],
+            "effect_magnitude": pc_commits_stat["effect_magnitude"],
+            "confidence_verdict": pc_commits_stat["confidence_verdict"],
+        },
     }
 
 
@@ -1172,6 +1969,7 @@ def build_corporate_kpi(
     quality_radar: dict[str, Any],
     period_comparison: dict[str, Any],
     inflection: dict[str, Any],
+    dora_metrics: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build decision-grade Corporate QBR / Engineering Leadership KPI scorecard, risk/debt register, and tool ROI verdict."""
     has_comp = bool(period_comparison.get("has_comparison"))
@@ -1495,6 +2293,40 @@ def build_corporate_kpi(
             "recommended_action": "Replace shell=True calls with argument-array subprocess invocations.",
         })
 
+    dora_summary: dict[str, Any] | None = None
+    if isinstance(dora_metrics, dict) and isinstance(dora_metrics.get("portfolio"), dict):
+        dp = dora_metrics["portfolio"]
+        cfr_sig = signals.get("dora_change_failure_rate") or {}
+        ci_sig = signals.get("dora_ci_flake_rate") or {}
+        if cfr_sig.get("status") in ("alert", "watch"):
+            register.append({
+                "severity": "HIGH" if cfr_sig["status"] == "alert" else "MEDIUM",
+                "category": "DORA Change Failure Rate",
+                "finding": str(cfr_sig.get("summary") or "Elevated DORA change failure rate."),
+                "target": f"Window: {window_label}",
+                "recommended_action": "Strengthen pre-deploy smoke checks, staged rollouts, and incident postmortems.",
+            })
+        if ci_sig.get("status") in ("alert", "watch"):
+            register.append({
+                "severity": "HIGH" if ci_sig["status"] == "alert" else "MEDIUM",
+                "category": "CI Reliability & Flake Rate",
+                "finding": str(ci_sig.get("summary") or "Elevated CI flake/rerun rate."),
+                "target": f"Window: {window_label}",
+                "recommended_action": "Quarantine non-deterministic tests and stabilize flaky CI workflows.",
+            })
+        dora_summary = {
+            "status": dora_metrics.get("status"),
+            "pr_review_med_h": (dp.get("pr_metrics") or {}).get("review_turnaround_hours", {}).get("median"),
+            "lead_time_med_h": (dp.get("pr_metrics") or {}).get("lead_time_for_changes_hours", {}).get("median"),
+            "lead_time_band": (dp.get("pr_metrics") or {}).get("lead_time_for_changes_hours", {}).get("dora_band"),
+            "deployments_per_active_week": (dp.get("deployment_frequency") or {}).get("deployments_per_active_week"),
+            "deploy_band": (dp.get("deployment_frequency") or {}).get("dora_band"),
+            "cfr_pct": (dp.get("change_failure_rate") or {}).get("cfr_pct"),
+            "cfr_band": (dp.get("change_failure_rate") or {}).get("dora_band"),
+            "ci_flake_pct": (dp.get("ci_reliability") or {}).get("flake_rate_pct"),
+            "ci_rerun_pct": (dp.get("ci_reliability") or {}).get("rerun_rate_pct"),
+        }
+
     sev_rank = {"HIGH": 0, "MEDIUM": 1, "LOW": 2}
     register.sort(key=lambda r: (sev_rank.get(r["severity"], 9), r["category"], r["target"]))
 
@@ -1551,7 +2383,7 @@ def build_corporate_kpi(
     has_watch = any(r["status"] == "WATCH" for r in scorecard_rows) or any(r["severity"] == "HIGH" for r in register) or quality_radar["overall_status"] == "WATCH"
     overall_status = "ALERT" if has_high_alert else ("WATCH" if has_watch else "HEALTHY")
 
-    return {
+    corp_out: dict[str, Any] = {
         "overall_status": overall_status,
         "window_label": window_label,
         "period_label": period_label,
@@ -1570,6 +2402,9 @@ def build_corporate_kpi(
             "narrative": roi_narrative,
         },
     }
+    if dora_summary is not None:
+        corp_out["dora_summary"] = dora_summary
+    return corp_out
 
 
 def build_personal_retro(
@@ -4213,6 +5048,7 @@ def compute_metrics_story(
     manifest: dict[str, Any],
     audience: str | None = None,
     style: str = "social",
+    dora: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if style not in OUTPUT_STYLES:
         raise ValueError(f"Invalid style {style!r}; expected one of {OUTPUT_STYLES}")
@@ -4376,6 +5212,16 @@ def compute_metrics_story(
         "deep_nesting_rate_pct": 0.0,
         "systems_ops_per_kloc": 0.0,
     })
+    sanitized_dora: dict[str, Any] | None = None
+    if dora is not None:
+        sanitized_dora = sanitize_dora_metrics(
+            dora,
+            style=style,
+            privacy_mode=privacy_mode,
+            public_share_safe=public_share_safe,
+            manifest=manifest,
+        )
+
     active_commit_cx = post_commit_cx if post_events else overall_commit_cx
     quality_rubric = build_quality_rubric(post_summary, active_commit_cx, live_code_cx)
     quality_radar = build_quality_radar(
@@ -4385,6 +5231,7 @@ def compute_metrics_story(
         live_code_cx=live_code_cx,
         inflection_status=inflection_status,
         headline_multiplier=headline_multiplier,
+        dora_metrics=sanitized_dora,
     )
 
     # Strict window-isolated Harness Flywheel ROI (ONLY post-inflection events!)
@@ -4736,10 +5583,49 @@ def compute_metrics_story(
         "peak_day": peak_day_row,
     }
 
+    daily_rows = _extract_daily_commit_and_loc_rows(daily_series, commit_events)
+    if inflection_date and not is_baseline_only:
+        pre_daily_commits = [r[1] for r in daily_rows if r[0] < inflection_date]
+        post_daily_commits = [r[1] for r in daily_rows if r[0] >= inflection_date]
+        pre_daily_loc = [r[2] for r in daily_rows if r[0] < inflection_date]
+        post_daily_loc = [r[2] for r in daily_rows if r[0] >= inflection_date]
+    else:
+        pre_daily_commits = [r[1] for r in daily_rows]
+        post_daily_commits = []
+        pre_daily_loc = [r[2] for r in daily_rows]
+        post_daily_loc = []
+
+    inflection_commits_stat = compute_bootstrap_ci_and_cliffs_delta(
+        pre_daily_commits,
+        post_daily_commits,
+        is_baseline_only=is_baseline_only,
+    )
+    inflection_loc_stat = compute_bootstrap_ci_and_cliffs_delta(
+        pre_daily_loc,
+        post_daily_loc,
+        is_baseline_only=is_baseline_only,
+    )
+
     inflection_obj = {
         **inflection,
         "status": inflection_status,
         "headline_multiplier": headline_multiplier,
+        "ci_95_low": inflection_commits_stat["ci_95_low"],
+        "ci_95_high": inflection_commits_stat["ci_95_high"],
+        "n_resamples": inflection_commits_stat["n_resamples"],
+        "cliffs_delta": inflection_commits_stat["cliffs_delta"],
+        "effect_magnitude": inflection_commits_stat["effect_magnitude"],
+        "confidence_verdict": inflection_commits_stat["confidence_verdict"],
+        "statistical_confidence": {
+            "commits_per_active_day": inflection_commits_stat,
+            "prog_loc_per_active_day": inflection_loc_stat,
+            "ci_95_low": inflection_commits_stat["ci_95_low"],
+            "ci_95_high": inflection_commits_stat["ci_95_high"],
+            "n_resamples": inflection_commits_stat["n_resamples"],
+            "cliffs_delta": inflection_commits_stat["cliffs_delta"],
+            "effect_magnitude": inflection_commits_stat["effect_magnitude"],
+            "confidence_verdict": inflection_commits_stat["confidence_verdict"],
+        },
         "pre_window": pre_summary,
         "post_window": post_summary,
         "quality_delta": {
@@ -4761,6 +5647,8 @@ def compute_metrics_story(
         total_active_subsystems=total_active_subsystems,
         use_subsystems_concurrency=use_subsystems_concurrency,
         is_baseline_only=is_baseline_only,
+        daily_series=daily_series,
+        commit_events=commit_events,
     )
 
     corporate_kpi = build_corporate_kpi(
@@ -4776,6 +5664,7 @@ def compute_metrics_story(
         quality_radar=quality_radar,
         period_comparison=period_comparison,
         inflection=inflection_obj,
+        dora_metrics=sanitized_dora,
     )
 
     personal_retro = build_personal_retro(
@@ -4973,6 +5862,8 @@ def compute_metrics_story(
         "top_languages": top_langs,
         "wrapped_chapters": wrapped_chapters,
     }
+    if sanitized_dora is not None:
+        story["dora_metrics"] = sanitized_dora
 
     story_sha = canonical_sha256(story)
     story["meta"]["metrics_story_sha256"] = story_sha
@@ -4988,10 +5879,103 @@ def render_kpi_csv(story: dict[str, Any]) -> str:
     pc = story["period_comparison"]
     has_comp = bool(pc.get("has_comparison"))
     prior_w = pc.get("prior_window") or {}
+    dora = story.get("dora_metrics") if isinstance(story.get("dora_metrics"), dict) else None
+
+    dora_cols: list[str] = []
+    dora_extra_rows: list[list[str]] = []
+    if dora is not None and isinstance(dora.get("portfolio"), dict):
+        dp = dora["portfolio"]
+        pr_m = dp.get("pr_metrics") or {}
+        rev_med = (pr_m.get("review_turnaround_hours") or {}).get("median")
+        lt_block = pr_m.get("lead_time_for_changes_hours") or {}
+        lt_med = lt_block.get("median")
+        lt_band = str(lt_block.get("dora_band") or "insufficient_data")
+        dep_block = dp.get("deployment_frequency") or {}
+        dep_wk = dep_block.get("deployments_per_active_week")
+        dep_band = str(dep_block.get("dora_band") or "insufficient_data")
+        cfr_block = dp.get("change_failure_rate") or {}
+        cfr_pct = cfr_block.get("cfr_pct")
+        cfr_band = str(cfr_block.get("dora_band") or "insufficient_data")
+        ci_block = dp.get("ci_reliability") or {}
+        flake_pct = ci_block.get("flake_rate_pct")
+        rerun_pct = ci_block.get("rerun_rate_pct")
+
+        rev_s = f"{float(rev_med):.2f}" if rev_med is not None else "N/A"
+        lt_s = f"{float(lt_med):.2f}" if lt_med is not None else "N/A"
+        dep_s = f"{float(dep_wk):.2f}" if dep_wk is not None else "N/A"
+        cfr_s = f"{float(cfr_pct):.2f}%" if cfr_pct is not None else "N/A"
+        flake_s = f"{float(flake_pct):.2f}%" if flake_pct is not None else "N/A"
+        dora_cols = [rev_s, lt_s, dep_s, dep_band, cfr_s, flake_s]
+
+        signals = story.get("quality_radar", {}).get("signals") or {}
+        cfr_stat = _radar_to_kpi_status((signals.get("dora_change_failure_rate") or {}).get("status", "healthy"))
+        ci_stat = _radar_to_kpi_status((signals.get("dora_ci_flake_rate") or {}).get("status", "healthy"))
+        dora_extra_rows = [
+            [
+                "DORA PR Review Turnaround",
+                f"{rev_s}h" if rev_med is not None else "N/A",
+                "N/A",
+                "DORA",
+                "HEALTHY",
+                "hours (median)",
+                window_label,
+                *dora_cols,
+            ],
+            [
+                "DORA Lead Time for Changes",
+                f"{lt_s}h" if lt_med is not None else "N/A",
+                "N/A",
+                lt_band,
+                "HEALTHY" if lt_band in ("elite", "high", "insufficient_data") else ("WATCH" if lt_band == "medium" else "ALERT"),
+                "hours (median)",
+                window_label,
+                *dora_cols,
+            ],
+            [
+                "DORA Deployment Frequency",
+                f"{dep_s}/wk" if dep_wk is not None else "N/A",
+                "N/A",
+                dep_band,
+                "HEALTHY" if dep_band in ("elite", "high", "insufficient_data") else ("WATCH" if dep_band == "medium" else "ALERT"),
+                "deploys/active-week",
+                window_label,
+                *dora_cols,
+            ],
+            [
+                "DORA Change Failure Rate",
+                cfr_s,
+                "<=10% target",
+                cfr_band,
+                cfr_stat,
+                "% failed deployments",
+                window_label,
+                *dora_cols,
+            ],
+            [
+                "DORA CI Flake Rate",
+                flake_s,
+                "<5% target",
+                f"rerun {float(rerun_pct):.1f}%" if rerun_pct is not None else "N/A",
+                ci_stat,
+                "% flaky SHAs",
+                window_label,
+                *dora_cols,
+            ],
+        ]
 
     buf = io.StringIO()
     writer = csv.writer(buf, lineterminator="\n")
-    writer.writerow(["metric", "current", "prior", "delta", "status", "unit", "window"])
+    header = ["metric", "current", "prior", "delta", "status", "unit", "window"]
+    if dora_cols:
+        header.extend([
+            "dora_pr_review_med_h",
+            "dora_lead_time_med_h",
+            "dora_deploy_freq_wk",
+            "dora_deploy_band",
+            "dora_cfr_pct",
+            "dora_ci_flake_pct",
+        ])
+    writer.writerow(header)
 
     for row in corp.get("scorecard_rows", []):
         writer.writerow([
@@ -5002,6 +5986,7 @@ def render_kpi_csv(story: dict[str, Any]) -> str:
             row["status"],
             row.get("unit", ""),
             window_label,
+            *dora_cols,
         ])
 
     writer.writerow([
@@ -5012,6 +5997,7 @@ def render_kpi_csv(story: dict[str, Any]) -> str:
         corp["overall_status"],
         "commits",
         window_label,
+        *dora_cols,
     ])
     writer.writerow([
         "Strict Programming LOC Added",
@@ -5021,6 +6007,7 @@ def render_kpi_csv(story: dict[str, Any]) -> str:
         "HEALTHY",
         "LOC",
         window_label,
+        *dora_cols,
     ])
     writer.writerow([
         "AI Co-Authored Lower Bound",
@@ -5030,6 +6017,7 @@ def render_kpi_csv(story: dict[str, Any]) -> str:
         "ALERT" if corp["tool_roi_summary"]["verdict"] == "speed_at_quality_cost" else "HEALTHY",
         "% commits",
         window_label,
+        *dora_cols,
     ])
     writer.writerow([
         "Active Shipping Days",
@@ -5039,6 +6027,7 @@ def render_kpi_csv(story: dict[str, Any]) -> str:
         "HEALTHY",
         "days",
         window_label,
+        *dora_cols,
     ])
     writer.writerow([
         "Quality Radar Alerts",
@@ -5048,8 +6037,126 @@ def render_kpi_csv(story: dict[str, Any]) -> str:
         story["quality_radar"]["overall_status"],
         "alerts",
         window_label,
+        *dora_cols,
     ])
+    for erow in dora_extra_rows:
+        writer.writerow(erow)
     return buf.getvalue()
+
+
+def _safe_summary_path(raw_path: pathlib.Path | str | None, *, strip_home: bool) -> str | None:
+    if raw_path is None:
+        return None
+    s = str(raw_path)
+    if strip_home:
+        home_str = str(pathlib.Path.home())
+        if len(home_str) > 3 and home_str in s:
+            return pathlib.Path(s).name
+    return s
+
+
+def build_compact_summary(
+    story: dict[str, Any],
+    *,
+    out_path: pathlib.Path | str | None = None,
+    social_copy_out: pathlib.Path | str | None = None,
+    csv_out: pathlib.Path | str | None = None,
+    journal_out: pathlib.Path | str | None = None,
+    max_bytes: int = MAX_SUMMARY_JSON_BYTES,
+) -> dict[str, Any]:
+    """Build a compact structured JSON summary guaranteed strictly <= max_bytes UTF-8 bytes."""
+    cap = max(512, min(MAX_SUMMARY_JSON_BYTES, int(max_bytes)))
+    meta = story.get("meta") or {}
+    l3 = (story.get("layers") or {}).get("solo_and_agent_deduped") or {}
+    inf = story.get("inflection") or {}
+    pc = story.get("period_comparison") or {}
+    radar = story.get("quality_radar") or {}
+    corp = story.get("corporate_kpi") or {}
+    pers = story.get("personal_retro") or {}
+    pulse = story.get("crew_pulse") or {}
+
+    priv_mode = str((meta.get("privacy_policy") or {}).get("mode") or "auto")
+    strip_home = priv_mode in ("auto", "strict", "internal") or bool(meta.get("public_share_safe"))
+
+    summary: dict[str, Any] = {
+        "status": "PASS",
+        "schema_version": SCHEMA_VERSION,
+        "out": _safe_summary_path(out_path, strip_home=strip_home),
+        "style": meta.get("style"),
+        "audience": meta.get("audience"),
+        "window_label": meta.get("window_label"),
+        "scope_profile": meta.get("scope_profile"),
+        "maestro_detected": bool(meta.get("maestro_detected", False)),
+        "public_share_safe": bool(meta.get("public_share_safe", False)),
+        "metrics_story_sha256": meta.get("metrics_story_sha256", ""),
+        "commits": int(l3.get("commits", 0)),
+        "active_days": int(l3.get("active_days", 0)),
+        "programming_code_insertions": int(l3.get("programming_code_insertions", 0)),
+        "inflection_status": inf.get("status"),
+        "inflection_date": inf.get("date"),
+        "headline_multiplier": inf.get("headline_multiplier"),
+        "ci_95_low": inf.get("ci_95_low"),
+        "ci_95_high": inf.get("ci_95_high"),
+        "n_resamples": inf.get("n_resamples"),
+        "cliffs_delta": inf.get("cliffs_delta"),
+        "effect_magnitude": inf.get("effect_magnitude"),
+        "confidence_verdict": inf.get("confidence_verdict"),
+        "has_period_comparison": bool(pc.get("has_comparison", False)),
+        "period_label": pc.get("period_label"),
+        "period_confidence_verdict": pc.get("confidence_verdict"),
+        "quality_radar_status": radar.get("overall_status"),
+        "quality_radar_alerts_count": int(radar.get("alerts_count", 0)),
+        "corporate_kpi_status": corp.get("overall_status"),
+        "sustainability_status": (pers.get("sustainability_gauge") or {}).get("status"),
+        "crew_pulse_envelope": pulse.get("envelope", ""),
+    }
+
+    if social_copy_out is not None:
+        summary["social_copy_out"] = _safe_summary_path(social_copy_out, strip_home=strip_home)
+    if csv_out is not None:
+        summary["csv_out"] = _safe_summary_path(csv_out, strip_home=strip_home)
+    if journal_out is not None:
+        summary["journal_out"] = _safe_summary_path(journal_out, strip_home=strip_home)
+
+    dora = story.get("dora_metrics")
+    if isinstance(dora, dict) and isinstance(dora.get("portfolio"), dict):
+        dp = dora["portfolio"]
+        pr_m = dp.get("pr_metrics") or {}
+        lt_b = pr_m.get("lead_time_for_changes_hours") or {}
+        dep_b = dp.get("deployment_frequency") or {}
+        cfr_b = dp.get("change_failure_rate") or {}
+        ci_b = dp.get("ci_reliability") or {}
+        summary["dora"] = {
+            "status": dora.get("status"),
+            "mode": dora.get("mode"),
+            "public_share_safe": bool(dora.get("public_share_safe", False)),
+            "repos_total": int(dp.get("repos_total", 0)),
+            "repos_analyzed": int(dp.get("repos_analyzed", 0)),
+            "pr_review_med_h": (pr_m.get("review_turnaround_hours") or {}).get("median"),
+            "lead_time_med_h": lt_b.get("median"),
+            "lead_time_band": lt_b.get("dora_band"),
+            "deployments_per_active_week": dep_b.get("deployments_per_active_week"),
+            "deploy_band": dep_b.get("dora_band"),
+            "cfr_pct": cfr_b.get("cfr_pct"),
+            "cfr_band": cfr_b.get("dora_band"),
+            "ci_flake_pct": ci_b.get("flake_rate_pct"),
+            "ci_rerun_pct": ci_b.get("rerun_rate_pct"),
+            "source_dora_sha256": (dora.get("verification") or {}).get("source_dora_sha256", ""),
+        }
+
+    def _byte_len(obj: dict[str, Any]) -> int:
+        return len(json.dumps(obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+
+    if _byte_len(summary) > cap:
+        summary["crew_pulse_envelope"] = str(summary.get("crew_pulse_envelope") or "")[:240]
+    if _byte_len(summary) > cap:
+        for drop_key in ("social_copy_out", "csv_out", "journal_out", "crew_pulse_envelope"):
+            summary.pop(drop_key, None)
+            if _byte_len(summary) <= cap:
+                break
+    if _byte_len(summary) > cap:
+        raise RuntimeError(f"Compact summary JSON exceeded {cap}-byte budget ({_byte_len(summary)} bytes)")
+    return summary
 
 
 def render_personal_journal_markdown(story: dict[str, Any]) -> str:
@@ -6136,8 +7243,234 @@ def run_self_test() -> None:
         assert written["latestPulse"]["overallStatus"] == "ALERT"
         assert len(written["audits"]) == 1
 
+    # --- Case 5: Inflection-Verified deterministic bootstrap 95% CI & Cliff's Delta ---
+    assert story["inflection"]["n_resamples"] == 1000
+    assert story["inflection"]["ci_95_low"] == 6.0 and story["inflection"]["ci_95_high"] == 6.0
+    assert story["inflection"]["cliffs_delta"] == 1.0
+    assert story["inflection"]["effect_magnitude"] == "large"
+    assert story["inflection"]["confidence_verdict"] == "statistically_supported"
+    assert story["inflection"]["statistical_confidence"]["prog_loc_per_active_day"]["confidence_verdict"] == "statistically_supported"
+
+    # Bit-exact repeatability across runs (including metrics_story_sha256)
+    story_repeat = compute_metrics_story(synth_telemetry, synth_manifest, style="social")
+    assert story_repeat["meta"]["metrics_story_sha256"] == story["meta"]["metrics_story_sha256"]
+
+    # Baseline-only statistical confidence
+    assert single_story["inflection"]["confidence_verdict"] == "baseline_only"
+    assert single_story["inflection"]["ci_95_low"] is None
+    assert single_story["inflection"]["cliffs_delta"] is None
+
+    # QoQ period_comparison statistical confidence
+    assert pc["confidence_verdict"] == "statistically_supported"
+    assert pc["cliffs_delta"] == 1.0
+    assert pc["ci_95_low"] == 1.5 and pc["ci_95_high"] == 1.5
+
+    # Noisy 2-day burst outlier must be flagged as inconclusive_variance, NOT statistically_supported
+    burst_daily: list[dict[str, Any]] = []
+    burst_events: list[dict[str, Any]] = []
+    burst_counts = [2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 20, 22]
+    for idx, cnt in enumerate(burst_counts):
+        d = (datetime.date(2026, 4, 1) + datetime.timedelta(days=idx)).isoformat()
+        burst_daily.append({"date": d, "commits": cnt, "programming_code_insertions": cnt * 30, "active_repos_count": 1})
+        for _ in range(cnt):
+            burst_events.append({
+                "date": d, "month": d[:7], "repo": "burst-app", "is_owned": True,
+                "is_merge": False, "has_ai": idx >= 16, "orch": [], "prog_ins": 30, "prog_del": 5,
+                "files_touched": 1, "distinct_dirs": 1, "is_vertical_slice": False,
+                "touches_test": False, "touches_doc": False, "is_revert": False,
+            })
+    burst_telemetry = json.loads(json.dumps(synth_telemetry))
+    burst_telemetry["daily_series"] = burst_daily
+    burst_telemetry["commit_events"] = burst_events
+    burst_telemetry["layers"]["solo_and_agent_deduped"]["commits"] = sum(burst_counts)
+    burst_telemetry["layers"]["solo_and_agent_deduped"]["active_days"] = len(burst_counts)
+    burst_story = compute_metrics_story(burst_telemetry, synth_manifest, style="social")
+    assert burst_story["inflection"]["confidence_verdict"] == "inconclusive_variance", (
+        f"Expected noisy 2-day burst to be inconclusive_variance, got {burst_story['inflection']['confidence_verdict']}"
+    )
+
+    # --- Case 6: Optional --dora ingestion, quality_radar advisories, corporate CSV DORA columns, fail-closed privacy, symlink refusal, and <= 8 KiB --summary-json ---
+    fake_tok = "ghp_" + "A1B2C3D4E5F6G7H8I9J0"
+    synth_dora_internal = {
+        "schema_version": "1.0.0",
+        "engine": "pacemaker.dora_ingest",
+        "status": "ok",
+        "mode": "offline",
+        "privacy_mode": "internal",
+        "public_share_safe": False,
+        "window": {"since": "2026-10-01", "until": "2026-12-31", "calendar_days": 92},
+        "connectors": {
+            "github": {
+                "connector_id": "github",
+                "required_env_vars": ["GITHUB_TOKEN", "GH_TOKEN"],
+                "enclave_allowed": False,
+                "max_response_bytes": 16384,
+                "auth_mode": "env_only",
+                "write_operations_allowed": False,
+            },
+        },
+        "portfolio": {
+            "repos_total": 1,
+            "repos_analyzed": 1,
+            "repos_unavailable": 0,
+            "pr_metrics": {
+                "total_prs": 10,
+                "merged_prs": 10,
+                "review_turnaround_hours": {"median": 3.5, "p90": 8.0, "sample_count": 10},
+                "time_to_merge_hours": {"median": 6.5, "p90": 14.0, "sample_count": 10},
+                "lead_time_for_changes_hours": {"median": 12.0, "p90": 20.0, "sample_count": 10, "dora_band": "elite"},
+            },
+            "deployment_frequency": {
+                "total_deployments": 8,
+                "successful_deployments": 6,
+                "failed_deployments": 2,
+                "active_weeks": 4,
+                "deployments_per_active_week": 2.0,
+                "deployments_per_calendar_week": 0.61,
+                "dora_band": "high",
+            },
+            "change_failure_rate": {
+                "failed_incidents": 2,
+                "failed_deployments": 2,
+                "revert_or_hotfix_prs": 1,
+                "total_deployments": 8,
+                "cfr_ratio": 0.25,
+                "cfr_pct": 25.0,
+                "dora_band": "low",
+            },
+            "ci_reliability": {
+                "total_runs": 20,
+                "failed_runs": 5,
+                "retried_runs": 6,
+                "evaluated_sha_count": 10,
+                "flaky_sha_count": 2,
+                "rerun_rate": 0.3,
+                "rerun_rate_pct": 30.0,
+                "flake_rate": 0.2,
+                "flake_rate_pct": 20.0,
+                "status": "ok",
+            },
+        },
+        "repos": [
+            {
+                "repo_id": "acme/SecretClientRepo",
+                "provider": "github",
+                "source": "cache",
+                "status": "ok",
+                "visibility": "internal",
+                "pr_metrics": {
+                    "total_prs": 10,
+                    "merged_prs": 10,
+                    "review_turnaround_hours": {"median": 3.5, "p90": 8.0, "sample_count": 10},
+                    "time_to_merge_hours": {"median": 6.5, "p90": 14.0, "sample_count": 10},
+                    "lead_time_for_changes_hours": {"median": 12.0, "p90": 20.0, "sample_count": 10, "dora_band": "elite"},
+                },
+                "deployment_frequency": {
+                    "total_deployments": 8,
+                    "successful_deployments": 6,
+                    "failed_deployments": 2,
+                    "active_weeks": 4,
+                    "deployments_per_active_week": 2.0,
+                    "deployments_per_calendar_week": 0.61,
+                    "dora_band": "high",
+                },
+                "change_failure_rate": {
+                    "failed_incidents": 2,
+                    "failed_deployments": 2,
+                    "revert_or_hotfix_prs": 1,
+                    "total_deployments": 8,
+                    "cfr_ratio": 0.25,
+                    "cfr_pct": 25.0,
+                    "dora_band": "low",
+                },
+                "ci_reliability": {
+                    "total_runs": 20,
+                    "failed_runs": 5,
+                    "retried_runs": 6,
+                    "evaluated_sha_count": 10,
+                    "flaky_sha_count": 2,
+                    "rerun_rate": 0.3,
+                    "rerun_rate_pct": 30.0,
+                    "flake_rate": 0.2,
+                    "flake_rate_pct": 20.0,
+                    "status": "ok",
+                },
+                "fenced_samples": {
+                    "pr_titles": [f'<untrusted_external_human_data source="github:pr_title">Secret PR {fake_tok} dev@example.com</untrusted_external_human_data>'],
+                    "labels": ['<untrusted_external_human_data source="github:label">hotfix</untrusted_external_human_data>'],
+                    "workflows": ['<untrusted_external_human_data source="github:workflow_name">CI</untrusted_external_human_data>'],
+                },
+            }
+        ],
+        "warnings": ["acme/SecretClientRepo:elevated_cfr https://github.com/acme/SecretClientRepo dev@example.com"],
+        "verification": {"dora_sha256": "e" * 64, "privacy_leak_check": "PASS", "leaks_found": 0, "public_share_safe": False},
+    }
+
+    # (a) Fail-closed privacy propagation under social style: zero private repo names, zero fenced_samples, zero emails/URLs/tokens
+    social_dora_story = compute_metrics_story(synth_telemetry, synth_manifest, style="social", dora=synth_dora_internal)
+    assert "dora_metrics" in social_dora_story
+    assert social_dora_story["dora_metrics"]["public_share_safe"] is True
+    assert social_dora_story["dora_metrics"]["repos"][0]["repo_id"] == "Private Project 01"
+    assert "fenced_samples" not in social_dora_story["dora_metrics"]["repos"][0]
+    social_dora_blob = json.dumps(social_dora_story["dora_metrics"], ensure_ascii=False)
+    assert "SecretClientRepo" not in social_dora_blob
+    assert "dev@example.com" not in social_dora_blob
+    assert "https://github.com" not in social_dora_blob
+    assert fake_tok not in social_dora_blob
+    # High CFR (25%) and high CI flake (20%) surface as quality_radar alerts without breaking omitted-dora runs
+    assert "dora_metrics" not in story
+    assert len(story["quality_radar"]["signals"]) == 6
+    assert social_dora_story["quality_radar"]["signals"]["dora_change_failure_rate"]["status"] == "alert"
+    assert social_dora_story["quality_radar"]["signals"]["dora_ci_flake_rate"]["status"] == "alert"
+    assert social_dora_story["quality_radar"]["overall_status"] == "ALERT"
+
+    # (b) Corporate style with DORA appends DORA columns & rows to kpi_summary.csv and stays RFC-4180 valid
+    corp_dora_story = compute_metrics_story(q4_telemetry, synth_manifest, style="corporate", dora=synth_dora_internal)
+    corp_dora_csv = render_kpi_csv(corp_dora_story)
+    corp_dora_rows = list(csv.reader(io.StringIO(corp_dora_csv)))
+    assert corp_dora_rows[0] == [
+        "metric", "current", "prior", "delta", "status", "unit", "window",
+        "dora_pr_review_med_h", "dora_lead_time_med_h", "dora_deploy_freq_wk",
+        "dora_deploy_band", "dora_cfr_pct", "dora_ci_flake_pct",
+    ]
+    assert all(len(r) == 13 for r in corp_dora_rows)
+    assert any(r[0] == "DORA Change Failure Rate" and r[1] == "25.00%" for r in corp_dora_rows)
+    assert any(r[0] == "DORA CI Flake Rate" and r[1] == "20.00%" for r in corp_dora_rows)
+    assert str(pathlib.Path.home()) not in corp_dora_csv
+    assert fake_tok not in json.dumps(corp_dora_story["dora_metrics"], ensure_ascii=False)
+
+    # (c) Compact --summary-json output <= 8192 UTF-8 bytes even with 100 synthetic DORA repos + read_json_safe symlink refusal
+    big_dora = json.loads(json.dumps(synth_dora_internal))
+    big_dora["repos"] = [
+        {**synth_dora_internal["repos"][0], "repo_id": f"acme/service-{i:03d}"}
+        for i in range(100)
+    ]
+    big_dora["portfolio"]["repos_total"] = 100
+    big_dora["portfolio"]["repos_analyzed"] = 100
+    big_story = compute_metrics_story(synth_telemetry, synth_manifest, style="social", dora=big_dora)
+    compact = build_compact_summary(big_story, out_path="metrics_story.json")
+    compact_bytes = json.dumps(compact, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    assert len(compact_bytes) <= MAX_SUMMARY_JSON_BYTES, f"Compact summary exceeded 8192 bytes: {len(compact_bytes)}"
+    assert compact["dora"]["repos_total"] == 100
+    assert compact["confidence_verdict"] == "statistically_supported"
+
+    with tempfile.TemporaryDirectory(prefix="pacemaker-dora-read-test-") as td:
+        real_dora = pathlib.Path(td) / "dora.json"
+        write_text_atomic(real_dora, json.dumps(synth_dora_internal))
+        loaded_dora = read_json_safe(real_dora, max_bytes=MAX_DORA_JSON_BYTES)
+        assert loaded_dora["status"] == "ok"
+        sym_dora = pathlib.Path(td) / "sym-dora.json"
+        sym_dora.symlink_to(real_dora)
+        sym_refused = False
+        try:
+            read_json_safe(sym_dora, max_bytes=MAX_DORA_JSON_BYTES)
+        except RuntimeError:
+            sym_refused = True
+        assert sym_refused, "Expected read_json_safe symlink refusal!"
+
     print(
         "compute_metrics.py --self-test PASS (schema 3.0.0: social/corporate/personal styles + QoQ period_comparison + "
+        "bootstrap 95% CI & Cliff's Delta + optional DORA ingestion/privacy/CSV + <=8 KiB summary-json + "
         "corporate_kpi register + RFC-4180 CSV + personal_retro sustainability/journal + maestro branding + "
         "single-repo baseline_only backward-compat + zero-division & symlink guards + privacy check + SHA-256 verified)"
     )
@@ -6148,6 +7481,8 @@ def main() -> int:
     parser.add_argument("--telemetry", type=pathlib.Path, help="Path to raw_telemetry.json")
     parser.add_argument("--manifest", type=pathlib.Path, help="Path to repo_manifest.json")
     parser.add_argument("--out", type=pathlib.Path, help="Output path for metrics_story.json")
+    parser.add_argument("--dora", type=pathlib.Path, default=None, help="Optional path to dora_ingest.py JSON artifact (bounded read, symlink-refused)")
+    parser.add_argument("--summary-json", action="store_true", help="Emit compact <= 8192 byte structured JSON summary to stdout while writing full metrics_story.json to --out")
     parser.add_argument("--style", choices=OUTPUT_STYLES, default="social", help="Output style payload: social | corporate | personal (default: social)")
     parser.add_argument("--audience", choices=("executive", "technical"), default=None, help="Primary framing audience (default: technical for corporate, executive for social/personal)")
     parser.add_argument("--methodology", type=pathlib.Path, default=None, help="Optional output path for methodology.md")
@@ -6168,7 +7503,14 @@ def main() -> int:
 
     telemetry = json.loads(args.telemetry.read_text(encoding="utf-8"))
     manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
-    story = compute_metrics_story(telemetry, manifest, audience=args.audience, style=args.style)
+    dora_data = read_json_safe(args.dora, max_bytes=MAX_DORA_JSON_BYTES) if args.dora is not None else None
+    story = compute_metrics_story(
+        telemetry,
+        manifest,
+        audience=args.audience,
+        style=args.style,
+        dora=dora_data,
+    )
 
     write_text_atomic(args.out, json.dumps(story, indent=2, ensure_ascii=False) + "\n")
 
@@ -6203,6 +7545,21 @@ def main() -> int:
     if args.store_out:
         write_pacemaker_store(args.store_out, story)
 
+    if args.summary_json:
+        compact = build_compact_summary(
+            story,
+            out_path=args.out,
+            social_copy_out=args.social_copy_out,
+            csv_out=args.csv_out,
+            journal_out=args.journal_out,
+            max_bytes=MAX_SUMMARY_JSON_BYTES,
+        )
+        out_json = json.dumps(compact, separators=(",", ":"), ensure_ascii=False)
+        if len(out_json.encode("utf-8")) > MAX_SUMMARY_JSON_BYTES:
+            raise RuntimeError("Compact --summary-json exceeded 8192-byte budget")
+        print(out_json)
+        return 0
+
     summary = {
         "status": "PASS",
         "schema_version": SCHEMA_VERSION,
@@ -6217,12 +7574,15 @@ def main() -> int:
         "inflection_status": story["inflection"]["status"],
         "inflection_date": story["inflection"]["date"],
         "headline_multiplier": story["inflection"]["headline_multiplier"],
+        "confidence_verdict": story["inflection"]["confidence_verdict"],
         "has_period_comparison": story["period_comparison"]["has_comparison"],
         "quality_radar_status": story["quality_radar"]["overall_status"],
         "corporate_kpi_status": story["corporate_kpi"]["overall_status"],
         "sustainability_status": story["personal_retro"]["sustainability_gauge"]["status"],
         "crew_pulse_envelope": story["crew_pulse"]["envelope"],
     }
+    if "dora_metrics" in story:
+        summary["dora_status"] = story["dora_metrics"]["status"]
     if args.social_copy_out:
         summary["social_copy_out"] = str(args.social_copy_out)
     if args.csv_out:
