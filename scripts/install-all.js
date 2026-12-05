@@ -137,7 +137,7 @@ function readCurrentVersion(rootDir = ROOT) {
   } catch {
     // fallback
   }
-  return '0.4.3';
+  return '0.4.4';
 }
 
 function getHomeDir(env = process.env) {

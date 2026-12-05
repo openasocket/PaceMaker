@@ -10,3 +10,7 @@ coverage/
 tmp/
 rustygraphify-out/
 .maestro/
+.ai-audit/
+.agents/hooks.json
+.agents/mcp_config.json
+*.vibes-backup.json

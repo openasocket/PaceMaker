@@ -121,3 +121,9 @@ PaceMaker turns raw git history across **1 repo, explicit repos, multiple folder
 - **`Inflection-Verified`**: Every multiplier anchors to `1.0×` self-baseline (or honest `baseline_only`) and window-isolated QoQ/YoY/MoM/SoS comparisons.
 - **`Privacy-Closed`**: Style-driven privacy defaults (`social` = strict fail-closed; `corporate` = internal or `--privacy strict` for external boards; `personal` = explicitly labeled local copy) with zero leaks across all supplied roots.
 - **`Quality-Guarded`**: Never celebrate speed without pairing test trends, diff bloat, vertical slices, revert stability, structural complexity, and risk/debt visibility.
+
+## Git Commits & Release Discipline (Mandatory)
+
+- **`Crew:` Git Commit Trailer**: Every git commit made by PaceMaker MUST end with the single-line `Crew:` trailer (`Crew: PaceMaker <https://thecrewis.here/pacemaker>`, or `plan.gitTrailer` during a FlashMob run), skipped ONLY if explicitly opted out via `CREW_GIT_TRAILERS=0` or `"gitTrailers": false`.
+- **Structured Commit Notes**: Every git commit MUST include a clear subject line plus a concise bulleted body describing what changed and how it was verified, followed by the `Crew:` trailer (never bare one-line commits without context).
+- **Explicit Release Notes**: Every tag / GitHub Release MUST include explicit written Markdown release notes (`gh release create vX.Y.Z --title "vX.Y.Z" --notes "..."` or `--notes-file`) covering `## What's Changed`, highlights, commits included, verification results, and a `**Full Changelog**` compare link. **NEVER** rely on `gh release create --generate-notes` alone (GitHub omits direct-to-main commits and produces empty 1-line changelog links).

@@ -59,3 +59,9 @@ Quality Radar: <HEALTHY|WATCH|ALERT> · tests <before>% -> <after>%, median diff
 Artifacts: <style-matched outputs: social(index.html, wrapped.html, cards.html, video.html, video_spec.json, 1200x628 hero PNGs + 1080x1350 carousel PNGs, linkedin-slideshow.pdf, optional linkedin_post_draft.md via --social-copy-out, optional --include-video linkedin-video.mp4/.webm + video-poster.png) | corporate(index.html, corporate-deck.html, video.html, video_spec.json, corporate-report.pdf, 16:9 corporate-deck.pdf, kpi_summary.csv, .pacemaker.json, optional --include-slideshow / --include-video) | personal(index.html, wrapped.html, video.html, video_spec.json, personal_retrospective.md, optional --include-slideshow / --include-video)> (metrics_sha256:<metrics_sha256_12>)
 Privacy Gate: <PASS|FAIL> (0 private repo leaks, 0 credential/path leaks)
 ```
+
+## Git Commits & Release Discipline (Mandatory)
+
+- **`Crew:` Git Commit Trailer**: Every git commit made by PaceMaker MUST end with the single-line `Crew:` trailer (`Crew: PaceMaker <https://thecrewis.here/pacemaker>`, or `plan.gitTrailer` during a FlashMob run), skipped ONLY if explicitly opted out via `CREW_GIT_TRAILERS=0` or `"gitTrailers": false`.
+- **Structured Commit Notes**: Every git commit MUST include a clear subject line plus a concise bulleted body describing what changed and how it was verified, followed by the `Crew:` trailer (never bare one-line commits without context).
+- **Explicit Release Notes**: Every tag / GitHub Release MUST include explicit written Markdown release notes (`gh release create vX.Y.Z --title "vX.Y.Z" --notes "..."` or `--notes-file`) covering `## What's Changed`, highlights, commits included, verification results, and a `**Full Changelog**` compare link. **NEVER** rely on `gh release create --generate-notes` alone (GitHub omits direct-to-main commits and produces empty 1-line changelog links).
