@@ -13,12 +13,12 @@ Use this skill to hydrate style-matched static report suites and export verified
 Before hydrating or exporting a report (or triggering an upstream telemetry audit), **ALWAYS confirm all 4 intake decisions** with the user (never assume a single workspace root or scan `$HOME`):
 
 1. **Q1 — Repo / Folder Location(s):** Single repo (`--root /path/to/repo`), explicit repos, multiple folders (`--root <dirA> --root <dirB>` / `--roots <p1,p2>`), or full workspace, plus optional `--exclude <csv>`.
-2. **Q2 — Review Window & Comparison Baseline:** `--window all-time | annual | quarterly | monthly | sprint | custom`, optional `--year <YYYY>`, `--quarter 2026-Q1` (shorthand `--quarter Q1 --year 2026` also accepted), `--since <YYYY-MM-DD> --until <YYYY-MM-DD>`, and automatic prior-period comparison (**QoQ / YoY / SoS**) vs. explicit baseline (`--baseline-since`/`--baseline-until` or `1.0×` self-baseline).
+2. **Q2 — Review Window & Comparison Baseline:** `--window all-time | annual | quarterly | monthly | sprint | custom`, optional `--year <YYYY>`, `--quarter 2026-Q1` (shorthand `--quarter Q1 --year 2026` also accepted), `--since <YYYY-MM-DD> --until <YYYY-MM-DD>`, and automatic prior-period comparison (**QoQ / YoY / MoM / SoS**) vs. explicit baseline (`--baseline-since`/`--baseline-until` or `1.0×` self-baseline).
 3. **Q3 — Output Style (`--style social | corporate | personal`):**
-   - `social`: dark editorial magazine, 7-slide data-visualized hash-free `1080×1350` `linkedin-slideshow.pdf`, `1200×628` `2×` DPR hero cards, `wrapped.html`, companion `linkedin_post_draft.md` (from `compute_metrics.py --social-copy-out`), fail-closed strict privacy.
-   - `corporate`: light-first boardroom dashboard, `corporate-report.pdf`, widescreen `16:9` (`1920×1080`) `corporate-deck.pdf`, plus `kpi_summary.csv` (from `compute_metrics.py --csv-out`) and `.pacemaker.json` pulse.
-   - `personal`: warm craft journal (`index.html`), Window Wrapped (`wrapped.html`), plus Obsidian/Notion-ready `personal_retrospective.md` (from `compute_metrics.py --journal-out`), marked *"Local Personal Copy — Switch to `--style social` Before Sharing"*.
-4. **Q4 — Scope & Privacy:** Solo (`--authors`) vs. Team (`--all-authors`), with style-driven privacy mode confirmed (`auto | strict | internal | local`: `strict` for `social`/external boards, `internal` for corporate/team internal repo names, `local` for personal local-only fidelity).
+   - `social`: dark editorial magazine, 7-slide data-visualized hash-free `1080×1350` `linkedin-slideshow.pdf`, 7 `2×` DPR carousel PNGs (`2160×2700`), `1200×628` `2×` DPR hero cards, `wrapped.html`, `video.html` + `video_spec.json`, companion `linkedin_post_draft.md` (from `compute_metrics.py --social-copy-out`), fail-closed strict privacy.
+   - `corporate`: light-first boardroom dashboard, `corporate-deck.html`, `corporate-report.pdf`, widescreen `16:9` (`1920×1080`) `corporate-deck.pdf` + 5 `2×` DPR (`3840×2160`) PNG slides, `video.html` + `video_spec.json`, plus `kpi_summary.csv` (from `compute_metrics.py --csv-out`) and `.pacemaker.json` pulse.
+   - `personal`: warm craft journal (`index.html`), Window Wrapped (`wrapped.html`), `video.html` + `video_spec.json`, plus Obsidian/Notion-ready `personal_retrospective.md` (from `compute_metrics.py --journal-out`), marked *"Personal Local Copy — Switch to `--style social` Before Sharing"*.
+4. **Q4 — Scope & Privacy:** Solo (`--authors`) vs. Team (`--all-authors` / `--team`), with style-driven privacy mode confirmed (`auto | strict | internal | local`: `strict` for `social`/external boards, `internal` for corporate/team internal repo names, `local` for personal local-only fidelity).
 
 ## Step 1: Hydrate Static Report Suite
 
@@ -27,10 +27,18 @@ node engine/build_report.mjs \
   --metrics <output-dir>/data/metrics_story.json \
   --out <output-dir> \
   --style social|corporate|personal \
-  --audience executive|technical \
+  [--audience executive|technical] \
   [--theme obsidian-brass|alabaster-editorial|blueprint-cobalt|forest-copper] \
   [--theme-css <custom.css>] \
   [--images-dir <optional-studio-photos-dir>] \
+  [--photos <dir>] \
+  [--brand-maestro] \
+  [--title <string>] \
+  [--video-spec <path>] \
+  [--video-seed <seed|random>] \
+  [--video-format landscape|square|portrait|reels] \
+  [--video-fps <15..60>] \
+  [--video-scene-sec <2..18>] \
   [--no-branding]
 ```
 
@@ -38,9 +46,9 @@ node engine/build_report.mjs \
 
 | Style | Visual Posture & Privacy | Generated Artifacts | Key Features & Attribution |
 |---|---|---|---|
-| **`social`** *(LinkedIn / X / Executive awareness)* | Dark editorial magazine (`obsidian-brass` default), fail-closed strict privacy, **hash-free 7-slide carousel** | `index.html`, `wrapped.html`, `cards.html`, 7-slide `exports/linkedin-slideshow.pdf` (`1080×1350`), `1200×628` (`2400×1256` `2×` DPR) hero cards, plus public-safe `linkedin_post_draft.md` (from `engine/compute_metrics.py --social-copy-out`) | Bespoke data visual per slide, zero internal status/jargon headlines, **`Built with Crew · PaceMaker`** — or clickable **`Built with Crew · PaceMaker + Maestro · runmaestro.ai`** linking to `https://runmaestro.ai` when Maestro orchestration is detected (`--no-branding` scrubs footer/CTA). |
-| **`corporate`** *(Internal KPI / QBR / Crew Ops)* | Light-first boardroom dashboard (`alabaster-editorial` default), `--privacy internal` repo names (or `--privacy strict` for external boards) | `index.html`, print-ready `exports/corporate-report.pdf`, widescreen `16:9` (`1920×1080`) `exports/corporate-deck.pdf` (from `render_exports.mjs`), plus `kpi_summary.csv` (from `engine/compute_metrics.py --csv-out`) & `.pacemaker.json` pulse | QoQ/YoY deltas, 6-signal Complexity & Quality Radar, **Risk & Technical Debt Register** (oversized files, missing CI repos), print/boardroom typography. |
-| **`personal`** *(Private Builder Retrospective)* | Warm craft journal, `--privacy local` full local fidelity clearly marked *"Local Personal Copy — Switch to `--style social` Before Sharing"* | `index.html` (warm craft journal), `wrapped.html` (Window Wrapped), plus Obsidian/Notion-ready `personal_retrospective.md` (from `engine/compute_metrics.py --journal-out`) | Chronotype & sustainability/burnout gauge, craft evolution vs. past-self, personal bests, private self-coaching tidy list. |
+| **`social`** *(LinkedIn / X / Executive awareness)* | Dark editorial magazine (`obsidian-brass` default), fail-closed strict privacy, **hash-free 7-slide carousel** | `index.html`, `wrapped.html`, `cards.html`, `video.html`, `video_spec.json`, 7-slide `exports/linkedin-slideshow.pdf` (`1080×1350`), 7 `2×` DPR carousel PNGs (`2160×2700`), `1200×628` (`2400×1256` `2×` DPR) hero cards, `exports/export_manifest.json`, optional `exports/video-poster.png` + `exports/linkedin-video.mp4\|.webm` (`--include-video`), plus public-safe `linkedin_post_draft.md` (from `engine/compute_metrics.py --social-copy-out`) | Bespoke data visual per slide, zero internal status/jargon headlines, clickable **`Built with Crew · PaceMaker`** linking to `https://thecrewis.here` — plus clickable **`https://runmaestro.ai`** when Maestro orchestration is detected or `--brand-maestro` is passed (`--no-branding` scrubs both). |
+| **`corporate`** *(Internal KPI / QBR / Crew Ops)* | Light-first boardroom dashboard (`alabaster-editorial` default), `--privacy internal` repo names (or `--privacy strict` for external boards) | `index.html`, `corporate-deck.html`, `video.html`, `video_spec.json`, print-ready `exports/corporate-report.pdf`, widescreen `16:9` (`1920×1080`) `exports/corporate-deck.pdf` + 5 `2×` DPR (`3840×2160`) PNG slides, `exports/export_manifest.json`, optional `exports/video-poster.png` + `exports/linkedin-video.mp4\|.webm` (`--include-video`), plus `kpi_summary.csv` (from `engine/compute_metrics.py --csv-out`) & `.pacemaker.json` pulse | QoQ/YoY/MoM/SoS deltas, 6-signal Complexity & Quality Radar, **Risk & Technical Debt Register** (oversized files, missing CI repos, `doc_to_code_sprawl_repos`, `shell_true_calls`), print/boardroom typography, clickable `https://thecrewis.here` attribution (+ `https://runmaestro.ai` when Maestro detected/`--brand-maestro`; `--no-branding` scrubs both). |
+| **`personal`** *(Private Builder Retrospective)* | Warm craft journal (`obsidian-brass` default), `--privacy local` full local fidelity clearly marked *"Personal Local Copy — Switch to `--style social` Before Sharing"* | `index.html` (warm craft journal), `wrapped.html` (Window Wrapped), `video.html`, `video_spec.json`, `exports/export_manifest.json`, optional `exports/video-poster.png` + `exports/linkedin-video.mp4\|.webm` (`--include-video`), plus Obsidian/Notion-ready `personal_retrospective.md` (from `engine/compute_metrics.py --journal-out`) | Chronotype & sustainability/burnout gauge, craft evolution vs. past-self, personal bests, private self-coaching tidy list, clickable `https://thecrewis.here` attribution (+ `https://runmaestro.ai` when Maestro detected/`--brand-maestro`; `--no-branding` scrubs both). |
 
 All HTML outputs are 100% self-contained (`file://`-compatible), zero external CDN dependencies, zero-purple palette (`>= 4.80:1` WCAG AA contrast), and `390px` mobile zero-overflow verified.
 
@@ -51,10 +59,10 @@ When building `--style social`, `cards.html` and `exports/linkedin-slideshow.pdf
 1. **Slide 1 (`hook_inflection` — Executive Hook + Monthly Trajectory Sparkline):** Big YoY or inflection lift (e.g., `12.7× YoY`) + before/after pace + monthly shipping bar/sparkline visual + 4 crisp KPIs.
 2. **Slide 2 (`yoy_comparison` — Apples-to-Apples Before vs. After Bars):** 4 horizontal proportional comparison bars (`Prior Period` vs. `Current Window`: Daily Pace, Weekly Output, Active Products/Subsystems, Strict Code Added) with delta badges.
 3. **Slide 3 (`quality_proof` — Speed Without Rot 2×2 Proof Grid):** 4 high-contrast before -> after quality delta proof cards (Test Coverage `+X pts`, Median/p90 Diff Tightness `-Y%`, Rollback/Revert Rate `N× safer`, Vertical Slices Code+Tests Together).
-4. **Slide 4 (`parallel_concurrency` — Portfolio & Subsystem Concurrency):** Horizontal concurrency bars (Peak Monthly Products, Peak Daily Parallel Products, Avg Monthly Active, Prior Baseline) + total products & active subsystems callouts.
-5. **Slide 5 (`workflow_leverage` — Workflow Inflection & AI Leverage):** Multi-stage acceleration bars (`Prior Baseline 1.0×` -> `Pre-Inflection` -> `Post-Inflection Peak`) + plain-English AI-assisted share & rollback stability proof cards.
-6. **Slide 6 (`stack_and_cadence` — Production Stack & Cadence):** Proportional stacked language composition bar (e.g., Rust / TypeScript / JavaScript) + Statically Typed Share & Longest Shipping Streak / Active Days callouts.
-7. **Slide 7 (`takeaway_cta` — Executive Synthesis & Takeaway CTA):** 4-row summary scorecard + punchy leadership takeaway + clickable `Built with Crew · PaceMaker + Maestro · runmaestro.ai` CTA banner when Maestro is detected (falls back to `Built with Crew · PaceMaker`, scrubbed under `--no-branding`).
+4. **Slide 4 (`parallel_concurrency` — Wins Showcase):** `wins_showcase` visual with 4 personal+scale milestone win tiles (**Peak Shipping Day**, **Longest Shipping Streak**, **Parallel Delivery Peak**, **Biggest Refactor/Cleanup**) + highlight strip. *(Horizontal `concurrency_bars` is rendered on Corporate Slide 5 `corp_portfolio_bandwidth`.)*
+5. **Slide 5 (`workflow_leverage` — Workflow Inflection & AI Leverage):** `stage_bars` multi-stage acceleration bars (`Prior Baseline 1.0×` -> `Pre-Inflection` -> `Post-Inflection Peak`) + **Builder Rhythm / Peak 4h Flow** + **AI-Assisted Craft** proof cards.
+6. **Slide 6 (`stack_and_cadence` — Production Stack & Cadence):** `language_stack` proportional stacked language composition bar (e.g., Rust / TypeScript / JavaScript) + **Typed Share**, **Code Retention/Survival**, and **Upstream OSS** (or **Longest Streak**) callouts.
+7. **Slide 7 (`takeaway_cta` — Executive Synthesis & Takeaway CTA):** 4-row summary scorecard + punchy leadership takeaway + clickable `https://thecrewis.here` attribution banner (expanding to `Built with Crew · PaceMaker + Maestro · runmaestro.ai` linking `https://runmaestro.ai` when Maestro is detected or `--brand-maestro` is passed; `--no-branding` scrubs both).
 
 ### Hard LinkedIn Anti-Slop & Jargon Ban Rules (Non-Negotiable)
 
@@ -69,14 +77,21 @@ When building `--style social`, `cards.html` and `exports/linkedin-slideshow.pdf
 ```bash
 node engine/render_exports.mjs \
   --report-dir <output-dir> \
-  --out-dir <output-dir>/exports \
-  --style social|corporate|personal
+  [--out-dir <output-dir>/exports] \
+  [--style auto|social|corporate|personal] \
+  [--dpr <1..4>] \
+  [--chrome <path>] \
+  [--include-slideshow] \
+  [--include-video] \
+  [--force-private-video] \
+  [--video-fps <15..60>] \
+  [--video-duration-scale <0.08..1.0>]
 ```
 
-- Uses headless Chrome/Chromium via `--remote-debugging-pipe` (zero debug port collisions, zero external npm dependencies).
-- **`social`**: Emits `2×` DPR PNG hero cards (`2400×1256` landscape, `2160×2700` carousel) and 7-slide **`exports/linkedin-slideshow.pdf`** (`1080×1350`, zero margins, verified `%PDF-` header, exact 7-page count, hash-free, bespoke data visual on every slide). (Generate 100% public-safe **`linkedin_post_draft.md`** — 3 hook options, scannable executive body, and First Comment A methodology note — in Stage 2 via `engine/compute_metrics.py --social-copy-out <output-dir>/linkedin_post_draft.md`.)
-- **`corporate`**: Emits print-ready **`exports/corporate-report.pdf`** and widescreen `16:9` (`1920×1080`) **`exports/corporate-deck.pdf`** (verified `%PDF-` header & page count) plus browser verification previews; pass `--include-slideshow` (with `--privacy strict` for public sharing) to also emit the light-editorial 7-slide `1080×1350` **`exports/linkedin-slideshow.pdf`** (`corp_headline` -> `corp_takeaway`) paired with `--social-copy-out`. (Generate RFC-4180 **`kpi_summary.csv`** in Stage 2 via `engine/compute_metrics.py --csv-out <path>`.)
-- **`personal`**: Verifies warm craft journal (`index.html`), Window Wrapped (`wrapped.html`), and browser verification previews with local-only banner intact (`--privacy local`); pass `--include-slideshow` (with `--privacy strict` for public sharing) to also emit the 7-slide `1080×1350` personal performance & craft **`exports/linkedin-slideshow.pdf`** (`personal_momentum` -> `personal_takeaway`, featuring 24h chronotype & peak 4h flow window, commit sizing DNA, personal bests, and honest energy pacing — zero FTE claims) paired with `--social-copy-out`. (Generate Obsidian/Notion-ready **`personal_retrospective.md`** in Stage 2 via `engine/compute_metrics.py --journal-out <path>`.)
+- Uses headless Chrome/Chromium via `--remote-debugging-pipe` (zero debug port collisions, zero external npm dependencies); `--style` defaults to `auto` (read from hydrated report metadata), and every run emits `exports/export_manifest.json` (plus `exports/video-poster.png` + `exports/linkedin-video.mp4`/`.webm` when `--include-video` is passed).
+- **`social`**: Emits `2×` DPR PNG hero cards (`2400×1256` landscape), 7 `2×` DPR carousel PNGs (`2160×2700`), and 7-slide **`exports/linkedin-slideshow.pdf`** (`1080×1350`, zero margins, verified `%PDF-` header, exact 7-page count, hash-free, bespoke data visual on every slide). (Generate 100% public-safe **`linkedin_post_draft.md`** — 3 hook options, scannable executive body, and First Comment A methodology note — in Stage 2 via `engine/compute_metrics.py --social-copy-out <output-dir>/linkedin_post_draft.md`.)
+- **`corporate`**: Emits print-ready **`exports/corporate-report.pdf`**, widescreen `16:9` (`1920×1080`) **`exports/corporate-deck.pdf`** + 5 `2×` DPR (`3840×2160`) PNG slides from `corporate-deck.html` (verified `%PDF-` header & page count), and browser verification previews; pass `--include-slideshow` (with `--privacy strict` for public sharing) to also emit the light-editorial 7-slide `1080×1350` **`exports/linkedin-slideshow.pdf`** (`corp_velocity_headline` -> `corp_executive_summary`: `corp_velocity_headline`, `corp_value_economics`, `corp_kpi_scorecard`, `corp_toolchain_roi`, `corp_portfolio_bandwidth`, `corp_risk_governance`, `corp_executive_summary`) paired with `--social-copy-out`. (Generate RFC-4180 **`kpi_summary.csv`** in Stage 2 via `engine/compute_metrics.py --csv-out <path>`.)
+- **`personal`**: Verifies warm craft journal (`index.html`), Window Wrapped (`wrapped.html`), and browser verification previews with local-only banner intact (`--privacy local`); pass `--include-slideshow` (with `--privacy strict` for public sharing) to also emit the 7-slide `1080×1350` personal performance & craft **`exports/linkedin-slideshow.pdf`** (`personal_rhythm` -> `personal_action_plan`: `personal_rhythm`, `personal_focus_habits`, `personal_commit_dna`, `personal_wins`, `personal_craft_growth`, `personal_improvement_areas`, `personal_action_plan`, featuring 24h chronotype & peak 4h flow window, commit sizing DNA, personal bests, and honest energy pacing — zero FTE claims) paired with `--social-copy-out`. (Generate Obsidian/Notion-ready **`personal_retrospective.md`** in Stage 2 via `engine/compute_metrics.py --journal-out <path>`.)
 - Enforces zero console/page errors, zero broken images, zero card overflow, and zero `390px` mobile horizontal overflow (exits non-zero on failure).
 
 ## Step 3: Hybrid Animated Video Output (`video.html` + `exports/linkedin-video.mp4`)

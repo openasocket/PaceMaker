@@ -29,7 +29,7 @@ python3 engine/analyze_velocity.py \
   [--window sprint|monthly|quarterly|annual|custom|all-time] \
   [--quarter 2026-Q1] \
   [--since 2026-01-01 --until 2026-03-31] \
-  [--all-authors | --authors "Name,email@example.com"] \
+  [--all-authors | --team | --authors "Name,email@example.com"] \
   [--exclude "archive,sandbox"] \
   --privacy internal \
   --verify
@@ -43,21 +43,21 @@ python3 engine/compute_metrics.py \
   --store-out .pacemaker.json \
   --style corporate \
   [--csv-out <output-dir>/exports/kpi_summary.csv] \
-  --audience technical
+  [--audience technical]
 ```
 
 ## 6 Monitored Quality & ROI Signals (`quality_radar`) + Risk Register
 
 | Signal | Healthy Standard | Regression / Alert Trigger | Crew Handoff |
 |---|---|---|---|
-| `test_coverage_trend` | Steady/rising test-touching % | Drops `> 5 pp` vs. baseline / prior period | `[PACEMAKER->MEASUREUP]` |
-| `diff_bloat_signal` | Atomic commits (`<= 150` LOC median) | Median diff `> 300` LOC OR mega-commits (`500+` LOC) `> 35%` | `[PACEMAKER->PROPELLERHEAD]` |
+| `test_coverage_trend` | Steady/rising test-touching % | Drops `> 5 pp` intra-window post-vs-pre inflection baseline *(with `corporate_kpi` adding prior-period QoQ/YoY/MoM/SoS checks)* | `[PACEMAKER->MEASUREUP]` |
+| `diff_bloat_signal` | `<= 150` LOC median & `<= 20%` mega-commits (`500+` LOC) | Watch `> 150` LOC median or `> 20%` mega-commits; Alert `> 300` LOC median or `> 35%` mega-commits (`500+` LOC) | `[PACEMAKER->PROPELLERHEAD]` |
 | `vertical_slice_rate` | `>= 15%` prod source + test together | `< 5%` vertical slices (`>= 10` non-merge commits) | `[PACEMAKER->MEASUREUP]` |
 | `revert_rate_signal` | `<= 1.0%` revert rate | `> 1.0%` revert spike | `[PACEMAKER->EDGELORD]` |
 | `complexity_health` | `< 10%` deep-nesting, `<= 40` LOC/fn | Deep-nesting `>= 20%` OR avg function `> 50` LOC | `[PACEMAKER->NECKBEARD]` |
 | `harness_roi_verdict` | `positive_both` (faster + quality intact) | `speed_at_quality_cost` (faster while quality regresses) | `[PACEMAKER->HEADHONCHO]` |
 
-Additionally surfaces **Risk & Technical Debt Register** hotspots — **oversized source files** and **repositories missing CI** — for `corporate` QBR packs (`corporate-report.pdf`, `16:9` `corporate-deck.pdf`, `kpi_summary.csv`) and `personal` self-coaching tidy lists.
+Additionally surfaces **Risk & Technical Debt Register** hotspots — **oversized source files** (`> 800` prod LOC), **repositories missing CI**, **`doc_to_code_sprawl_repos`** (`>= 20` `.md` > prod files), and **`shell_true_calls`** — for `corporate` QBR packs (`corporate-report.pdf`, `16:9` `corporate-deck.pdf`, `kpi_summary.csv`) and `personal` self-coaching tidy lists.
 
 ## Adaptive Single-Repo & Short-History Behavior
 
@@ -68,5 +68,5 @@ Additionally surfaces **Risk & Technical Debt Register** hotspots — **oversize
 ## Canonical Wire Output
 
 ```text
-[PACEMAKER-PULSE status=<HEALTHY|WATCH|ALERT> scope=<single-repo|few-repos|multi-repo-portfolio> window=<window_preset> commits=<N> pace=<...> concurrency=<...> tests=<...>% median_diff=<...>LOC vslice=<...>% reverts=<...>% roi=<...> alerts=<count>]
+[PACEMAKER-PULSE status=<HEALTHY|WATCH|ALERT> scope=<single-repo|few-repos|multi-repo-portfolio> commits=<N> pace=<...> concurrency=<...> tests=<...>% median_diff=<...>LOC vslice=<...>% reverts=<...>% roi=<...> alerts=<count>]
 ```

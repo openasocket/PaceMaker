@@ -16,7 +16,7 @@ Use this skill when packaging PaceMaker telemetry for CEOs, board members, inves
 | `programming_code_lines` | Production source code / strict code added | Strict programming-language LOC (excluding lockfiles/docs/HTML) |
 | `Co-Authored-By:` % / `(LB)` | **AI-Assisted Commits** (explicitly attested share) | Explicit `Co-Authored-By:` trailer lower bound (`LB`) |
 | `active_repos_count` / subsystems | Parallel products & active subsystems advancing simultaneously | Unique canonical git repositories / active subsystems in window |
-| `commits/active_day` multiplier & QoQ/YoY delta | Sustained delivery pace multiplier (`1.0×` baseline) & YoY / period delta | Pre-vs-post inflection & QoQ/YoY/SoS commits/active-day & LOC/active-day |
+| `commits/active_day` multiplier & QoQ/YoY/MoM/SoS delta | Sustained delivery pace multiplier (`1.0×` baseline) & YoY / period delta | Pre-vs-post inflection & QoQ/YoY/MoM/SoS commits/active-day & LOC/active-day |
 | `test_touching_pct` | **Automated Tests** / Test Coverage (`+X pts`) | Test-file commit share & vertical-slice co-commit % |
 | `median_diff_loc` / `p90` / `LOC/fn` | **Tighter Diffs** (`-Y%` smaller reviewable changes) | Median/p90 diff LOC & function-size structural complexity |
 | `revert_rate` | **Rollbacks** (`N× safer` stability) | Revert commit rate across window |
@@ -31,10 +31,10 @@ Every `--style social` carousel (`exports/linkedin-slideshow.pdf`) MUST follow t
 | **1** | `hook_inflection` | **Executive Hook + Monthly Trajectory Sparkline** | Big YoY or inflection lift (e.g., `12.7× YoY`) + before/after pace + monthly shipping bar/sparkline visual + 4 crisp KPIs. |
 | **2** | `yoy_comparison` | **Apples-to-Apples Before vs. After Bars** | 4 horizontal proportional comparison bars (`Prior Period` vs. `Current Window`: Daily Pace, Weekly Output, Active Products/Subsystems, Strict Code Added) with delta badges. |
 | **3** | `quality_proof` | **Speed Without Rot — 2×2 Proof Grid** | 4 high-contrast before -> after quality delta proof cards: **Test Coverage** (`+X pts`), **Median/p90 Diff Tightness** (`-Y%`), **Rollback/Revert Rate** (`N× safer`), and **Vertical Slices** (Code + Tests Together). |
-| **4** | `parallel_concurrency` | **Portfolio & Subsystem Concurrency** | Horizontal concurrency bars (Peak Monthly Products, Peak Daily Parallel Products, Avg Monthly Active, Prior Baseline) + total products & active subsystems callouts. |
-| **5** | `workflow_leverage` | **Workflow Inflection & AI Leverage** | Multi-stage acceleration bars (`Prior Baseline 1.0×` -> `Pre-Inflection` -> `Post-Inflection Peak`) + plain-English **AI-Assisted Commits** share & rollback stability proof cards. |
-| **6** | `stack_and_cadence` | **Production Stack & Cadence** | Proportional stacked language composition bar (e.g., Rust / TypeScript / JavaScript) + Statically Typed Share & Longest Shipping Streak / Active Days callouts. |
-| **7** | `takeaway_cta` | **Executive Synthesis & Takeaway CTA** | 4-row summary scorecard + punchy leadership takeaway + clickable **`Built with Crew · PaceMaker + Maestro · runmaestro.ai`** CTA banner when Maestro is detected (falls back to **`Built with Crew · PaceMaker`**; scrubbed cleanly under `--no-branding`). |
+| **4** | `parallel_concurrency` | **Wins Showcase** | `wins_showcase` visual: 4 personal+scale milestone win tiles (**Peak Shipping Day**, **Longest Shipping Streak**, **Parallel Delivery Peak**, **Biggest Refactor/Cleanup**) + highlight strip *(horizontal `concurrency_bars` is used on Corporate Slide 5 `corp_portfolio_bandwidth`)*. |
+| **5** | `workflow_leverage` | **Workflow Inflection & AI Leverage** | `stage_bars` multi-stage acceleration bars (`Prior Baseline 1.0×` -> `Pre-Inflection` -> `Post-Inflection Peak`) + **Builder Rhythm / Peak 4h Flow** + **AI-Assisted Craft** proof cards. |
+| **6** | `stack_and_cadence` | **Production Stack & Cadence** | `language_stack` proportional stacked language composition bar (e.g., Rust / TypeScript / JavaScript) + **Typed Share**, **Code Retention/Survival**, and **Upstream OSS** (or **Longest Streak**) callouts. |
+| **7** | `takeaway_cta` | **Executive Synthesis & Takeaway CTA** | 4-row summary scorecard + punchy leadership takeaway + clickable `https://thecrewis.here` attribution banner (adding **`Built with Crew · PaceMaker + Maestro · runmaestro.ai`** linking `https://runmaestro.ai` when Maestro is detected or `--brand-maestro` is passed; `--no-branding` scrubs both). |
 
 ## Hard LinkedIn Anti-Slop & Jargon Ban Rules (Non-Negotiable)
 
@@ -60,33 +60,36 @@ python3 engine/compute_metrics.py \
   --store-out .pacemaker.json \
   --style social \
   --social-copy-out <output-dir>/linkedin_post_draft.md \
-  --audience executive
+  [--audience executive]
 ```
 
 - Produces `<output-dir>/linkedin_post_draft.md` containing:
-  1. **3 Hook Options** (contrarian paradox, verified YoY delta, and quality-under-speed angle — zero AI-slop clichés).
+  1. **3 Style-Matched Hook Options** (zero AI-slop clichés):
+     - **`social`**: Option 1 (**Headline Milestones Celebration**), Option 2 (**Personal Rhythm × Orchestration**), Option 3 (**Speed + Craft Legacy**).
+     - **`corporate`**: Option 1 (**Audited Velocity & IP Value**), Option 2 (**Boardroom Capacity & Governance**), Option 3 (**Empirical Toolchain ROI**).
+     - **`personal`**: Option 1 (**How I Actually Work**), Option 2 (**Personal Wins + Honest Blind Spots**), Option 3 (**Focus vs. Fragmentation**).
   2. **Scannable Executive Body** aligned with the 7-slide carousel denominators and plain-English translations.
-  3. **First Comment A (Methodology Note & CTO Receipt)** with exact 4-layer counts, strict vs. broad LOC split, `telemetry_sha256` / `metrics_story_sha256`, and Technical Appendix pointer.
+  3. **First Comment A (Methodology Note & CTO Receipt)** with exact 4-layer counts, strict vs. broad LOC split, `telemetry_sha256` / `manifest_sha256` / `metrics_story_sha256`, and Technical Appendix pointer.
 - **100% Public-Safe**: Honors fail-closed privacy (`--privacy strict`) so zero private repo names, local paths, or unredacted aliases ever enter the draft.
 
 ## Style-Specific Executive Packaging Rules
 
 ### A. External Awareness (`--style social`)
-1. **Lead With the Paradox, Not Vanity Volume**:
-   - Contrast flat chatbot adoption (`~0.9×–1.1×`) against custom workflow / orchestration inflections (`N×`), proving that **workflow architecture — not chat prompting — unlocks real leverage**.
+1. **Lead With Verified Milestones & Workflow Leverage, Not Vanity Volume**:
+   - Pair Option 1 (**Headline Milestones Celebration**), Option 2 (**Personal Rhythm × Orchestration**), or Option 3 (**Speed + Craft Legacy**) with flat baseline contrast vs. orchestrated delivery (`N×`), proving that **workflow architecture and builder rhythm — not raw prompt volume — unlock durable leverage**.
 2. **Never Hide Quality Behind Speed**:
    - Always pair the headline YoY / velocity multiplier with **Automated Tests** (`+X pts`), **Tighter Diffs** (`-Y%`), **Rollbacks** (`N× safer`), and vertical slices on Slide 3 (`quality_proof`).
 3. **Hash-Free 7-Slide Visuals + Two-Tier LinkedIn Packaging**:
    - **Main Post (`linkedin_post_draft.md`) + 7-Slide `1080×1350` Carousel (`exports/linkedin-slideshow.pdf`) + `1200×628` Hero Cards**: Plain-English executive story, bespoke data visual per slide, zero commit SHAs or hashes on slides.
-   - **First Comment A (CTO Receipt)**: Exact 4-layer counts, strict vs. broad LOC split, `telemetry_sha256` / `metrics_story_sha256`, and link to the Technical Appendix.
+   - **First Comment A (CTO Receipt)**: Exact 4-layer counts, strict vs. broad LOC split, `telemetry_sha256` / `manifest_sha256` / `metrics_story_sha256`, and link to the Technical Appendix.
 4. **Proof-Backed Attribution**:
-   - Keep **`Built with Crew · PaceMaker`** — or clickable **`Built with Crew · PaceMaker + Maestro · runmaestro.ai`** linking to `https://runmaestro.ai` ONLY when Maestro orchestration is detected in telemetry (`--no-branding` scrubs footer/CTA attribution).
+   - Keep clickable **`Built with Crew · PaceMaker`** linking to `https://thecrewis.here` — plus clickable **`Built with Crew · PaceMaker + Maestro · runmaestro.ai`** linking to `https://runmaestro.ai` ONLY when Maestro orchestration is detected in telemetry or `--brand-maestro` is explicitly passed (`--no-branding` scrubs both).
 5. **Fail-Closed Zero Private Leaks**:
    - Double-check `linkedin_post_draft.md`, slide captions, and executive summaries against `repo_manifest.json` private aliases before sharing.
 
 ### B. Internal KPI / QBR Boardroom (`--style corporate`)
 1. **Lead With Period-over-Period Outcomes & Risk**:
-   - Open `corporate-report.pdf` and the widescreen `16:9` (`1920×1080`) `corporate-deck.pdf` with **QoQ / YoY / SoS deltas**, **Complexity & Quality Radar status**, and the **Risk & Technical Debt Register** (oversized files, missing CI repos).
+   - Open `corporate-report.pdf` and the widescreen `16:9` (`1920×1080`) `corporate-deck.pdf` with **QoQ / YoY / MoM / SoS deltas**, **Complexity & Quality Radar status**, and the **Risk & Technical Debt Register** (oversized files, missing CI repos, `doc_to_code_sprawl_repos` `>=20` `.md` > prod files, `shell_true_calls`).
 2. **Board-Safe Privacy Switch**:
    - Use internal repo names (`--privacy internal`) for internal engineering/leadership QBRs; switch to `--privacy strict` when sharing with external boards or investors.
 3. **Spreadsheet-Ready KPI Ledger**:

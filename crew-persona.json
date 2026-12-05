@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "pacemaker",
   "handle": "PaceMaker",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "kind": "universal",
   "squad": "delivery",
   "pipelinePriority": 125,
