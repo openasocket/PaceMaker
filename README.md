@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-v0.4.5%20%C2%B7%20AGPL--3.0-7d4b10?style=flat-square" alt="v0.4.5 · AGPL-3.0-only">
+  <img src="https://img.shields.io/badge/version-v0.4.5%20%C2%B7%20AGPL--3.0-7d4b10?style=flat-square" alt="v0.4.5 · AGPL-3.0">
   <img src="https://img.shields.io/badge/node-%3E%3D18-1f534c?style=flat-square" alt="Node >=18">
   <img src="https://img.shields.io/badge/harnesses-10%20Harnesses-15528a?style=flat-square" alt="10 Harnesses">
   <img src="https://img.shields.io/badge/skills-6%20Skills-8c431d?style=flat-square" alt="6 Skills">
@@ -266,5 +266,5 @@ All on-disk visual assets in `assets/` (plus root [`favicon.ico`](favicon.ico)) 
 ## Specification, License & Crew Universe
 
 - **Technical Specification:** [SPEC.md](./SPEC.md)
-- **License:** [LICENSE](./LICENSE) (MIT)
+- **License:** AGPL-3.0-only — see [LICENSE](./LICENSE). Commercial dual-licensing for proprietary or closed-source use is available via [thecrewis.here](https://thecrewis.here).
 - **Crew Universe:** [https://thecrewis.here](https://thecrewis.here)
