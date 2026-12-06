@@ -90,6 +90,7 @@ SUBSYSTEM_CONTAINERS = frozenset({
 
 SKIP_DIRS = frozenset({
     ".git",
+    ".ai-audit",
     "node_modules",
     ".venv",
     "venv",
@@ -1188,6 +1189,10 @@ def snapshot_live_head(repo_path: pathlib.Path) -> dict[str, Any]:
         # Only inspect regular file blobs (skip symlinks 120000 and submodules 160000)
         if obj_type != "blob" or mode not in ("100644", "100755"):
             continue
+        # Never read raw bytes from .ai-audit/ (especially .ai-audit/blobs/) even if committed
+        rel_parts_lower = [seg.lower() for seg in rel.replace("\\", "/").split("/") if seg]
+        if ".ai-audit" in rel_parts_lower:
+            continue
         blob_size = int(size_str) if size_str.isdigit() else 0
         if MAESTRO_TRACKED_PATH_RE.search(rel):
             has_maestro_files = True
@@ -1669,6 +1674,13 @@ def assert_zero_privacy_leaks(
         if len(home_str) > 3 and home_str in serialized:
             leaks.append("home_directory_path")
 
+    # Secret-pattern check applies across ALL privacy modes (consistent with vibes_correlate & bus_factor)
+    all_str_values = _iter_string_values(telemetry)
+    for sval in all_str_values:
+        for label, pat in vibes_mod.SECRET_PATTERNS:
+            if pat.search(sval):
+                leaks.append(f"secret_pattern:{label}")
+
     if privacy_mode not in ("auto", "strict"):
         return sorted(set(leaks))
 
@@ -1719,12 +1731,7 @@ def assert_zero_privacy_leaks(
         if vl in private_lower:
             leaks.append(f"private_repo_field:{private_lower[vl]}")
 
-    # 2. Full string-value scan for distinctive private repo names & secrets (excludes JSON schema keys & fixed tool/domain vocab)
-    all_str_values = _iter_string_values(telemetry)
-    for sval in all_str_values:
-        for label, pat in vibes_mod.SECRET_PATTERNS:
-            if pat.search(sval):
-                leaks.append(f"secret_pattern:{label}")
+    # 2. Full string-value scan for distinctive private repo names (excludes JSON schema keys & fixed tool/domain vocab)
     all_str_blob = "\n".join(all_str_values)
     for pname in private_real_names:
         if not pname or pname.lower() in SCHEMA_AND_TOOL_VOCAB or len(pname) < 4:
@@ -2988,10 +2995,17 @@ def analyze_workspace(
     }
 
 
-def _safe_summary_path(raw_path: pathlib.Path | str | None, *, strip_home: bool) -> str | None:
+def _safe_summary_path(
+    raw_path: pathlib.Path | str | None,
+    *,
+    strip_home: bool,
+    basename_only: bool = False,
+) -> str | None:
     if raw_path is None:
         return None
     s = str(raw_path)
+    if basename_only:
+        return pathlib.Path(s).name
     if strip_home:
         home_str = str(pathlib.Path.home())
         if len(home_str) > 3 and home_str in s:
@@ -3009,6 +3023,7 @@ def build_compact_summary(
     meta = result.get("meta") or {}
     priv_mode = str(meta.get("privacy_mode") or "auto")
     strip_home = priv_mode in ("auto", "strict", "internal") or bool(meta.get("public_share_safe"))
+    basename_only = priv_mode in ("auto", "strict")
     l3 = (result.get("layers") or {}).get("solo_and_agent_deduped") or {}
     live = ((result.get("layers") or {}).get("solo_ownership_split") or {}).get("owned_live_codebase_snapshot") or {}
     vp = result.get("vibes_provenance") or {}
@@ -3023,8 +3038,8 @@ def build_compact_summary(
     summary: dict[str, Any] = {
         "status": "PASS",
         "schema_version": SCHEMA_VERSION,
-        "telemetry_path": _safe_summary_path(result.get("telemetry_path"), strip_home=strip_home),
-        "manifest_path": _safe_summary_path(result.get("manifest_path"), strip_home=strip_home),
+        "telemetry_path": _safe_summary_path(result.get("telemetry_path"), strip_home=strip_home, basename_only=basename_only),
+        "manifest_path": _safe_summary_path(result.get("manifest_path"), strip_home=strip_home, basename_only=basename_only),
         "telemetry_sha256": result.get("telemetry_sha256", ""),
         "manifest_sha256": result.get("manifest_sha256", ""),
         "window_config": result.get("window_config") or {},
@@ -3058,7 +3073,7 @@ def build_compact_summary(
             "requested_backend": ab.get("requested_backend", "auto"),
             "backend_used": ab.get("backend_used", "json_fallback"),
             "materialized": bool(ab.get("materialized", False)),
-            "db_path": _safe_summary_path(ab.get("db_path"), strip_home=strip_home),
+            "db_path": _safe_summary_path(ab.get("db_path"), strip_home=strip_home, basename_only=basename_only),
         },
     }
 

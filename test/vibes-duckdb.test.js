@@ -269,8 +269,8 @@ function buildSyntheticMultiRepoDataset(numRepos = 6, commitsPerRepo = 12) {
       visibility,
       is_owned_repo: true,
       commits: commitsPerRepo,
-      programming_code_insertions: repoProgIns,
-      programming_code_deletions: repoProgDel,
+      prog_ins: repoProgIns,
+      prog_del: repoProgDel,
       primary_language: rIdx % 2 === 0 ? 'Python' : 'TypeScript',
     });
 
@@ -317,14 +317,16 @@ function buildSyntheticMultiRepoDataset(numRepos = 6, commitsPerRepo = 12) {
       display_name: displayName,
       provider: 'github',
       status: 'ok',
-      deployments_count: 4 + (rIdx % 5),
-      failed_deployments_count: rIdx % 6 === 0 ? 1 : 0,
-      prs_merged_count: 6 + (rIdx % 4),
-      median_review_turnaround_hours: 3.5 + (rIdx % 3),
-      median_lead_time_hours: 10.0 + (rIdx % 6),
-      ci_total_runs: 12,
-      ci_failed_runs: rIdx % 3 === 0 ? 2 : 1,
-      ci_flaky_shas: rIdx % 4 === 0 ? 1 : 0,
+      dora_band: 'high',
+      total_deployments: 4 + (rIdx % 5),
+      deployments_per_active_week: 2.0 + (rIdx % 3),
+      failed_incidents: rIdx % 6 === 0 ? 1 : 0,
+      pr_count: 6 + (rIdx % 4),
+      review_turnaround_median_h: 3.5 + (rIdx % 3),
+      lead_time_median_h: 10.0 + (rIdx % 6),
+      ci_runs_total: 12,
+      retried_runs: rIdx % 3 === 0 ? 2 : 1,
+      flake_rate_pct: rIdx % 4 === 0 ? 8.3 : 0.0,
     });
   }
 
@@ -512,7 +514,7 @@ def hook(event, args):
         return
     if phase[0] == "vibes" and event in ("open", "os.open", "os.listdir", "os.scandir", "os.stat"):
         vibes_blob_touches.append((event, s))
-    elif phase[0] == "analyze" and event in ("open", "os.open"):
+    elif phase[0] == "analyze" and event in ("open", "os.open", "os.listdir", "os.scandir", "os.stat"):
         analyze_blob_reads.append((event, s))
 
 sys.addaudithook(hook)
@@ -1631,6 +1633,20 @@ print(json.dumps({"payload": res, "strict_raised": strict_raised}))
       [`COPY repos TO '${symEscapeCsv}';`, allowedOutDir],
       ["COPY repos FROM '/etc/passwd';", allowedOutDir],
       ['SELECT 1; DROP TABLE repos;', null],
+      ["SELECT '--'; INSTALL httpfs;", null],
+      ["SELECT '/*'; INSTALL httpfs; SELECT '*/';", null],
+      ['COPY repos TO $$/etc/evil.csv$$;', allowedOutDir],
+      ['SELECT * FROM $$/etc/passwd$$;', null],
+      ['RESET enable_external_access;', null],
+      ["SELECT * FROM read_json_objects('/etc/hosts');", null],
+      ["SELECT * FROM sniff_csv('/etc/passwd');", null],
+      ['SELECT * FROM duckdb_secrets();', null],
+      ['.shell id', null],
+      ["SELECT E'\\''; INSTALL httpfs; SELECT E'\\''", null],
+      [`COPY "x TO 'safe.csv'" TO '/etc/evil.csv';`, allowedOutDir],
+      ["SET file_search_path = '/etc';", null],
+      ['SELECT 1 AS "a\'b"; INSTALL httpfs; SELECT 2 AS "c\'d";', null],
+      ["SELECT * FROM/**/'/etc/passwd';", null],
     ];
 
     for (const [sql, outDir] of blockedSqlPayloads) {
@@ -1640,6 +1656,14 @@ print(json.dumps({"payload": res, "strict_raised": strict_raised}))
       assert.notEqual(vRes.status, 0, `Enclave SQL guard FAILED to reject: ${sql}`);
       assert.match(vRes.stderr, /EnclaveSecurityError/);
     }
+
+    // Also verify bus_factor.py --help exits cleanly (no argparse % formatting crash)
+    // and --db flag-like paths (CLI flag injection) are rejected fail-closed
+    const bfHelp = runPython(BUS_FACTOR_ENGINE, ['--help']);
+    assert.equal(bfHelp.status, 0, `bus_factor.py --help crashed: ${bfHelp.stderr}`);
+    const flagDbRes = runPython(DUCKDB_ENGINE, ['--backend', 'json', '--db=-unsigned', '--telemetry', telPath]);
+    assert.notEqual(flagDbRes.status, 0, 'Expected duckdb_store.py to reject leading-hyphen --db path');
+    assert.match(flagDbRes.stderr, /EnclaveSecurityError/);
 
     // Safe SELECT and safe COPY inside allowed_out_dir MUST pass
     const safeSelect = runPython(DUCKDB_ENGINE, ['--validate-sql', 'SELECT COUNT(*) FROM repos']);
@@ -1727,6 +1751,18 @@ print(json.dumps({"payload": res, "strict_raised": strict_raised}))
 
     assert.equal(scaleJsonSummaries.summary.full.result.repos_total, 120);
     assert.equal(scaleJsonSummaries.summary.full.result.commits_total, 1200);
+    assert.ok(
+      scaleJsonSummaries.summary.full.result.dora.total_deployments > 0,
+      'Expected non-zero DORA deployments in 120-repo synthetic dataset'
+    );
+    assert.ok(
+      scaleJsonSummaries.summary.full.result.top_repos[0].prog_ins > 0,
+      'Expected non-zero summary.top_repos[0].prog_ins in 120-repo synthetic dataset'
+    );
+    assert.ok(
+      scaleJsonSummaries.hotspots.full.result.top_repos_by_churn[0].prog_ins > 0,
+      'Expected non-zero hotspots.top_repos_by_churn[0].prog_ins in 120-repo synthetic dataset'
+    );
     assert.equal(scaleJsonSummaries.summary.bounded.result.repos_total, 120);
     assert.equal(scaleJsonSummaries.summary.bounded.result.commits_total, 1200);
     assert.equal(scaleJsonSummaries['vibes-split'].full.result.repos_total, 120);

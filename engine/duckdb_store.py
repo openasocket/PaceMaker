@@ -42,6 +42,7 @@ import argparse
 import calendar
 import collections
 import datetime
+import errno
 import hashlib
 import importlib
 import json
@@ -99,38 +100,34 @@ REMOTE_SCHEME_RE = re.compile(
     r"(?:https?|s3a?|s3n|gs|gcs|az|abfs|abfss|r2|hf|ftps?|file|duckdb)://|\bmd:",
     re.I,
 )
-SQL_BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.S)
-SQL_LINE_COMMENT_RE = re.compile(r"--[^\n]*")
+DOLLAR_QUOTE_AT_RE = re.compile(r"\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$")
+CLI_DOT_CMD_RE = re.compile(r"(?:^|\r|\n)[ \t]*\.[A-Za-z]")
 FORBIDDEN_SQL_KEYWORD_RE = re.compile(
-    r"\b(?:INSTALL|LOAD|ATTACH|DETACH|PRAGMA|CALL)\b"
+    r"\b(?:INSTALL|LOAD|ATTACH|DETACH|PRAGMA|CALL|RESET)\b"
     r"|\b(?:EXPORT|IMPORT)\s+DATABASE\b"
     r"|\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:PERSISTENT\s+|TEMPORARY\s+)?SECRET\b",
     re.I,
 )
 FORBIDDEN_REPLACEMENT_SCAN_RE = re.compile(
-    r"\b(?:FROM|JOIN)\s+'[^']*'",
+    r"\b(?:FROM|JOIN)\s*'[^']*'",
     re.I,
 )
 FORBIDDEN_EXTERNAL_FUNC_RE = re.compile(
-    r"\b(?:read_csv|read_csv_auto|read_json|read_json_auto|read_ndjson|read_ndjson_auto"
-    r"|read_parquet|read_text|read_blob|parquet_scan|csv_scan|sqlite_scan|sqlite_attach"
+    r"\b(?:read_[a-z0-9_]+|sniff_[a-z0-9_]+"
+    r"|parquet_scan|csv_scan|sqlite_scan|sqlite_attach"
     r"|postgres_scan|postgres_attach|mysql_scan|mysql_attach|iceberg_scan|delta_scan"
-    r"|glob|getenv|parquet_metadata|parquet_schema)\s*\(",
+    r"|glob|getenv|parquet_metadata|parquet_schema|st_read"
+    r"|duckdb_secrets|duckdb_extensions|duckdb_settings|duckdb_databases"
+    r"|current_setting|which_secret)\s*\(",
     re.I,
 )
-SET_DIRECTIVE_RE = re.compile(
-    r"\bSET\s+(?:GLOBAL\s+|SESSION\s+|LOCAL\s+)?"
-    r"(autoinstall_known_extensions|autoload_known_extensions|enable_external_access"
-    r"|allow_unsigned_extensions|allow_community_extensions|custom_extension_repository"
-    r"|extension_directory|http_proxy|s3_endpoint|s3_access_key_id|s3_secret_access_key"
-    r"|s3_session_token|http_extra_headers)\s*(?:=|\bTO\b)\s*([^\s;]+)",
+SET_ANY_KW_RE = re.compile(r"\bSET\b", re.I)
+SET_ALLOWLIST_AT_RE = re.compile(
+    r"SET\s+(?:GLOBAL\s+|SESSION\s+|LOCAL\s+)?"
+    r"(autoinstall_known_extensions|autoload_known_extensions|enable_external_access)"
+    r"\s*=\s*false(?=\s*(?:;|$))",
     re.I,
 )
-SAFE_LOCKDOWN_FALSE_KEYS = frozenset({
-    "autoinstall_known_extensions",
-    "autoload_known_extensions",
-    "enable_external_access",
-})
 COPY_ANY_RE = re.compile(r"\bCOPY\b", re.I)
 MUTATING_SQL_RE = re.compile(
     r"\b(?:DROP|DELETE|UPDATE|ALTER|TRUNCATE|CREATE|INSERT|MERGE|REPLACE|VACUUM|CHECKPOINT)\b",
@@ -435,15 +432,19 @@ def assert_no_symlink_path(
 
 
 def assert_safe_db_path(db_path: str | pathlib.Path) -> str:
-    """Validate --db path: allow ':memory:', refuse symlinks on file, ancestors, and WAL sidecar."""
+    """Validate --db path: allow ':memory:', refuse symlinks, flag-like paths, and WAL sidecars."""
     raw = str(db_path).strip()
     if not raw or raw == ":memory:":
         return ":memory:"
-    if "\x00" in raw:
-        raise EnclaveSecurityError("DB path contains NUL byte")
+    if "\x00" in raw or "\r" in raw or "\n" in raw:
+        raise EnclaveSecurityError("DB path contains forbidden control byte")
+    if raw.startswith("-"):
+        raise EnclaveSecurityError(f"DB path must not start with '-' (CLI flag injection guard): {raw!r}")
     if REMOTE_SCHEME_RE.search(raw):
         raise EnclaveSecurityError(f"Remote URI scheme forbidden for DB path: {raw}")
     p = pathlib.Path(raw)
+    if p.name.startswith("-"):
+        raise EnclaveSecurityError(f"DB filename must not start with '-': {p.name!r}")
     assert_no_symlink_path(p, check_all_ancestors=True)
     if p.exists() and not p.is_file():
         raise EnclaveSecurityError(f"DB path exists but is not a regular file: {p.name}")
@@ -462,7 +463,7 @@ def read_json_safe(path: pathlib.Path, *, max_bytes: int = MAX_INPUT_JSON_BYTES)
     try:
         fd = os.open(str(path), flags)
     except OSError as exc:
-        if getattr(exc, "errno", None) == getattr(os, "ELOOP", 62) or path.is_symlink():
+        if getattr(exc, "errno", None) == errno.ELOOP or path.is_symlink():
             raise SymlinkRefusalError(f"Refused symlink input file via O_NOFOLLOW: {path.name}") from exc
         raise
     try:
@@ -535,16 +536,110 @@ def write_text_atomic(
 # ---------------------------------------------------------------------------
 
 
-def _strip_single_quoted_literals(sql: str) -> str:
-    """Replace single-quoted string literal contents with '' for statement-count / keyword checks."""
+def _strip_sql_comments_quote_aware(sql: str, *, block_replacement: str) -> str:
+    """
+    Single-pass quote-aware SQL comment stripper.
+    Preserves single-quoted literals ('...' with '' escapes) and double-quoted identifiers
+    ("..." with "" escapes), strips -- line comments and nested /* ... */ block comments
+    ONLY outside quotes, and rejects unclosed quotes/comments and dollar-quoted literals.
+    """
     out: list[str] = []
     i = 0
     n = len(sql)
     while i < n:
         ch = sql[i]
+        if (
+            ch in ("e", "E")
+            and i + 1 < n
+            and sql[i + 1] == "'"
+            and (i == 0 or not (sql[i - 1].isalnum() or sql[i - 1] == "_"))
+        ):
+            raise EnclaveSecurityError("Enclave SQL guard blocked PostgreSQL E'...' escape-string literal")
         if ch == "'":
             out.append("'")
             i += 1
+            closed = False
+            while i < n:
+                if sql[i] == "'":
+                    if i + 1 < n and sql[i + 1] == "'":
+                        out.append("''")
+                        i += 2
+                        continue
+                    out.append("'")
+                    i += 1
+                    closed = True
+                    break
+                out.append(sql[i])
+                i += 1
+            if not closed:
+                raise EnclaveSecurityError("Enclave SQL guard blocked unclosed single-quoted literal")
+        elif ch == '"':
+            out.append('"')
+            i += 1
+            closed = False
+            while i < n:
+                if sql[i] == '"':
+                    if i + 1 < n and sql[i + 1] == '"':
+                        out.append('""')
+                        i += 2
+                        continue
+                    out.append('"')
+                    i += 1
+                    closed = True
+                    break
+                out.append(sql[i])
+                i += 1
+            if not closed:
+                raise EnclaveSecurityError("Enclave SQL guard blocked unclosed double-quoted identifier")
+        elif ch == "-" and i + 1 < n and sql[i + 1] == "-":
+            i += 2
+            while i < n and sql[i] != "\n":
+                i += 1
+            if i < n and sql[i] == "\n":
+                out.append("\n")
+                i += 1
+        elif ch == "/" and i + 1 < n and sql[i + 1] == "*":
+            depth = 1
+            i += 2
+            while i < n and depth > 0:
+                if sql[i] == "/" and i + 1 < n and sql[i + 1] == "*":
+                    depth += 1
+                    i += 2
+                elif sql[i] == "*" and i + 1 < n and sql[i + 1] == "/":
+                    depth -= 1
+                    i += 2
+                else:
+                    i += 1
+            if depth != 0:
+                raise EnclaveSecurityError("Enclave SQL guard blocked unclosed block comment")
+            if block_replacement:
+                out.append(block_replacement)
+        elif ch == "$" and DOLLAR_QUOTE_AT_RE.match(sql, i):
+            raise EnclaveSecurityError("Enclave SQL guard blocked dollar-quoted SQL literal")
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def _strip_single_quoted_literals(sql: str) -> str:
+    """Replace single-quoted string literals with '' and double-quoted identifiers with \"\" for keyword/statement checks."""
+    out: list[str] = []
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        if (
+            ch in ("e", "E")
+            and i + 1 < n
+            and sql[i + 1] == "'"
+            and (i == 0 or not (sql[i - 1].isalnum() or sql[i - 1] == "_"))
+        ):
+            raise EnclaveSecurityError("Enclave SQL guard blocked PostgreSQL E'...' escape-string literal")
+        if ch == "'":
+            out.append("'")
+            i += 1
+            closed = False
             while i < n:
                 if sql[i] == "'":
                     if i + 1 < n and sql[i + 1] == "'":
@@ -552,8 +647,27 @@ def _strip_single_quoted_literals(sql: str) -> str:
                         continue
                     out.append("'")
                     i += 1
+                    closed = True
                     break
                 i += 1
+            if not closed:
+                raise EnclaveSecurityError("Enclave SQL guard blocked unclosed single-quoted literal")
+        elif ch == '"':
+            out.append('"')
+            i += 1
+            closed = False
+            while i < n:
+                if sql[i] == '"':
+                    if i + 1 < n and sql[i + 1] == '"':
+                        i += 2
+                        continue
+                    out.append('"')
+                    i += 1
+                    closed = True
+                    break
+                i += 1
+            if not closed:
+                raise EnclaveSecurityError("Enclave SQL guard blocked unclosed double-quoted identifier")
         else:
             out.append(ch)
             i += 1
@@ -590,9 +704,12 @@ def _extract_copy_direction_and_targets(sql_variant: str) -> tuple[bool, list[st
                 i += 1
                 continue
             if in_dq:
-                if depth == 0:
-                    top_chars.append(ch)
                 if ch == '"':
+                    if i + 1 < n and rest[i + 1] == '"':
+                        i += 2
+                        continue
+                    if depth == 0:
+                        top_chars.append('"')
                     in_dq = False
                 i += 1
                 continue
@@ -603,7 +720,7 @@ def _extract_copy_direction_and_targets(sql_variant: str) -> tuple[bool, list[st
             elif ch == '"':
                 in_dq = True
                 if depth == 0:
-                    top_chars.append(ch)
+                    top_chars.append('"')
             elif ch == "(":
                 depth += 1
                 if depth == 1:
@@ -622,9 +739,14 @@ def _extract_copy_direction_and_targets(sql_variant: str) -> tuple[bool, list[st
         top_unquoted = _strip_single_quoted_literals(top_sql)
         if re.search(r"\bFROM\b", top_unquoted, re.I):
             has_from = True
-        m_to = re.search(r"\bTO\b\s*(?:'([^']*)'|\"([^\"]*)\"|([^\s;(]+))", top_sql, re.I)
-        if m_to:
-            dest = (m_to.group(1) or m_to.group(2) or m_to.group(3) or "").strip()
+        for m_to_kw in re.finditer(r"\bTO\b\s*", top_sql, re.I):
+            after_to = top_sql[m_to_kw.end():]
+            m_sq = re.match(r"'((?:''|[^'])*)'", after_to)
+            if not m_sq:
+                raise EnclaveSecurityError(
+                    "Enclave SQL guard requires COPY ... TO target to be a single-quoted string literal"
+                )
+            dest = m_sq.group(1).replace("''", "'").strip()
             targets.append(dest)
     return has_from, targets
 
@@ -667,12 +789,19 @@ def validate_sql_enclave(
     if encoded_len > max_len:
         raise EnclaveSecurityError(f"SQL exceeds bounded length limit ({encoded_len} > {max_len} bytes)")
 
-    # Build two comment-stripped forms:
+    # Block DuckDB CLI dot-commands (.shell, .read, .open, .load, .output, etc.)
+    if CLI_DOT_CMD_RE.search(sql):
+        raise EnclaveSecurityError("Enclave SQL guard blocked DuckDB CLI dot-command")
+
+    # Build two quote-aware comment-stripped forms:
     # 1) collapsed ("") catches IN/**/STALL obfuscation
     # 2) spaced (" ") catches COPY/*x*/TO obfuscation
-    no_line_comments = SQL_LINE_COMMENT_RE.sub("\n", sql)
-    collapsed = SQL_BLOCK_COMMENT_RE.sub("", no_line_comments)
-    spaced = SQL_BLOCK_COMMENT_RE.sub(" ", no_line_comments)
+    # Also rejects unclosed quotes/comments and dollar-quoted literals ($tag$...$tag$).
+    collapsed = _strip_sql_comments_quote_aware(sql, block_replacement="")
+    spaced = _strip_sql_comments_quote_aware(sql, block_replacement=" ")
+
+    if CLI_DOT_CMD_RE.search(collapsed) or CLI_DOT_CMD_RE.search(spaced):
+        raise EnclaveSecurityError("Enclave SQL guard blocked comment-obfuscated DuckDB CLI dot-command")
 
     # Check remote URI schemes everywhere (including raw string literals!)
     for variant in (sql, collapsed, spaced):
@@ -703,13 +832,11 @@ def validate_sql_enclave(
             raise EnclaveSecurityError(
                 "Enclave SQL guard blocked string-literal replacement scan in FROM/JOIN"
             )
-        for m_set in SET_DIRECTIVE_RE.finditer(unquoted):
-            s_key = m_set.group(1).lower()
-            s_val = m_set.group(2).strip().lower()
-            if s_key in SAFE_LOCKDOWN_FALSE_KEYS and s_val == "false":
+        for m_set in SET_ANY_KW_RE.finditer(unquoted):
+            if SET_ALLOWLIST_AT_RE.match(unquoted, m_set.start()):
                 continue
             raise EnclaveSecurityError(
-                f"Enclave SQL guard blocked unsafe DuckDB SET directive: {m_set.group(0).strip()!r}"
+                f"Enclave SQL guard blocked non-allowlisted DuckDB SET directive near offset {m_set.start()}"
             )
 
         # COPY guard (depth-0 aware so COPY (SELECT ... FROM ...) TO <allowed> works while COPY ... FROM is blocked)
@@ -755,7 +882,7 @@ def _sql_quote_str(value: str | None) -> str:
     """Safely encode a Python string as a DuckDB SQL single-quoted literal."""
     if value is None:
         return "NULL"
-    cleaned = str(value).replace("\x00", "")
+    cleaned = str(value).replace("\x00", "").replace("\r", " ").replace("\n", " ")
     # Neutralize remote URI schemes if somehow present in untrusted metadata text
     cleaned = REMOTE_SCHEME_RE.sub("[redacted-uri]/", cleaned)
     return "'" + cleaned.replace("'", "''") + "'"
@@ -2549,8 +2676,10 @@ class PaceMakerAnalyticsStore:
 def _redact_path_for_summary(raw_path: str | None, privacy_mode: str) -> str | None:
     if not raw_path or raw_path == ":memory:":
         return raw_path
+    if privacy_mode in ("auto", "strict"):
+        return pathlib.Path(raw_path).name
     home_str = str(pathlib.Path.home())
-    if privacy_mode in ("auto", "strict", "internal") and len(home_str) > 3 and home_str in raw_path:
+    if privacy_mode == "internal" and len(home_str) > 3 and home_str in raw_path:
         return pathlib.Path(raw_path).name
     return raw_path
 
@@ -2964,6 +3093,20 @@ def run_self_test() -> dict[str, Any]:
             (f"COPY repos TO '{sym_inside}';", allowed_out),
             ("COPY repos FROM '/etc/passwd';", allowed_out),
             ("SELECT 1; DROP TABLE repos;", None),
+            ("SELECT '--'; INSTALL httpfs;", None),
+            ("SELECT '/*'; INSTALL httpfs; SELECT '*/';", None),
+            ("COPY repos TO $$/etc/evil.csv$$;", allowed_out),
+            ("SELECT * FROM $$/etc/passwd$$;", None),
+            ("RESET enable_external_access;", None),
+            ("SELECT * FROM read_json_objects('/etc/hosts');", None),
+            ("SELECT * FROM sniff_csv('/etc/passwd');", None),
+            ("SELECT * FROM duckdb_secrets();", None),
+            (".shell id", None),
+            (r"SELECT E'\''; INSTALL httpfs; SELECT E'\''", None),
+            ("COPY \"x TO 'safe.csv'\" TO '/etc/evil.csv';", allowed_out),
+            ("SET file_search_path = '/etc';", None),
+            ('SELECT 1 AS "a\'b"; INSTALL httpfs; SELECT 2 AS "c\'d";', None),
+            ("SELECT * FROM/**/'/etc/passwd';", None),
         ]
         for bad_sql, out_dir in blocked_payloads:
             blocked = False
@@ -2972,6 +3115,15 @@ def run_self_test() -> dict[str, Any]:
             except EnclaveSecurityError:
                 blocked = True
             assert blocked, f"Enclave SQL guard FAILED to block: {bad_sql!r}"
+
+        # Reject flag-like DB paths (CLI flag injection guard)
+        for bad_db in ("-unsigned", "-init", "sub/-flag.duckdb"):
+            flag_blocked = False
+            try:
+                assert_safe_db_path(bad_db)
+            except EnclaveSecurityError:
+                flag_blocked = True
+            assert flag_blocked, f"assert_safe_db_path FAILED to block flag-like path: {bad_db!r}"
 
         # Safe queries and safe COPY inside allowed_out MUST pass
         validate_sql_enclave("SELECT COUNT(*) FROM repos")

@@ -41,6 +41,7 @@ from __future__ import annotations
 import argparse
 import collections
 import datetime
+import errno
 import hashlib
 import json
 import os
@@ -409,12 +410,20 @@ def ts_in_window(
     return True
 
 
+DARWIN_SYSTEM_ROOT_SYMLINKS = frozenset({"/var", "/tmp", "/etc"})
+
+
+def _is_darwin_system_root_symlink(path: pathlib.Path) -> bool:
+    return sys.platform == "darwin" and os.path.abspath(str(path)) in DARWIN_SYSTEM_ROOT_SYMLINKS
+
+
 def _assert_not_symlink_path(
     path: pathlib.Path,
     *,
     check_ancestors_under: pathlib.Path | None = None,
+    check_all_ancestors: bool = True,
 ) -> None:
-    """Refuse symlinks on the target path and any ancestor component under base_dir."""
+    """Refuse symlinks on the target path and any ancestor component (bounded under base_dir or full ancestor walk)."""
     if path.is_symlink():
         raise SymlinkRefusalError(f"Refused symlink path: {path.name}")
     if check_ancestors_under is not None:
@@ -438,6 +447,19 @@ def _assert_not_symlink_path(
             raise SymlinkRefusalError(f"Path escaped base directory: {path.name}") from exc
         if common != base_real:
             raise SymlinkRefusalError(f"Path escaped base directory: {path.name}")
+    elif check_all_ancestors:
+        cur = path.parent
+        seen: set[str] = set()
+        while True:
+            cur_abs = os.path.abspath(str(cur))
+            if cur_abs in seen:
+                break
+            seen.add(cur_abs)
+            if cur.is_symlink() and not _is_darwin_system_root_symlink(cur):
+                raise SymlinkRefusalError(f"Refused symlink ancestor directory: {cur.name}")
+            if cur == cur.parent:
+                break
+            cur = cur.parent
 
 
 def assert_not_blobs_path(path: pathlib.Path) -> None:
@@ -463,7 +485,7 @@ def _read_bounded_regular_bytes(
     try:
         fd = os.open(str(path), flags)
     except OSError as exc:
-        if getattr(exc, "errno", None) == getattr(os, "ELOOP", 62) or path.is_symlink():
+        if getattr(exc, "errno", None) == errno.ELOOP or path.is_symlink():
             raise SymlinkRefusalError(f"Refused symlink via O_NOFOLLOW: {path.name}") from exc
         raise
     try:
@@ -2107,18 +2129,19 @@ def correlate_workspace(
         nonlocal private_counter
         m_info = manifest_map.get(real_name.lower())
         eff_vis = m_info["visibility"] if m_info else vis
-        if norm_privacy in ("auto", "strict") and eff_vis != "public":
+        is_verified_public = eff_vis in ("public", "public_verified", "public_local_evidence", "upstream_oss")
+        if norm_privacy == "strict" or (norm_privacy == "auto" and not is_verified_public):
             private_real_names.add(real_name)
             if m_info and m_info["display_name"].lower() != real_name.lower() and m_info["display_name"] not in used_aliases:
                 alias = m_info["display_name"]
                 used_aliases.add(alias)
-                return alias, eff_vis
+                return alias, "private" if norm_privacy == "strict" else eff_vis
             while True:
                 private_counter += 1
                 alias = f"Private Project {private_counter:02d}"
                 if alias not in used_aliases:
                     used_aliases.add(alias)
-                    return alias, eff_vis
+                    return alias, "private" if norm_privacy == "strict" else eff_vis
         disp = m_info["display_name"] if m_info else real_name
         return scrub_identifier(disp, default="repo", max_chars=80), eff_vis
 
@@ -2236,8 +2259,9 @@ def build_bounded_summary(
 
     if out_path is not None:
         safe_out = out_path
+        pm = full_payload.get("privacy_mode")
         home_str = str(pathlib.Path.home())
-        if full_payload.get("privacy_mode") in ("auto", "strict", "internal") and len(home_str) > 3 and home_str in safe_out:
+        if pm in ("auto", "strict") or (pm == "internal" and len(home_str) > 3 and home_str in safe_out):
             safe_out = pathlib.Path(out_path).name
         summary["out_path"] = safe_out
 

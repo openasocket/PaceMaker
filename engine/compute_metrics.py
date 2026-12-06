@@ -28,6 +28,7 @@ import bisect
 import collections
 import csv
 import datetime
+import errno
 import hashlib
 import io
 import json
@@ -172,7 +173,7 @@ def read_json_safe(path: pathlib.Path, *, max_bytes: int = MAX_DORA_JSON_BYTES) 
     try:
         fd = os.open(str(path), flags)
     except OSError as exc:
-        if getattr(exc, "errno", None) == getattr(os, "ELOOP", 62) or path.is_symlink():
+        if getattr(exc, "errno", None) == errno.ELOOP or path.is_symlink():
             raise RuntimeError(f"Refused reading symlink via O_NOFOLLOW: {path.name}") from exc
         raise
     try:
@@ -1327,7 +1328,8 @@ def sanitize_bus_factor_and_hotspots(
                 continue
             rdisp_raw = str(row.get("repo_display") or "Repository")
             sdisp, is_priv = _safe_repo_name(rdisp_raw, repo_vis_by_name.get(rdisp_raw.lower(), "private"))
-            sbucket = str(row.get("subsystem_bucket") or f"Subsystem #{idx:02d}")
+            raw_sb = str(row.get("subsystem_bucket") or "").strip()
+            sbucket = raw_sb if re.fullmatch(r"Subsystem #\d+", raw_sb) else f"Subsystem #{idx:02d}"
             raw_sub = str(row.get("subsystem") or sbucket)
             safe_sub = sbucket if (strict_all_paths or is_priv) else _scrub_dora_text(raw_sub, strip_emails=True, strip_urls=True, strip_home=strip_home, max_chars=80)
             san_subs.append({
@@ -1372,8 +1374,10 @@ def sanitize_bus_factor_and_hotspots(
             continue
         rdisp_raw = str(item.get("repo_display") or "Repository")
         sdisp, is_priv = _safe_repo_name(rdisp_raw, repo_vis_by_name.get(rdisp_raw.lower(), "private"))
-        fbucket = str(item.get("file_bucket") or f"Hotspot #{idx:02d}")
-        sbucket = str(item.get("subsystem_bucket") or f"Subsystem #{idx:02d}")
+        raw_fb = str(item.get("file_bucket") or "").strip()
+        raw_sb = str(item.get("subsystem_bucket") or "").strip()
+        fbucket = raw_fb if re.fullmatch(r"Hotspot #\d+", raw_fb) else f"Hotspot #{idx:02d}"
+        sbucket = raw_sb if re.fullmatch(r"Subsystem #\d+", raw_sb) else f"Subsystem #{idx:02d}"
         raw_fp = str(item.get("file") or fbucket)
         raw_sub = str(item.get("subsystem") or sbucket)
         safe_fp = fbucket if (strict_all_paths or is_priv) else _scrub_dora_text(raw_fp, strip_emails=True, strip_urls=True, strip_home=strip_home, max_chars=120)
@@ -7174,10 +7178,17 @@ def render_kpi_csv(story: dict[str, Any]) -> str:
     return buf.getvalue()
 
 
-def _safe_summary_path(raw_path: pathlib.Path | str | None, *, strip_home: bool) -> str | None:
+def _safe_summary_path(
+    raw_path: pathlib.Path | str | None,
+    *,
+    strip_home: bool,
+    basename_only: bool = False,
+) -> str | None:
     if raw_path is None:
         return None
     s = str(raw_path)
+    if basename_only:
+        return pathlib.Path(s).name
     if strip_home:
         home_str = str(pathlib.Path.home())
         if len(home_str) > 3 and home_str in s:
@@ -7207,11 +7218,12 @@ def build_compact_summary(
 
     priv_mode = str((meta.get("privacy_policy") or {}).get("mode") or "auto")
     strip_home = priv_mode in ("auto", "strict", "internal") or bool(meta.get("public_share_safe"))
+    basename_only = priv_mode in ("auto", "strict")
 
     summary: dict[str, Any] = {
         "status": "PASS",
         "schema_version": SCHEMA_VERSION,
-        "out": _safe_summary_path(out_path, strip_home=strip_home),
+        "out": _safe_summary_path(out_path, strip_home=strip_home, basename_only=basename_only),
         "style": meta.get("style"),
         "audience": meta.get("audience"),
         "window_label": meta.get("window_label"),
@@ -7242,11 +7254,11 @@ def build_compact_summary(
     }
 
     if social_copy_out is not None:
-        summary["social_copy_out"] = _safe_summary_path(social_copy_out, strip_home=strip_home)
+        summary["social_copy_out"] = _safe_summary_path(social_copy_out, strip_home=strip_home, basename_only=basename_only)
     if csv_out is not None:
-        summary["csv_out"] = _safe_summary_path(csv_out, strip_home=strip_home)
+        summary["csv_out"] = _safe_summary_path(csv_out, strip_home=strip_home, basename_only=basename_only)
     if journal_out is not None:
-        summary["journal_out"] = _safe_summary_path(journal_out, strip_home=strip_home)
+        summary["journal_out"] = _safe_summary_path(journal_out, strip_home=strip_home, basename_only=basename_only)
 
     dora = story.get("dora_metrics")
     if isinstance(dora, dict) and isinstance(dora.get("portfolio"), dict):

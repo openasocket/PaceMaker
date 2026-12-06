@@ -37,6 +37,7 @@ from __future__ import annotations
 import argparse
 import collections
 import datetime
+import errno
 import hashlib
 import json
 import math
@@ -474,7 +475,7 @@ def _read_bounded_regular_bytes(
     try:
         fd = os.open(str(path), flags)
     except OSError as exc:
-        if getattr(exc, "errno", None) == getattr(os, "ELOOP", 62) or path.is_symlink():
+        if getattr(exc, "errno", None) == errno.ELOOP or path.is_symlink():
             raise SymlinkRefusalError(f"Refused symlink via O_NOFOLLOW: {path.name}") from exc
         raise
     try:
@@ -1854,10 +1855,171 @@ def _analyze_from_telemetry_fallback(
     oversized = debt.get("oversized_files") or []
     repos_in = telemetry.get("repos") or []
 
-    # Check if telemetry already embeds pre-computed bus_factor_and_hotspots
+    # Check if telemetry already embeds pre-computed bus_factor_and_hotspots;
+    # ALWAYS re-enforce requested solo/team mode, privacy redaction, and privacy gate.
     embedded = telemetry.get("bus_factor_and_hotspots")
     if isinstance(embedded, dict) and isinstance(embedded.get("bus_factor"), dict) and isinstance(embedded.get("hotspots"), dict):
-        return embedded
+        emb_copy = json.loads(json.dumps(embedded, ensure_ascii=False))
+        emb_team = emb_copy.get("author_mode") == "team"
+        # Fast-path ONLY for non-public-share-safe modes where author_mode matches;
+        # in public_share_safe (auto/strict) ALWAYS re-normalize buckets/aliases and re-verify.
+        if team_mode == emb_team and not public_share_safe:
+            leaks_emb = assert_zero_privacy_leaks(
+                emb_copy,
+                privacy_mode=privacy_mode,
+                private_real_names=set(),
+                raw_author_tokens=set(),
+                raw_file_paths=set(),
+                raw_subsystem_names=set(),
+                supplied_roots=supplied_roots,
+            )
+            if leaks_emb:
+                raise PrivacyGateError(f"Privacy-Closed Gate blocked embedded bus_factor output: {leaks_emb}")
+            return emb_copy
+
+        # Re-redact / re-scope embedded payload to match requested privacy_mode and author_mode
+        raw_repo_names: set[str] = set()
+        raw_authors: set[str] = set()
+        raw_paths: set[str] = set()
+        raw_subs: set[str] = set()
+        repo_alias_map: dict[str, str] = {}
+        repo_counter = 0
+        owner_alias_map: dict[str, str] = {}
+        owner_counter = 0
+
+        def _redact_repo(name: str) -> str:
+            nonlocal repo_counter
+            clean = str(name or "Repository").strip()
+            if not public_share_safe:
+                return clean
+            if re.fullmatch(r"Private Project \d+", clean):
+                return clean
+            if clean:
+                raw_repo_names.add(clean)
+            lk = clean.lower()
+            if lk not in repo_alias_map:
+                repo_counter += 1
+                repo_alias_map[lk] = f"Private Project {repo_counter:02d}"
+            return repo_alias_map[lk]
+
+        def _redact_owner(owner: str) -> str:
+            nonlocal owner_counter
+            clean = str(owner or "").strip()
+            if not public_share_safe:
+                return clean or "Contributor"
+            if re.fullmatch(r"Contributor #\d+", clean):
+                return clean
+            if clean:
+                raw_authors.add(clean)
+            lk = clean.lower()
+            if lk not in owner_alias_map:
+                owner_counter += 1
+                owner_alias_map[lk] = f"Contributor #{owner_counter:02d}"
+            return owner_alias_map[lk]
+
+        emb_bf = emb_copy["bus_factor"]
+        if not team_mode:
+            emb_bf = {
+                "status": "solo_mode_na",
+                "reason": "Solo author mode active; subsystem bus-factor and knowledge-silo analysis requires --all-authors or --team.",
+                "author_mode": "solo",
+                "ownership_threshold_pct": ownership_threshold_pct,
+                "silo_min_commits": silo_min_commits,
+                "unique_contributors_count": None,
+                "active_subsystems_count": int(emb_bf.get("active_subsystems_count") or l3.get("active_subsystems_count", 0)),
+                "eligible_subsystems_count": 0,
+                "silo_subsystems_count": 0,
+                "knowledge_silo_pct": None,
+                "eligible_silo_pct": None,
+                "min_bus_factor": None,
+                "median_bus_factor": None,
+                "silo_subsystems": [],
+                "subsystems": [],
+            }
+        else:
+            new_subs: list[dict[str, Any]] = []
+            for idx, row in enumerate(emb_bf.get("subsystems") or [], start=1):
+                if not isinstance(row, dict):
+                    continue
+                rcopy = dict(row)
+                raw_sub_val = str(rcopy.get("subsystem") or "")
+                raw_sb = str(rcopy.get("subsystem_bucket") or "")
+                sbucket = raw_sb if re.fullmatch(r"Subsystem #\d+", raw_sb) else f"Subsystem #{idx:02d}"
+                rcopy["repo_display"] = _redact_repo(str(rcopy.get("repo_display") or "Repository"))
+                rcopy["subsystem_bucket"] = sbucket
+                if public_share_safe:
+                    if raw_sub_val and not re.fullmatch(r"Subsystem #\d+", raw_sub_val):
+                        raw_subs.add(raw_sub_val)
+                    rcopy["subsystem"] = sbucket
+                rcopy["primary_owner"] = _redact_owner(str(rcopy.get("primary_owner") or ""))
+                new_subs.append(rcopy)
+            emb_bf["subsystems"] = new_subs
+            emb_bf["silo_subsystems"] = [r for r in new_subs if r.get("is_silo")]
+
+        emb_hs = emb_copy["hotspots"]
+        new_top: list[dict[str, Any]] = []
+        for idx, item in enumerate((emb_hs.get("top_files") or [])[: max(1, top_k)], start=1):
+            if not isinstance(item, dict):
+                continue
+            icopy = dict(item)
+            raw_fp_val = str(icopy.get("file") or "")
+            raw_sub_val = str(icopy.get("subsystem") or "")
+            raw_fb = str(icopy.get("file_bucket") or "")
+            raw_sb = str(icopy.get("subsystem_bucket") or "")
+            fbucket = raw_fb if re.fullmatch(r"Hotspot #\d+", raw_fb) else f"Hotspot #{idx:02d}"
+            sbucket = raw_sb if re.fullmatch(r"Subsystem #\d+", raw_sb) else f"Subsystem #{idx:02d}"
+            icopy["repo_display"] = _redact_repo(str(icopy.get("repo_display") or "Repository"))
+            icopy["file_bucket"] = fbucket
+            icopy["subsystem_bucket"] = sbucket
+            if public_share_safe:
+                if raw_fp_val and not re.fullmatch(r"Hotspot #\d+", raw_fp_val):
+                    raw_paths.add(raw_fp_val)
+                if raw_sub_val and not re.fullmatch(r"Subsystem #\d+", raw_sub_val):
+                    raw_subs.add(raw_sub_val)
+                icopy["file"] = fbucket
+                icopy["subsystem"] = sbucket
+            new_top.append(icopy)
+        emb_hs["top_files"] = new_top
+
+        new_repos: list[dict[str, Any]] = []
+        for rrow in emb_copy.get("repos") or []:
+            if not isinstance(rrow, dict):
+                continue
+            rc = dict(rrow)
+            rc["display_name"] = _redact_repo(str(rc.get("display_name") or "Repository"))
+            if public_share_safe:
+                rc["visibility"] = "private"
+            new_repos.append(rc)
+
+        emb_copy["status"] = "solo_mode_na" if not team_mode else str(emb_bf.get("status") or "analyzed")
+        emb_copy["author_mode"] = "team" if team_mode else "solo"
+        emb_copy["privacy_mode"] = privacy_mode
+        emb_copy["public_share_safe"] = public_share_safe
+        emb_copy["bus_factor"] = emb_bf
+        emb_copy["hotspots"] = emb_hs
+        emb_copy["advisories"] = build_risk_advisories(emb_bf, emb_hs)
+        emb_copy["repos"] = new_repos
+        emb_copy.pop("verification", None)
+
+        leaks_re = assert_zero_privacy_leaks(
+            emb_copy,
+            privacy_mode=privacy_mode,
+            private_real_names=raw_repo_names,
+            raw_author_tokens=raw_authors,
+            raw_file_paths=raw_paths,
+            raw_subsystem_names=raw_subs,
+            supplied_roots=supplied_roots,
+        )
+        if leaks_re:
+            raise PrivacyGateError(f"Privacy-Closed Gate blocked re-redacted bus_factor output: {leaks_re}")
+        emb_digest = canonical_sha256(emb_copy)
+        emb_copy["verification"] = {
+            "bus_factor_sha256": emb_digest,
+            "privacy_leak_check": "PASS",
+            "leaks_found": 0,
+            "public_share_safe": public_share_safe,
+        }
+        return emb_copy
 
     if not team_mode:
         bus_factor: dict[str, Any] = {
@@ -2327,8 +2489,9 @@ def build_bounded_summary(
 
     if out_path is not None:
         safe_out = out_path
+        pm = full_payload.get("privacy_mode")
         home_str = str(pathlib.Path.home())
-        if full_payload.get("privacy_mode") in ("auto", "strict", "internal") and len(home_str) > 3 and home_str in safe_out:
+        if pm in ("auto", "strict") or (pm == "internal" and len(home_str) > 3 and home_str in safe_out):
             safe_out = pathlib.Path(out_path).name
         summary["out_path"] = safe_out
 
@@ -2717,7 +2880,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--ownership-threshold",
         type=int,
         default=DEFAULT_OWNERSHIP_THRESHOLD_PCT,
-        help="Cumulative commit ownership % threshold for bus factor (default 80)",
+        help="Cumulative commit ownership %% threshold for bus factor (default 80)",
     )
     p.add_argument(
         "--silo-min-commits",
