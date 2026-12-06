@@ -14,6 +14,8 @@ Usage:
     --telemetry <raw_telemetry.json> --manifest <repo_manifest.json> \
     --out <metrics_story.json> [--style social|corporate|personal] \
     [--audience executive|technical] [--dora <dora_metrics.json>] \
+    [--vibes <vibes_correlation.json>] [--bus-factor <bus_factor.json>] \
+    [--vibes-rework-threshold 10.0] \
     [--summary-json] [--methodology <methodology.md>] \
     [--csv-out <kpi_summary.csv>] [--journal-out <personal_retrospective.md>]
   python3 engine/compute_metrics.py --self-test
@@ -41,6 +43,12 @@ import sys
 import tempfile
 from typing import Any
 
+_ENGINE_DIR = pathlib.Path(__file__).resolve().parent
+if str(_ENGINE_DIR) not in sys.path:
+    sys.path.insert(0, str(_ENGINE_DIR))
+
+import bus_factor as bus_factor_mod  # noqa: E402
+
 SCHEMA_VERSION = "3.0.0"
 OUTPUT_STYLES = ("social", "corporate", "personal")
 CREW_URL = "https://thecrewis.here"
@@ -51,9 +59,12 @@ MIN_INFLECTION_COMMITS = 10
 MIN_INFLECTION_ACTIVE_DAYS = 4
 BOOTSTRAP_N_RESAMPLES = 1000
 MAX_DORA_JSON_BYTES = 10_000_000
+MAX_VIBES_JSON_BYTES = 33_554_432
+MAX_BUS_FACTOR_JSON_BYTES = 33_554_432
 MAX_TELEMETRY_JSON_BYTES = 100_000_000
 MAX_MANIFEST_JSON_BYTES = 10_000_000
 MAX_SUMMARY_JSON_BYTES = 8192
+DEFAULT_VIBES_REWORK_THRESHOLD_PP = 10.0
 
 ANSI_ESCAPE_RE = re.compile(
     r"\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])"
@@ -793,6 +804,690 @@ def sanitize_dora_metrics(
     return sanitized
 
 
+def _collect_manifest_private_names(manifest: dict[str, Any]) -> tuple[set[str], set[str]]:
+    """Collect private repo names & path segments from repo_manifest.json for strict/social leak prevention."""
+    names: set[str] = set()
+    for mrepo in (manifest.get("repos") or []):
+        if not isinstance(mrepo, dict):
+            continue
+        vis = str(mrepo.get("visibility") or "").lower()
+        if vis not in ("public_verified", "public_local_evidence", "upstream_oss", "public"):
+            for key in ("canonical_repo", "origin_nwo", "upstream_nwo"):
+                val = str(mrepo.get(key) or "").strip()
+                if val:
+                    names.add(val)
+                    if "/" in val:
+                        for seg in val.split("/"):
+                            if seg:
+                                names.add(seg)
+    return names, {p.lower() for p in names}
+
+
+def _safe_vibes_rework_bucket(raw_bucket: Any) -> dict[str, Any]:
+    b = raw_bucket if isinstance(raw_bucket, dict) else {}
+    return {
+        "units_total": _safe_int(b.get("units_total")),
+        "units_reworked": _safe_int(b.get("units_reworked")),
+        "units_reverted": _safe_int(b.get("units_reverted")),
+        "rework_rate_pct": _safe_float_or_none(b.get("rework_rate_pct")),
+        "revert_rate_pct": _safe_float_or_none(b.get("revert_rate_pct")),
+        "lines_total": _safe_int(b.get("lines_total")),
+        "lines_reworked": _safe_int(b.get("lines_reworked")),
+        "line_rework_rate_pct": _safe_float_or_none(b.get("line_rework_rate_pct")),
+    }
+
+
+def _safe_vibes_rework_windows(raw_rw: Any) -> dict[str, Any]:
+    rw = raw_rw if isinstance(raw_rw, dict) else {}
+    out: dict[str, Any] = {}
+    for w_key in ("7d", "14d", "30d"):
+        wb = rw.get(w_key) if isinstance(rw.get(w_key), dict) else {}
+        out[w_key] = {
+            "vibes_attested": _safe_vibes_rework_bucket(wb.get("vibes_attested")),
+            "human_only": _safe_vibes_rework_bucket(wb.get("human_only")),
+            "delta_rework_pct": _safe_float_or_none(wb.get("delta_rework_pct")),
+            "rework_ratio": _safe_float_or_none(wb.get("rework_ratio")),
+        }
+    return out
+
+
+def _safe_vibes_cohort_vc(raw_vc: Any) -> dict[str, Any]:
+    vc = raw_vc if isinstance(raw_vc, dict) else {}
+    return {
+        "commits": _safe_int(vc.get("commits")),
+        "active_days": _safe_int(vc.get("active_days")),
+        "commits_per_active_day": _safe_float_or_none(vc.get("commits_per_active_day")) or 0.0,
+        "median_diff_loc": _safe_float_or_none(vc.get("median_diff_loc")) or 0.0,
+        "mean_diff_loc": _safe_float_or_none(vc.get("mean_diff_loc")) or 0.0,
+        "test_co_commit_count": _safe_int(vc.get("test_co_commit_count")),
+        "test_co_commit_pct": _safe_float_or_none(vc.get("test_co_commit_pct")),
+        "vertical_slice_count": _safe_int(vc.get("vertical_slice_count")),
+        "vertical_slice_pct": _safe_float_or_none(vc.get("vertical_slice_pct")),
+        "revert_count": _safe_int(vc.get("revert_count")),
+        "revert_rate_pct": _safe_float_or_none(vc.get("revert_rate_pct")),
+    }
+
+
+def sanitize_vibes_correlation(
+    vibes_raw: dict[str, Any] | None,
+    *,
+    style: str,
+    privacy_mode: str,
+    public_share_safe: bool,
+    manifest: dict[str, Any],
+    l3: dict[str, Any],
+    repos_count: int,
+    source_label: str = "none",
+) -> dict[str, Any]:
+    """
+    Validate, whitelist, and enforce fail-closed privacy propagation on VIBES provenance
+    correlation (from raw_telemetry.json or --vibes <path>). Gracefully returns
+    status='not_present' when no .ai-audit/ data exists, and strips all secret/prompt/
+    reasoning/command/decision/file-path fields across every privacy mode.
+    """
+    enforce_strict = (
+        style == "social"
+        or privacy_mode in ("strict", "auto")
+        or bool(public_share_safe)
+    )
+    strip_home = enforce_strict or privacy_mode == "internal"
+    manifest_private_names, manifest_private_lower = _collect_manifest_private_names(manifest)
+
+    total_l3_commits = _safe_int(l3.get("commits"))
+    trailer_l3_commits = _safe_int(l3.get("co_authored_by_ai_commits"))
+    trailer_l3_pct = _safe_float_or_none(l3.get("co_authored_by_ai_pct")) or 0.0
+
+    raw_status = str((vibes_raw or {}).get("status") or "not_present").strip().lower() if isinstance(vibes_raw, dict) else "not_present"
+    if not isinstance(vibes_raw, dict) or raw_status not in ("correlated", "present_empty"):
+        return {
+            "schema_version": "1.0.0",
+            "status": "not_present",
+            "source": "disabled" if raw_status == "disabled" else source_label,
+            "privacy_mode": "strict" if enforce_strict else privacy_mode,
+            "public_share_safe": True if enforce_strict else bool(public_share_safe),
+            "privacy_guarantees": {
+                "blobs_directory_blocked": True,
+                "sensitive_raw_fields_stripped": True,
+                "file_paths_omitted": True,
+                "commit_hashes_omitted": True,
+            },
+            "portfolio": {
+                "repos_scanned": repos_count,
+                "repos_with_vibes": 0,
+                "repos_correlated": 0,
+                "provenance_counts": {
+                    "sessions": 0,
+                    "edges": 0,
+                    "delegations": 0,
+                    "manifest_entries": {},
+                    "assurance_levels": {},
+                    "actions": {},
+                    "provenance_refs": {
+                        "with_prompt_ref": 0,
+                        "with_reasoning_ref": 0,
+                        "with_command_ref": 0,
+                        "with_decision_ref": 0,
+                    },
+                },
+                "ai_vs_human_split": {
+                    "total_commits": total_l3_commits,
+                    "vibes_attested_commits": 0,
+                    "vibes_attested_commit_pct": 0.0,
+                    "trailer_co_authored_commits": trailer_l3_commits,
+                    "trailer_co_authored_commit_pct": trailer_l3_pct,
+                    "trailer_only_commits": trailer_l3_commits,
+                    "vibes_and_trailer_overlap_commits": 0,
+                    "human_only_commits": max(0, total_l3_commits - trailer_l3_commits),
+                    "human_only_commit_pct": round(100.0 * max(0, total_l3_commits - trailer_l3_commits) / total_l3_commits, 2) if total_l3_commits else 0.0,
+                    "vibes_annotation_events": 0,
+                    "vibes_matched_line_annotations": 0,
+                    "vibes_unmatched_line_annotations": 0,
+                    "vibes_attested_line_spans": 0,
+                    "vibes_attested_unique_lines": 0,
+                    "vibes_attested_loc_pct": 0.0,
+                },
+                "rework_churn": _safe_vibes_rework_windows({}),
+                "velocity_and_craft": {
+                    "vibes_attested": _safe_vibes_cohort_vc({}),
+                    "human_only": _safe_vibes_cohort_vc({}),
+                    "trailer_only": _safe_vibes_cohort_vc({}),
+                    "vibes_vs_human": {
+                        "commits_per_active_day_ratio": None,
+                        "median_diff_loc_delta": None,
+                        "test_co_commit_pct_delta": None,
+                    },
+                },
+                "model_tool_breakdown": [],
+            },
+            "repos": [],
+        }
+
+    port_src = vibes_raw.get("portfolio") if isinstance(vibes_raw.get("portfolio"), dict) else {}
+    pc_src = port_src.get("provenance_counts") if isinstance(port_src.get("provenance_counts"), dict) else {}
+    sp_src = port_src.get("ai_vs_human_split") if isinstance(port_src.get("ai_vs_human_split"), dict) else {}
+    vc_src = port_src.get("velocity_and_craft") if isinstance(port_src.get("velocity_and_craft"), dict) else {}
+    vd_src = vc_src.get("vibes_vs_human") if isinstance(vc_src.get("vibes_vs_human"), dict) else {}
+
+    def _safe_int_dict(raw_d: Any, *, max_items: int = 32) -> dict[str, int]:
+        if not isinstance(raw_d, dict):
+            return {}
+        out_d: dict[str, int] = {}
+        for k, v in list(raw_d.items())[:max_items]:
+            sk = re.sub(r"[^a-z0-9._:-]+", "_", str(k).strip().lower()).strip("_")[:32]
+            if sk:
+                out_d[sk] = _safe_int(v)
+        return dict(sorted(out_d.items()))
+
+    def _scrub_vibes_label(val: Any, default: str = "unknown", max_chars: int = 64) -> str:
+        s = _scrub_dora_text(str(val or ""), strip_emails=True, strip_urls=True, strip_home=True, max_chars=max_chars)
+        return s if s else default
+
+    mt_out: list[dict[str, Any]] = []
+    for item in (port_src.get("model_tool_breakdown") or [])[:32]:
+        if not isinstance(item, dict):
+            continue
+        mt_out.append({
+            "tool_name": _scrub_vibes_label(item.get("tool_name"), default="unknown", max_chars=64),
+            "model_name": _scrub_vibes_label(item.get("model_name"), default="unknown", max_chars=64),
+            "sessions": _safe_int(item.get("sessions")),
+            "annotation_events": _safe_int(item.get("annotation_events")),
+            "attested_commits": _safe_int(item.get("attested_commits")),
+            "attested_line_spans": _safe_int(item.get("attested_line_spans")),
+            "attested_unique_lines": _safe_int(item.get("attested_unique_lines")),
+            "assurance_levels": _safe_int_dict(item.get("assurance_levels")),
+            "actions": _safe_int_dict(item.get("actions")),
+        })
+
+    vibes_pub_safe = bool(vibes_raw.get("public_share_safe", False))
+    vibes_src_priv = str(vibes_raw.get("privacy_mode") or "unknown").strip().lower()
+    redacted_private_names: list[str] = []
+    used_private_nums: set[int] = set()
+    private_idx = 0
+    sanitized_repos: list[dict[str, Any]] = []
+
+    for r in (vibes_raw.get("repos") or [])[:250]:
+        if not isinstance(r, dict):
+            continue
+        raw_disp = str(r.get("display_name") or "").strip()
+        raw_vis = str(r.get("visibility") or "private").strip().lower()
+        r_status = str(r.get("status") or "not_present").strip().lower()
+        if r_status not in ("correlated", "present_empty", "not_present"):
+            r_status = "not_present"
+
+        if enforce_strict:
+            is_verified_public = (
+                privacy_mode != "strict"
+                and raw_vis == "public"
+                and vibes_pub_safe
+                and vibes_src_priv in ("auto", "strict")
+                and "/" not in raw_disp
+                and raw_disp.lower() not in manifest_private_lower
+                and not EMAIL_RE.search(raw_disp)
+                and not URL_RE.search(raw_disp)
+            )
+            if is_verified_public and raw_disp:
+                safe_disp = _scrub_vibes_label(raw_disp, default="Repository", max_chars=80)
+                safe_vis = "public"
+            elif PRIVATE_ALIAS_RE.match(raw_disp):
+                m_num = re.match(r"^Private Project (\d+)", raw_disp)
+                if m_num:
+                    alias_n = int(m_num.group(1))
+                    if alias_n not in used_private_nums:
+                        used_private_nums.add(alias_n)
+                        safe_disp = raw_disp
+                    else:
+                        while True:
+                            private_idx += 1
+                            if private_idx not in used_private_nums:
+                                used_private_nums.add(private_idx)
+                                break
+                        safe_disp = f"Private Project {private_idx:02d}"
+                else:
+                    safe_disp = raw_disp
+                safe_vis = "private"
+            else:
+                while True:
+                    private_idx += 1
+                    if private_idx not in used_private_nums:
+                        used_private_nums.add(private_idx)
+                        break
+                safe_disp = f"Private Project {private_idx:02d}"
+                safe_vis = "private"
+                if raw_disp:
+                    redacted_private_names.append(raw_disp)
+        else:
+            safe_disp = _scrub_dora_text(raw_disp or "Repository", strip_emails=True, strip_urls=True, strip_home=strip_home, max_chars=100)
+            safe_vis = raw_vis if raw_vis in ("public", "private", "internal", "local") else "private"
+
+        rsp = r.get("ai_vs_human_split") if isinstance(r.get("ai_vs_human_split"), dict) else {}
+        sanitized_repos.append({
+            "display_name": safe_disp,
+            "visibility": safe_vis,
+            "vibes_present": bool(r.get("vibes_present", False)),
+            "status": r_status,
+            "ai_vs_human_split": {
+                "total_commits": _safe_int(rsp.get("total_commits")),
+                "vibes_attested_commits": _safe_int(rsp.get("vibes_attested_commits")),
+                "vibes_attested_commit_pct": _safe_float_or_none(rsp.get("vibes_attested_commit_pct")) or 0.0,
+                "trailer_co_authored_commits": _safe_int(rsp.get("trailer_co_authored_commits")),
+                "trailer_only_commits": _safe_int(rsp.get("trailer_only_commits")),
+                "human_only_commits": _safe_int(rsp.get("human_only_commits")),
+                "vibes_attested_line_spans": _safe_int(rsp.get("vibes_attested_line_spans")),
+                "vibes_attested_unique_lines": _safe_int(rsp.get("vibes_attested_unique_lines")),
+            },
+            "rework_churn": _safe_vibes_rework_windows(r.get("rework_churn")),
+        })
+
+    src_ver = vibes_raw.get("verification") if isinstance(vibes_raw.get("verification"), dict) else {}
+    raw_sha = str(src_ver.get("vibes_sha256") or "").strip().lower()
+    safe_vibes_sha = raw_sha if SHA256_HEX_RE.match(raw_sha) else ""
+    pr_refs = pc_src.get("provenance_refs") if isinstance(pc_src.get("provenance_refs"), dict) else {}
+
+    sanitized: dict[str, Any] = {
+        "schema_version": "1.0.0",
+        "status": raw_status,
+        "source": source_label,
+        "privacy_mode": "strict" if enforce_strict else privacy_mode,
+        "public_share_safe": True if enforce_strict else vibes_pub_safe,
+        "privacy_guarantees": {
+            "blobs_directory_blocked": True,
+            "sensitive_raw_fields_stripped": True,
+            "file_paths_omitted": True,
+            "commit_hashes_omitted": True,
+        },
+        "portfolio": {
+            "repos_scanned": _safe_int(port_src.get("repos_scanned"), len(sanitized_repos) or repos_count),
+            "repos_with_vibes": _safe_int(port_src.get("repos_with_vibes")),
+            "repos_correlated": _safe_int(port_src.get("repos_correlated")),
+            "provenance_counts": {
+                "sessions": _safe_int(pc_src.get("sessions")),
+                "edges": _safe_int(pc_src.get("edges")),
+                "delegations": _safe_int(pc_src.get("delegations")),
+                "manifest_entries": _safe_int_dict(pc_src.get("manifest_entries")),
+                "assurance_levels": _safe_int_dict(pc_src.get("assurance_levels")),
+                "actions": _safe_int_dict(pc_src.get("actions")),
+                "provenance_refs": {
+                    "with_prompt_ref": _safe_int(pr_refs.get("with_prompt_ref")),
+                    "with_reasoning_ref": _safe_int(pr_refs.get("with_reasoning_ref")),
+                    "with_command_ref": _safe_int(pr_refs.get("with_command_ref")),
+                    "with_decision_ref": _safe_int(pr_refs.get("with_decision_ref")),
+                },
+            },
+            "ai_vs_human_split": {
+                "total_commits": _safe_int(sp_src.get("total_commits")),
+                "vibes_attested_commits": _safe_int(sp_src.get("vibes_attested_commits")),
+                "vibes_attested_commit_pct": _safe_float_or_none(sp_src.get("vibes_attested_commit_pct")) or 0.0,
+                "trailer_co_authored_commits": _safe_int(sp_src.get("trailer_co_authored_commits")),
+                "trailer_co_authored_commit_pct": _safe_float_or_none(sp_src.get("trailer_co_authored_commit_pct")) or 0.0,
+                "trailer_only_commits": _safe_int(sp_src.get("trailer_only_commits")),
+                "vibes_and_trailer_overlap_commits": _safe_int(sp_src.get("vibes_and_trailer_overlap_commits")),
+                "human_only_commits": _safe_int(sp_src.get("human_only_commits")),
+                "human_only_commit_pct": _safe_float_or_none(sp_src.get("human_only_commit_pct")) or 0.0,
+                "vibes_annotation_events": _safe_int(sp_src.get("vibes_annotation_events")),
+                "vibes_matched_line_annotations": _safe_int(sp_src.get("vibes_matched_line_annotations")),
+                "vibes_unmatched_line_annotations": _safe_int(sp_src.get("vibes_unmatched_line_annotations")),
+                "vibes_attested_line_spans": _safe_int(sp_src.get("vibes_attested_line_spans")),
+                "vibes_attested_unique_lines": _safe_int(sp_src.get("vibes_attested_unique_lines")),
+                "vibes_attested_commit_prog_ins": _safe_int(sp_src.get("vibes_attested_commit_prog_ins")),
+                "vibes_attested_commit_prog_del": _safe_int(sp_src.get("vibes_attested_commit_prog_del")),
+                "human_only_commit_prog_ins": _safe_int(sp_src.get("human_only_commit_prog_ins")),
+                "human_only_commit_prog_del": _safe_int(sp_src.get("human_only_commit_prog_del")),
+                "vibes_attested_loc_pct": _safe_float_or_none(sp_src.get("vibes_attested_loc_pct")) or 0.0,
+            },
+            "rework_churn": _safe_vibes_rework_windows(port_src.get("rework_churn")),
+            "velocity_and_craft": {
+                "vibes_attested": _safe_vibes_cohort_vc(vc_src.get("vibes_attested")),
+                "human_only": _safe_vibes_cohort_vc(vc_src.get("human_only")),
+                "trailer_only": _safe_vibes_cohort_vc(vc_src.get("trailer_only")),
+                "vibes_vs_human": {
+                    "commits_per_active_day_ratio": _safe_float_or_none(vd_src.get("commits_per_active_day_ratio")),
+                    "median_diff_loc_delta": _safe_float_or_none(vd_src.get("median_diff_loc_delta")),
+                    "test_co_commit_pct_delta": _safe_float_or_none(vd_src.get("test_co_commit_pct_delta")),
+                },
+            },
+            "model_tool_breakdown": mt_out,
+        },
+        "repos": sanitized_repos,
+        "verification": {
+            "source_vibes_sha256": safe_vibes_sha,
+            "privacy_leak_check": "PASS",
+            "leaks_found": 0,
+            "public_share_safe": True if enforce_strict else vibes_pub_safe,
+        },
+    }
+
+    # Fail-closed leak check on sanitized VIBES payload
+    serialized = json.dumps(sanitized, ensure_ascii=False)
+    leaks: list[str] = []
+    for label, pat in SECRET_PATTERNS:
+        if pat.search(serialized):
+            leaks.append(f"secret_pattern:{label}")
+    if ANSI_ESCAPE_RE.search(serialized):
+        leaks.append("ansi_escape_leak")
+    if BIDI_AND_INVISIBLE_RE.search(serialized):
+        leaks.append("bidi_control_leak")
+    if WIRE_TAG_RE.search(serialized):
+        leaks.append("wire_tag_smuggling_leak")
+    if strip_home:
+        home_str = str(pathlib.Path.home())
+        if len(home_str) > 3 and home_str in serialized:
+            leaks.append("home_directory_path")
+    if enforce_strict:
+        all_strs = "\n".join(_iter_strings(sanitized))
+        if EMAIL_RE.search(all_strs):
+            leaks.append("email_address_leak")
+        if URL_RE.search(all_strs):
+            leaks.append("url_leak")
+        all_private_redact = sorted(set(redacted_private_names) | manifest_private_names, key=len, reverse=True)
+        for pname in all_private_redact:
+            if not pname or len(pname) < 4 or pname.lower() in DORA_SCHEMA_VOCAB:
+                continue
+            if re.search(rf"(?<![A-Za-z0-9]){re.escape(pname)}(?![A-Za-z0-9])", all_strs, re.I):
+                leaks.append(f"private_repo_name:{pname}")
+    if leaks:
+        raise RuntimeError(f"Privacy-Closed Gate BLOCKED vibes_correlation propagation due to leaks: {sorted(set(leaks))}")
+
+    return sanitized
+
+
+def sanitize_bus_factor_and_hotspots(
+    bf_raw: dict[str, Any],
+    *,
+    style: str,
+    privacy_mode: str,
+    public_share_safe: bool,
+    manifest: dict[str, Any],
+    author_mode: str,
+) -> dict[str, Any]:
+    """
+    Validate, enforce solo-mode honesty (solo_mode_na), and propagate fail-closed strict/social
+    privacy redaction on a bus_factor.py payload before attaching it to metrics_story.json.
+    """
+    enforce_strict = (
+        style == "social"
+        or privacy_mode in ("strict", "auto")
+        or bool(public_share_safe)
+    )
+    strict_all_paths = (style == "social") or (privacy_mode == "strict")
+    strip_home = enforce_strict or privacy_mode == "internal"
+    manifest_private_names, manifest_private_lower = _collect_manifest_private_names(manifest)
+
+    eff_author_mode = "team" if (str(author_mode).lower() == "team" or str(bf_raw.get("author_mode") or "").lower() == "team") else "solo"
+    bf_pub_safe = bool(bf_raw.get("public_share_safe", False))
+    bf_src_priv = str(bf_raw.get("privacy_mode") or "unknown").strip().lower()
+
+    redacted_private_names: list[str] = []
+    redacted_author_tokens: set[str] = set()
+    repo_alias_map: dict[str, str] = {}
+    used_private_nums: set[int] = set()
+    private_idx = 0
+
+    def _safe_repo_name(raw_name: str, raw_vis: str = "private") -> tuple[str, bool]:
+        nonlocal private_idx
+        clean = str(raw_name or "").strip()
+        if not enforce_strict:
+            safe_val = _scrub_dora_text(clean or "Repository", strip_emails=True, strip_urls=True, strip_home=strip_home, max_chars=100)
+            return safe_val, False
+        key = clean.lower()
+        if key in repo_alias_map:
+            alias = repo_alias_map[key]
+            return alias, bool(PRIVATE_ALIAS_RE.match(alias) or strict_all_paths)
+        is_verified_public = (
+            not strict_all_paths
+            and raw_vis in ("public", "public_verified", "public_local_evidence", "upstream_oss")
+            and bf_pub_safe
+            and bf_src_priv in ("auto", "strict")
+            and "/" not in clean
+            and key not in manifest_private_lower
+            and not EMAIL_RE.search(clean)
+            and not URL_RE.search(clean)
+        )
+        if is_verified_public and clean:
+            safe_val = _scrub_dora_text(clean, strip_emails=True, strip_urls=True, strip_home=True, max_chars=80)
+            repo_alias_map[key] = safe_val
+            return safe_val, False
+        if PRIVATE_ALIAS_RE.match(clean):
+            m_num = re.match(r"^Private Project (\d+)", clean)
+            if m_num:
+                used_private_nums.add(int(m_num.group(1)))
+            repo_alias_map[key] = clean
+            return clean, True
+        while True:
+            private_idx += 1
+            if private_idx not in used_private_nums:
+                used_private_nums.add(private_idx)
+                break
+        alias = f"Private Project {private_idx:02d}"
+        repo_alias_map[key] = alias
+        if clean:
+            redacted_private_names.append(clean)
+        return alias, True
+
+    # Seed repo_alias_map from repo rollups first for deterministic ordering
+    sanitized_repos: list[dict[str, Any]] = []
+    repo_vis_by_name: dict[str, str] = {}
+    for r in (bf_raw.get("repos") or [])[:250]:
+        if not isinstance(r, dict):
+            continue
+        rname = str(r.get("display_name") or "").strip()
+        rvis = str(r.get("visibility") or "private").strip().lower()
+        repo_vis_by_name[rname.lower()] = rvis
+        sdisp, is_priv = _safe_repo_name(rname, rvis)
+        sanitized_repos.append({
+            "display_name": sdisp,
+            "visibility": "private_or_unverified" if (enforce_strict and is_priv) else rvis,
+            "commits_analyzed": _safe_int(r.get("commits_analyzed")),
+            "active_subsystems_count": None if eff_author_mode != "team" else (_safe_int(r.get("active_subsystems_count")) if r.get("active_subsystems_count") is not None else None),
+            "silo_subsystems_count": None if eff_author_mode != "team" else (_safe_int(r.get("silo_subsystems_count")) if r.get("silo_subsystems_count") is not None else None),
+            "burning_files_in_top_k": _safe_int(r.get("burning_files_in_top_k")),
+            "top_hotspot_score": _safe_float_or_none(r.get("top_hotspot_score")) or 0.0,
+        })
+
+    bf_src = bf_raw.get("bus_factor") if isinstance(bf_raw.get("bus_factor"), dict) else {}
+    if eff_author_mode != "team":
+        bf_out: dict[str, Any] = {
+            "status": "solo_mode_na",
+            "reason": "Solo author mode active; subsystem bus-factor and knowledge-silo analysis requires --all-authors or --team.",
+            "author_mode": "solo",
+            "ownership_threshold_pct": _safe_int(bf_src.get("ownership_threshold_pct"), 80),
+            "silo_min_commits": _safe_int(bf_src.get("silo_min_commits"), 5),
+            "unique_contributors_count": None,
+            "active_subsystems_count": _safe_int(bf_src.get("active_subsystems_count")),
+            "eligible_subsystems_count": 0,
+            "silo_subsystems_count": 0,
+            "knowledge_silo_pct": None,
+            "eligible_silo_pct": None,
+            "min_bus_factor": None,
+            "median_bus_factor": None,
+            "silo_subsystems": [],
+            "subsystems": [],
+        }
+    else:
+        owner_alias_map: dict[str, str] = {}
+        owner_counter = 0
+
+        def _safe_owner(raw_owner: str) -> str:
+            nonlocal owner_counter
+            clean_o = str(raw_owner or "").strip()
+            if not enforce_strict:
+                return _scrub_dora_text(clean_o or "Contributor", strip_emails=True, strip_urls=True, strip_home=strip_home, max_chars=48)
+            if re.fullmatch(r"Contributor #\d+", clean_o):
+                return clean_o
+            if clean_o:
+                redacted_author_tokens.add(clean_o)
+            lk = clean_o.lower()
+            if lk not in owner_alias_map:
+                owner_counter += 1
+                owner_alias_map[lk] = f"Contributor #{owner_counter:02d}"
+            return owner_alias_map[lk]
+
+        san_subs: list[dict[str, Any]] = []
+        for idx, row in enumerate((bf_src.get("subsystems") or [])[:250], start=1):
+            if not isinstance(row, dict):
+                continue
+            rdisp_raw = str(row.get("repo_display") or "Repository")
+            sdisp, is_priv = _safe_repo_name(rdisp_raw, repo_vis_by_name.get(rdisp_raw.lower(), "private"))
+            sbucket = str(row.get("subsystem_bucket") or f"Subsystem #{idx:02d}")
+            raw_sub = str(row.get("subsystem") or sbucket)
+            safe_sub = sbucket if (strict_all_paths or is_priv) else _scrub_dora_text(raw_sub, strip_emails=True, strip_urls=True, strip_home=strip_home, max_chars=80)
+            san_subs.append({
+                "repo_display": sdisp,
+                "subsystem": safe_sub,
+                "subsystem_bucket": sbucket,
+                "commits": _safe_int(row.get("commits")),
+                "contributors_count": _safe_int(row.get("contributors_count")),
+                "bus_factor": _safe_int(row.get("bus_factor")),
+                "top_contributor_share_pct": _safe_float_or_none(row.get("top_contributor_share_pct")) or 0.0,
+                "primary_owner": _safe_owner(str(row.get("primary_owner") or "")),
+                "is_eligible": bool(row.get("is_eligible", False)),
+                "is_silo": bool(row.get("is_silo", False)),
+                "risk_level": str(row.get("risk_level") or "HEALTHY") if str(row.get("risk_level") or "") in ("HIGH", "MEDIUM", "WATCH", "HEALTHY") else "HEALTHY",
+            })
+        san_silos = [r for r in san_subs if r["is_silo"]]
+        raw_bf_status = str(bf_src.get("status") or ("analyzed" if san_subs else "no_commits"))
+        if raw_bf_status not in ("analyzed", "no_commits", "insufficient_author_granularity", "solo_mode_na"):
+            raw_bf_status = "analyzed" if san_subs else "no_commits"
+        bf_out = {
+            "status": raw_bf_status,
+            "reason": _scrub_dora_text(str(bf_src.get("reason") or ""), strip_emails=True, strip_urls=True, strip_home=True, max_chars=180) if bf_src.get("reason") else None,
+            "author_mode": "team",
+            "ownership_threshold_pct": _safe_int(bf_src.get("ownership_threshold_pct"), 80),
+            "silo_min_commits": _safe_int(bf_src.get("silo_min_commits"), 5),
+            "unique_contributors_count": _safe_int(bf_src.get("unique_contributors_count")),
+            "active_subsystems_count": _safe_int(bf_src.get("active_subsystems_count"), len(san_subs)),
+            "eligible_subsystems_count": _safe_int(bf_src.get("eligible_subsystems_count")),
+            "silo_subsystems_count": _safe_int(bf_src.get("silo_subsystems_count"), len(san_silos)),
+            "knowledge_silo_pct": _safe_float_or_none(bf_src.get("knowledge_silo_pct")),
+            "eligible_silo_pct": _safe_float_or_none(bf_src.get("eligible_silo_pct")),
+            "min_bus_factor": _safe_int(bf_src.get("min_bus_factor")) if bf_src.get("min_bus_factor") is not None else None,
+            "median_bus_factor": _safe_float_or_none(bf_src.get("median_bus_factor")),
+            "silo_subsystems": san_silos,
+            "subsystems": san_subs,
+        }
+
+    hs_src = bf_raw.get("hotspots") if isinstance(bf_raw.get("hotspots"), dict) else {}
+    san_top_files: list[dict[str, Any]] = []
+    for idx, item in enumerate((hs_src.get("top_files") or [])[:50], start=1):
+        if not isinstance(item, dict):
+            continue
+        rdisp_raw = str(item.get("repo_display") or "Repository")
+        sdisp, is_priv = _safe_repo_name(rdisp_raw, repo_vis_by_name.get(rdisp_raw.lower(), "private"))
+        fbucket = str(item.get("file_bucket") or f"Hotspot #{idx:02d}")
+        sbucket = str(item.get("subsystem_bucket") or f"Subsystem #{idx:02d}")
+        raw_fp = str(item.get("file") or fbucket)
+        raw_sub = str(item.get("subsystem") or sbucket)
+        safe_fp = fbucket if (strict_all_paths or is_priv) else _scrub_dora_text(raw_fp, strip_emails=True, strip_urls=True, strip_home=strip_home, max_chars=120)
+        safe_sub = sbucket if (strict_all_paths or is_priv) else _scrub_dora_text(raw_sub, strip_emails=True, strip_urls=True, strip_home=strip_home, max_chars=80)
+        sev = str(item.get("severity") or "LOW")
+        if sev not in ("HIGH", "MEDIUM", "LOW"):
+            sev = "LOW"
+        san_top_files.append({
+            "rank": _safe_int(item.get("rank"), idx),
+            "repo_display": sdisp,
+            "file": safe_fp,
+            "file_bucket": fbucket,
+            "subsystem": safe_sub,
+            "subsystem_bucket": sbucket,
+            "language": _scrub_dora_text(str(item.get("language") or "Other"), strip_emails=True, strip_urls=True, strip_home=True, max_chars=32) or "Other",
+            "touch_commits": _safe_int(item.get("touch_commits")),
+            "lines_added": _safe_int(item.get("lines_added")),
+            "lines_deleted": _safe_int(item.get("lines_deleted")),
+            "line_churn": _safe_int(item.get("line_churn")),
+            "contributors_count": _safe_int(item.get("contributors_count")),
+            "prod_lines": _safe_int(item.get("prod_lines")),
+            "deep_nested_lines": _safe_int(item.get("deep_nested_lines")),
+            "deep_nesting_rate_pct": _safe_float_or_none(item.get("deep_nesting_rate_pct")) or 0.0,
+            "decision_density_per_kloc": _safe_float_or_none(item.get("decision_density_per_kloc")) or 0.0,
+            "avg_lines_per_function": _safe_float_or_none(item.get("avg_lines_per_function")) or 0.0,
+            "churn_index": _safe_float_or_none(item.get("churn_index")) or 0.0,
+            "complexity_index": _safe_float_or_none(item.get("complexity_index")) or 0.0,
+            "hotspot_score": _safe_float_or_none(item.get("hotspot_score")) or 0.0,
+            "is_oversized": bool(item.get("is_oversized", False)),
+            "is_deeply_nested": bool(item.get("is_deeply_nested", False)),
+            "is_burning": bool(item.get("is_burning", False)),
+            "severity": sev,
+        })
+
+    hs_out: dict[str, Any] = {
+        "status": str(hs_src.get("status") or ("analyzed" if san_top_files else "no_files")),
+        "complexity_source": str(hs_src.get("complexity_source") or "telemetry_fallback"),
+        "files_evaluated": _safe_int(hs_src.get("files_evaluated")),
+        "burning_files_count": _safe_int(hs_src.get("burning_files_count")),
+        "oversized_churning_count": _safe_int(hs_src.get("oversized_churning_count")),
+        "deeply_nested_churning_count": _safe_int(hs_src.get("deeply_nested_churning_count")),
+        "top_k": _safe_int(hs_src.get("top_k"), 10),
+        "top_files": san_top_files,
+    }
+
+    advisories = bus_factor_mod.build_risk_advisories(bf_out, hs_out)
+    port_src = bf_raw.get("portfolio") if isinstance(bf_raw.get("portfolio"), dict) else {}
+    src_ver = bf_raw.get("verification") if isinstance(bf_raw.get("verification"), dict) else {}
+    raw_sha = str(src_ver.get("bus_factor_sha256") or "").strip().lower()
+    safe_bf_sha = raw_sha if SHA256_HEX_RE.match(raw_sha) else ""
+
+    sanitized: dict[str, Any] = {
+        "schema_version": "1.0.0",
+        "status": "solo_mode_na" if eff_author_mode != "team" else bf_out["status"],
+        "author_mode": eff_author_mode,
+        "privacy_mode": "strict" if enforce_strict else privacy_mode,
+        "public_share_safe": True if enforce_strict else bf_pub_safe,
+        "portfolio": {
+            "repos_scanned": _safe_int(port_src.get("repos_scanned"), len(sanitized_repos)),
+            "commits_analyzed": _safe_int(port_src.get("commits_analyzed")),
+            "source": str(port_src.get("source") or "telemetry_fallback"),
+        },
+        "bus_factor": bf_out,
+        "hotspots": hs_out,
+        "advisories": advisories,
+        "repos": sanitized_repos,
+        "verification": {
+            "source_bus_factor_sha256": safe_bf_sha,
+            "privacy_leak_check": "PASS",
+            "leaks_found": 0,
+            "public_share_safe": True if enforce_strict else bf_pub_safe,
+        },
+    }
+
+    # Fail-closed leak check on sanitized bus_factor_and_hotspots payload
+    serialized = json.dumps(sanitized, ensure_ascii=False)
+    leaks: list[str] = []
+    for label, pat in SECRET_PATTERNS:
+        if pat.search(serialized):
+            leaks.append(f"secret_pattern:{label}")
+    if ANSI_ESCAPE_RE.search(serialized):
+        leaks.append("ansi_escape_leak")
+    if BIDI_AND_INVISIBLE_RE.search(serialized):
+        leaks.append("bidi_control_leak")
+    if WIRE_TAG_RE.search(serialized):
+        leaks.append("wire_tag_smuggling_leak")
+    if strip_home:
+        home_str = str(pathlib.Path.home())
+        if len(home_str) > 3 and home_str in serialized:
+            leaks.append("home_directory_path")
+    if enforce_strict:
+        all_strs = "\n".join(_iter_strings(sanitized))
+        if EMAIL_RE.search(all_strs):
+            leaks.append("email_address_leak")
+        if URL_RE.search(all_strs):
+            leaks.append("url_leak")
+        all_private_redact = sorted(set(redacted_private_names) | manifest_private_names, key=len, reverse=True)
+        for pname in all_private_redact:
+            if not pname or len(pname) < 4 or pname.lower() in DORA_SCHEMA_VOCAB:
+                continue
+            if re.search(rf"(?<![A-Za-z0-9]){re.escape(pname)}(?![A-Za-z0-9])", all_strs, re.I):
+                leaks.append(f"private_repo_name:{pname}")
+        for aname in sorted(redacted_author_tokens):
+            if len(aname) < 3 or aname.lower() in DORA_SCHEMA_VOCAB:
+                continue
+            if re.search(rf"(?<![A-Za-z0-9]){re.escape(aname)}(?![A-Za-z0-9])", all_strs, re.I):
+                leaks.append("author_identity_leak")
+                break
+    if leaks:
+        raise RuntimeError(f"Privacy-Closed Gate BLOCKED bus_factor_and_hotspots propagation due to leaks: {sorted(set(leaks))}")
+
+    return sanitized
+
+
 def safe_ratio(current: float, prior: float) -> float | None:
     if prior <= 0:
         return None
@@ -1083,6 +1778,9 @@ def build_quality_radar(
     inflection_status: str,
     headline_multiplier: float,
     dora_metrics: dict[str, Any] | None = None,
+    vibes_correlation: dict[str, Any] | None = None,
+    bus_factor_and_hotspots: dict[str, Any] | None = None,
+    vibes_rework_threshold_pp: float = DEFAULT_VIBES_REWORK_THRESHOLD_PP,
 ) -> dict[str, Any]:
     """
     Crew Ecosystem Delivery Health & Quality-Regression Radar.
@@ -1335,6 +2033,112 @@ def build_quality_radar(
         signals["dora_ci_flake_rate"] = ci_signal
         dora_advisories.append({"id": "dora_ci_flake_rate", **ci_signal})
 
+    # Advisory notes (VIBES 14d AI-vs-Human rework delta + team Bus-Factor silos + Churn x Complexity burning files)
+    advisory_notes: list[dict[str, Any]] = []
+
+    # VIBES 14d rework advisory signal (added ONLY when VIBES is correlated; zero verdict change when absent!)
+    if isinstance(vibes_correlation, dict) and vibes_correlation.get("status") == "correlated":
+        v_port = vibes_correlation.get("portfolio") or {}
+        rw14 = (v_port.get("rework_churn") or {}).get("14d") or {}
+        vb14 = rw14.get("vibes_attested") or {}
+        hb14 = rw14.get("human_only") or {}
+        v_rate = vb14.get("rework_rate_pct")
+        h_rate = hb14.get("rework_rate_pct")
+        v_units = int(vb14.get("units_total") or 0)
+        h_units = int(hb14.get("units_total") or 0)
+        delta_14d = rw14.get("delta_rework_pct")
+        if delta_14d is None and v_rate is not None and h_rate is not None:
+            delta_14d = round(float(v_rate) - float(h_rate), 2)
+        thresh_pp = max(0.0, float(vibes_rework_threshold_pp))
+
+        if delta_14d is not None and v_units > 0 and h_units > 0:
+            if float(delta_14d) >= thresh_pp:
+                v_rw_status = "watch"
+                v_rw_msg = (
+                    f"Advisory: VIBES-attested 14d rework ({float(v_rate):.1f}%) exceeds human baseline "
+                    f"({float(h_rate):.1f}%) by +{float(delta_14d):.1f} pp (threshold +{thresh_pp:.1f} pp)."
+                )
+                advisory_notes.append({
+                    "id": "vibes_rework_delta",
+                    "severity": "MEDIUM",
+                    "category": "AI-Assisted Rework / Churn",
+                    "delta_rework_pct": float(delta_14d),
+                    "threshold_pp": thresh_pp,
+                    "vibes_rework_14d_pct": float(v_rate),
+                    "human_rework_14d_pct": float(h_rate),
+                    "summary": v_rw_msg,
+                })
+            else:
+                v_rw_status = "healthy"
+                v_rw_msg = (
+                    f"VIBES-attested 14d rework ({float(v_rate):.1f}%) vs. human baseline ({float(h_rate):.1f}%, "
+                    f"{float(delta_14d):+.1f} pp) is within +{thresh_pp:.1f} pp advisory threshold."
+                )
+        else:
+            v_rw_status = "insufficient_data"
+            v_rw_msg = "VIBES provenance present, but both AI-attested and human-only 14d cohorts are needed for rework delta."
+
+        signals["vibes_rework_delta"] = {
+            "label": "VIBES AI-vs-Human 14d Rework",
+            "status": v_rw_status,
+            "advisory": True,
+            "threshold_pp": thresh_pp,
+            "vibes_rework_14d_pct": v_rate,
+            "human_rework_14d_pct": h_rate,
+            "delta_rework_pct": delta_14d,
+            "vibes_units": v_units,
+            "human_units": h_units,
+            "summary": v_rw_msg,
+        }
+
+    # Bus-Factor team silos & Churn x Complexity burning files -> advisory_notes (never fabricates silos in solo mode)
+    if isinstance(bus_factor_and_hotspots, dict):
+        bf_inner = bus_factor_and_hotspots.get("bus_factor") or {}
+        if bf_inner.get("status") == "analyzed":
+            silo_cnt = int(bf_inner.get("silo_subsystems_count") or 0)
+            silo_pct = bf_inner.get("knowledge_silo_pct")
+            min_bf = bf_inner.get("min_bus_factor")
+            if silo_cnt > 0:
+                top_silo = (bf_inner.get("silo_subsystems") or [{}])[0]
+                silo_sev = (
+                    "HIGH"
+                    if (silo_pct is not None and float(silo_pct) >= 50.0)
+                    or any(s.get("risk_level") == "HIGH" for s in (bf_inner.get("silo_subsystems") or []))
+                    else "MEDIUM"
+                )
+                advisory_notes.append({
+                    "id": "bus_factor_knowledge_silos",
+                    "severity": silo_sev,
+                    "category": "Knowledge Silo / Bus Factor",
+                    "silo_subsystems_count": silo_cnt,
+                    "knowledge_silo_pct": silo_pct,
+                    "min_bus_factor": min_bf,
+                    "top_target": f"{top_silo.get('repo_display', 'Repository')}: {top_silo.get('subsystem', 'Subsystem')}",
+                    "summary": (
+                        f"Team knowledge-silo advisory: {silo_cnt} active subsystem(s) have bus_factor == 1 "
+                        f"({float(silo_pct or 0.0):.1f}% of active subsystems; rotate reviews across >= 2 contributors)."
+                    ),
+                })
+
+        hs_inner = bus_factor_and_hotspots.get("hotspots") or {}
+        burning_cnt = int(hs_inner.get("burning_files_count") or 0)
+        if burning_cnt > 0:
+            top_hs = (hs_inner.get("top_files") or [{}])[0]
+            hs_sev = "HIGH" if str(top_hs.get("severity") or "") == "HIGH" else "MEDIUM"
+            advisory_notes.append({
+                "id": "churn_complexity_hotspots",
+                "severity": hs_sev,
+                "category": "Churn x Complexity Hotspot",
+                "burning_files_count": burning_cnt,
+                "top_hotspot_score": float(top_hs.get("hotspot_score") or 0.0),
+                "top_target": f"{top_hs.get('repo_display', 'Repository')}: {top_hs.get('file', 'Hotspot #01')}",
+                "summary": (
+                    f"Churn x complexity advisory: {burning_cnt} burning production file(s) detected "
+                    f"(top score {float(top_hs.get('hotspot_score') or 0.0):.1f}/100 at "
+                    f"{top_hs.get('repo_display', 'Repository')}: {top_hs.get('file', 'Hotspot #01')})."
+                ),
+            })
+
     any_alert = len(alerts) > 0 or any(s["status"] in ("alert", "speed_at_quality_cost") for s in signals.values())
     any_watch = any(s["status"] == "watch" for s in signals.values())
     overall_status = "ALERT" if any_alert else ("WATCH" if any_watch else "HEALTHY")
@@ -1344,6 +2148,7 @@ def build_quality_radar(
         "alerts_count": len(alerts),
         "alerts": alerts,
         "signals": signals,
+        "advisory_notes": advisory_notes,
     }
     if dora_advisories:
         radar_out["dora_advisories"] = dora_advisories
@@ -2070,6 +2875,9 @@ def build_corporate_kpi(
     period_comparison: dict[str, Any],
     inflection: dict[str, Any],
     dora_metrics: dict[str, Any] | None = None,
+    vibes_correlation: dict[str, Any] | None = None,
+    bus_factor_and_hotspots: dict[str, Any] | None = None,
+    vibes_rework_threshold_pp: float = DEFAULT_VIBES_REWORK_THRESHOLD_PP,
 ) -> dict[str, Any]:
     """Build decision-grade Corporate QBR / Engineering Leadership KPI scorecard, risk/debt register, and tool ROI verdict."""
     has_comp = bool(period_comparison.get("has_comparison"))
@@ -2427,6 +3235,90 @@ def build_corporate_kpi(
             "ci_rerun_pct": (dp.get("ci_reliability") or {}).get("rerun_rate_pct"),
         }
 
+    # Bus-Factor team silos & Churn x Complexity burning files -> Corporate Risk & Technical Debt Register
+    bus_factor_summary: dict[str, Any] | None = None
+    if isinstance(bus_factor_and_hotspots, dict):
+        bf_inner = bus_factor_and_hotspots.get("bus_factor") or {}
+        hs_inner = bus_factor_and_hotspots.get("hotspots") or {}
+        if bf_inner.get("status") == "analyzed":
+            for silo in (bf_inner.get("silo_subsystems") or [])[:5]:
+                commits_n = int(silo.get("commits", 0))
+                share = float(silo.get("top_contributor_share_pct", 100.0))
+                rdisp = str(silo.get("repo_display", "Repository"))
+                sub = str(silo.get("subsystem", "Subsystem"))
+                register.append({
+                    "severity": str(silo.get("risk_level", "MEDIUM")) if str(silo.get("risk_level", "")) in ("HIGH", "MEDIUM", "LOW") else "MEDIUM",
+                    "category": "Knowledge Silo / Bus Factor",
+                    "finding": f"Bus factor = 1 across {commits_n} window commits ({share:.1f}% single-contributor ownership).",
+                    "target": f"{rdisp}: {sub}",
+                    "recommended_action": "Pair-review upcoming changes and rotate ownership across >= 2 contributors.",
+                })
+        top_hs_files = hs_inner.get("top_files") or []
+        for item in top_hs_files[:5]:
+            if not item.get("is_burning") and item.get("severity") != "HIGH":
+                continue
+            rdisp = str(item.get("repo_display", "Repository"))
+            fpath = str(item.get("file", "Hotspot"))
+            score = float(item.get("hotspot_score", 0.0))
+            touches = int(item.get("touch_commits", 0))
+            plines = int(item.get("prod_lines", 0))
+            deep = float(item.get("deep_nesting_rate_pct", 0.0))
+            register.append({
+                "severity": str(item.get("severity", "MEDIUM")) if str(item.get("severity", "")) in ("HIGH", "MEDIUM", "LOW") else "MEDIUM",
+                "category": "Churn x Complexity Hotspot",
+                "finding": f"Burning file score {score:.1f}/100 ({touches} touches, {plines:,} prod LOC, {deep:.1f}% deep nesting).",
+                "target": f"{rdisp}: {fpath}",
+                "recommended_action": "Split high-churn responsibilities into smaller cohesive modules with targeted tests.",
+            })
+        bus_factor_summary = {
+            "status": bus_factor_and_hotspots.get("status", "solo_mode_na"),
+            "author_mode": bus_factor_and_hotspots.get("author_mode", l3.get("author_mode", "solo")),
+            "knowledge_silo_pct": bf_inner.get("knowledge_silo_pct"),
+            "silo_subsystems_count": int(bf_inner.get("silo_subsystems_count") or 0),
+            "min_bus_factor": bf_inner.get("min_bus_factor"),
+            "burning_files_count": int(hs_inner.get("burning_files_count") or 0),
+            "top_hotspot_score": float(top_hs_files[0].get("hotspot_score") or 0.0) if top_hs_files else 0.0,
+        }
+
+    # VIBES AI-vs-Human rework & craft summary for Corporate QBR
+    vibes_summary: dict[str, Any] | None = None
+    if isinstance(vibes_correlation, dict) and vibes_correlation.get("status") == "correlated":
+        vp = vibes_correlation.get("portfolio") or {}
+        vsp = vp.get("ai_vs_human_split") or {}
+        vrw14 = (vp.get("rework_churn") or {}).get("14d") or {}
+        vvc = vp.get("velocity_and_craft") or {}
+        v_rw14_pct = (vrw14.get("vibes_attested") or {}).get("rework_rate_pct")
+        h_rw14_pct = (vrw14.get("human_only") or {}).get("rework_rate_pct")
+        d_rw14_pp = vrw14.get("delta_rework_pct")
+        if d_rw14_pp is not None and float(d_rw14_pp) >= max(0.0, float(vibes_rework_threshold_pp)):
+            register.append({
+                "severity": "MEDIUM",
+                "category": "AI-Assisted Rework / Churn",
+                "finding": (
+                    f"VIBES-attested 14d rework ({float(v_rw14_pct or 0.0):.1f}%) exceeds human baseline "
+                    f"({float(h_rw14_pct or 0.0):.1f}%) by +{float(d_rw14_pp):.1f} pp."
+                ),
+                "target": f"Window: {window_label}",
+                "recommended_action": "Tighten agent review specs, vertical-slice test gates, and prompt verification loops.",
+            })
+        vibes_summary = {
+            "status": vibes_correlation.get("status"),
+            "repos_with_vibes": int(vp.get("repos_with_vibes") or 0),
+            "vibes_attested_commits": int(vsp.get("vibes_attested_commits") or 0),
+            "vibes_attested_commit_pct": float(vsp.get("vibes_attested_commit_pct") or 0.0),
+            "human_only_commits": int(vsp.get("human_only_commits") or 0),
+            "vibes_attested_unique_lines": int(vsp.get("vibes_attested_unique_lines") or 0),
+            "rework_14d_vibes_pct": v_rw14_pct,
+            "rework_14d_human_pct": h_rw14_pct,
+            "rework_14d_delta_pp": d_rw14_pp,
+            "vibes_test_co_commit_pct": (vvc.get("vibes_attested") or {}).get("test_co_commit_pct"),
+            "human_test_co_commit_pct": (vvc.get("human_only") or {}).get("test_co_commit_pct"),
+            "top_tools": [
+                {"tool_name": m.get("tool_name"), "model_name": m.get("model_name"), "attested_commits": m.get("attested_commits", 0)}
+                for m in (vp.get("model_tool_breakdown") or [])[:5]
+            ],
+        }
+
     sev_rank = {"HIGH": 0, "MEDIUM": 1, "LOW": 2}
     register.sort(key=lambda r: (sev_rank.get(r["severity"], 9), r["category"], r["target"]))
 
@@ -2504,6 +3396,10 @@ def build_corporate_kpi(
     }
     if dora_summary is not None:
         corp_out["dora_summary"] = dora_summary
+    if bus_factor_summary is not None:
+        corp_out["bus_factor_summary"] = bus_factor_summary
+    if vibes_summary is not None:
+        corp_out["vibes_summary"] = vibes_summary
     return corp_out
 
 
@@ -2524,6 +3420,9 @@ def build_personal_retro(
     period_comparison: dict[str, Any],
     inflection: dict[str, Any],
     quality_radar: dict[str, Any],
+    vibes_correlation: dict[str, Any] | None = None,
+    bus_factor_and_hotspots: dict[str, Any] | None = None,
+    vibes_rework_threshold_pp: float = DEFAULT_VIBES_REWORK_THRESHOLD_PP,
 ) -> dict[str, Any]:
     """Build private self-coaching & craft reflection payload (with honest sustainability/burnout check)."""
     local_only_banner = (
@@ -2769,7 +3668,71 @@ def build_personal_retro(
             "action": "Pair your next 5 feature commits with focused regression tests.",
         })
 
-    return {
+    # Optional burning hotspots & VIBES rework coaching items for personal retro
+    existing_targets = {str(t.get("target") or "") for t in tidy_items}
+    personal_bus_factor_summary: dict[str, Any] | None = None
+    if isinstance(bus_factor_and_hotspots, dict):
+        bf_inner = bus_factor_and_hotspots.get("bus_factor") or {}
+        hs_inner = bus_factor_and_hotspots.get("hotspots") or {}
+        top_hs = hs_inner.get("top_files") or []
+        for item in top_hs[:3]:
+            if len(tidy_items) >= 5:
+                break
+            if not item.get("is_burning"):
+                continue
+            tgt = f"{item.get('repo_display', 'Repository')}: {item.get('file', 'Hotspot')}"
+            if tgt in existing_targets:
+                continue
+            existing_targets.add(tgt)
+            tidy_items.append({
+                "priority": len(tidy_items) + 1,
+                "kind": "burning_hotspot",
+                "target": tgt,
+                "detail": f"Hotspot score {float(item.get('hotspot_score') or 0.0):.1f}/100 ({int(item.get('touch_commits') or 0)} touches, {int(item.get('prod_lines') or 0):,} LOC)",
+                "action": "Extract volatile logic into smaller cohesive modules with unit tests.",
+            })
+        personal_bus_factor_summary = {
+            "status": bus_factor_and_hotspots.get("status", "solo_mode_na"),
+            "author_mode": bus_factor_and_hotspots.get("author_mode", l3.get("author_mode", "solo")),
+            "silo_subsystems_count": int(bf_inner.get("silo_subsystems_count") or 0),
+            "knowledge_silo_pct": bf_inner.get("knowledge_silo_pct"),
+            "burning_files_count": int(hs_inner.get("burning_files_count") or 0),
+        }
+
+    personal_vibes_summary: dict[str, Any] | None = None
+    if isinstance(vibes_correlation, dict) and vibes_correlation.get("status") == "correlated":
+        vp = vibes_correlation.get("portfolio") or {}
+        vsp = vp.get("ai_vs_human_split") or {}
+        vrw14 = (vp.get("rework_churn") or {}).get("14d") or {}
+        vvc = vp.get("velocity_and_craft") or {}
+        v_rw14 = (vrw14.get("vibes_attested") or {}).get("rework_rate_pct")
+        h_rw14 = (vrw14.get("human_only") or {}).get("rework_rate_pct")
+        d_rw14 = vrw14.get("delta_rework_pct")
+        if len(tidy_items) < 5 and d_rw14 is not None and float(d_rw14) >= max(0.0, float(vibes_rework_threshold_pp)):
+            tidy_items.append({
+                "priority": len(tidy_items) + 1,
+                "kind": "vibes_rework",
+                "target": "AI-Assisted Craft Loop",
+                "detail": f"VIBES 14d rework {float(v_rw14 or 0.0):.1f}% vs. human {float(h_rw14 or 0.0):.1f}% ({float(d_rw14):+.1f} pp)",
+                "action": "Write tighter specs and run unit tests before accepting agent edits.",
+            })
+        top_mt = (vp.get("model_tool_breakdown") or [None])[0]
+        personal_vibes_summary = {
+            "status": vibes_correlation.get("status"),
+            "vibes_attested_commits": int(vsp.get("vibes_attested_commits") or 0),
+            "vibes_attested_commit_pct": float(vsp.get("vibes_attested_commit_pct") or 0.0),
+            "human_only_commits": int(vsp.get("human_only_commits") or 0),
+            "vibes_attested_unique_lines": int(vsp.get("vibes_attested_unique_lines") or 0),
+            "rework_14d_vibes_pct": v_rw14,
+            "rework_14d_human_pct": h_rw14,
+            "rework_14d_delta_pp": d_rw14,
+            "vibes_test_co_commit_pct": (vvc.get("vibes_attested") or {}).get("test_co_commit_pct"),
+            "human_test_co_commit_pct": (vvc.get("human_only") or {}).get("test_co_commit_pct"),
+            "primary_tool": top_mt.get("tool_name") if isinstance(top_mt, dict) else None,
+            "primary_model": top_mt.get("model_name") if isinstance(top_mt, dict) else None,
+        }
+
+    retro_out: dict[str, Any] = {
         "local_only_banner": local_only_banner,
         "archetype": archetype,
         "archetype_detail": {
@@ -2819,6 +3782,11 @@ def build_personal_retro(
         },
         "tidy_checklist": tidy_items[:5],
     }
+    if personal_bus_factor_summary is not None:
+        retro_out["bus_factor_summary"] = personal_bus_factor_summary
+    if personal_vibes_summary is not None:
+        retro_out["vibes_summary"] = personal_vibes_summary
+    return retro_out
 
 
 def _fmt_hour_12(hour: int) -> str:
@@ -5149,6 +6117,9 @@ def compute_metrics_story(
     audience: str | None = None,
     style: str = "social",
     dora: dict[str, Any] | None = None,
+    vibes: dict[str, Any] | None = None,
+    bus_factor: dict[str, Any] | None = None,
+    vibes_rework_threshold_pp: float = DEFAULT_VIBES_REWORK_THRESHOLD_PP,
 ) -> dict[str, Any]:
     if style not in OUTPUT_STYLES:
         raise ValueError(f"Invalid style {style!r}; expected one of {OUTPUT_STYLES}")
@@ -5325,6 +6296,50 @@ def compute_metrics_story(
             manifest=manifest,
         )
 
+    # Ingest VIBES provenance (explicit --vibes overrides embedded raw_telemetry.json vibes_provenance)
+    if vibes is not None:
+        vibes_raw_input: dict[str, Any] | None = vibes
+        vibes_source_label = "vibes_arg"
+    elif isinstance(telemetry.get("vibes_provenance"), dict):
+        vibes_raw_input = telemetry.get("vibes_provenance")
+        vibes_source_label = "telemetry"
+    else:
+        vibes_raw_input = None
+        vibes_source_label = "none"
+    sanitized_vibes = sanitize_vibes_correlation(
+        vibes_raw_input,
+        style=style,
+        privacy_mode=privacy_mode,
+        public_share_safe=public_share_safe,
+        manifest=manifest,
+        l3=l3,
+        repos_count=len(repos),
+        source_label=vibes_source_label,
+    )
+
+    # Compute / sanitize Bus-Factor & Churn x Complexity Hotspots via engine/bus_factor.py
+    author_mode = str(l3.get("author_mode") or (telemetry.get("workspace_inventory") or {}).get("author_mode") or "solo").lower()
+    if bus_factor is not None:
+        bf_raw_input = bus_factor
+    elif isinstance(telemetry.get("bus_factor_and_hotspots"), dict):
+        bf_raw_input = telemetry["bus_factor_and_hotspots"]
+    else:
+        bf_raw_input = bus_factor_mod.analyze_bus_factor_and_hotspots(
+            roots=None,
+            telemetry_data=telemetry,
+            manifest_data=manifest,
+            team_mode=(author_mode == "team"),
+            privacy_mode="strict" if (style == "social" or privacy_mode == "strict") else privacy_mode,
+        )
+    sanitized_bus_factor = sanitize_bus_factor_and_hotspots(
+        bf_raw_input,
+        style=style,
+        privacy_mode=privacy_mode,
+        public_share_safe=public_share_safe,
+        manifest=manifest,
+        author_mode=author_mode,
+    )
+
     active_commit_cx = post_commit_cx if post_events else overall_commit_cx
     quality_rubric = build_quality_rubric(post_summary, active_commit_cx, live_code_cx)
     quality_radar = build_quality_radar(
@@ -5335,6 +6350,9 @@ def compute_metrics_story(
         inflection_status=inflection_status,
         headline_multiplier=headline_multiplier,
         dora_metrics=sanitized_dora,
+        vibes_correlation=sanitized_vibes,
+        bus_factor_and_hotspots=sanitized_bus_factor,
+        vibes_rework_threshold_pp=vibes_rework_threshold_pp,
     )
 
     # Strict window-isolated Harness Flywheel ROI (ONLY post-inflection events!)
@@ -5769,6 +6787,9 @@ def compute_metrics_story(
         period_comparison=period_comparison,
         inflection=inflection_obj,
         dora_metrics=sanitized_dora,
+        vibes_correlation=sanitized_vibes,
+        bus_factor_and_hotspots=sanitized_bus_factor,
+        vibes_rework_threshold_pp=vibes_rework_threshold_pp,
     )
 
     personal_retro = build_personal_retro(
@@ -5788,6 +6809,9 @@ def compute_metrics_story(
         period_comparison=period_comparison,
         inflection=inflection_obj,
         quality_radar=quality_radar,
+        vibes_correlation=sanitized_vibes,
+        bus_factor_and_hotspots=sanitized_bus_factor,
+        vibes_rework_threshold_pp=vibes_rework_threshold_pp,
     )
 
     benchmarks_obj = {
@@ -5965,6 +6989,8 @@ def compute_metrics_story(
         "top_repos": repos[:15],
         "top_languages": top_langs,
         "wrapped_chapters": wrapped_chapters,
+        "vibes_correlation": sanitized_vibes,
+        "bus_factor_and_hotspots": sanitized_bus_factor,
     }
     if sanitized_dora is not None:
         story["dora_metrics"] = sanitized_dora
@@ -6248,6 +7274,33 @@ def build_compact_summary(
             "source_dora_sha256": (dora.get("verification") or {}).get("source_dora_sha256", ""),
         }
 
+    vibes_c = story.get("vibes_correlation")
+    if isinstance(vibes_c, dict):
+        vp = vibes_c.get("portfolio") or {}
+        vsp = vp.get("ai_vs_human_split") or {}
+        vrw14 = (vp.get("rework_churn") or {}).get("14d") or {}
+        summary["vibes"] = {
+            "status": vibes_c.get("status", "not_present"),
+            "repos_with_vibes": int(vp.get("repos_with_vibes", 0)),
+            "vibes_attested_commits": int(vsp.get("vibes_attested_commits", 0)),
+            "human_only_commits": int(vsp.get("human_only_commits", 0)),
+            "rework_14d_vibes_pct": (vrw14.get("vibes_attested") or {}).get("rework_rate_pct"),
+            "rework_14d_human_pct": (vrw14.get("human_only") or {}).get("rework_rate_pct"),
+            "rework_14d_delta_pct": vrw14.get("delta_rework_pct"),
+        }
+
+    bfh = story.get("bus_factor_and_hotspots")
+    if isinstance(bfh, dict):
+        bf_i = bfh.get("bus_factor") or {}
+        hs_i = bfh.get("hotspots") or {}
+        summary["bus_factor"] = {
+            "status": bfh.get("status", "solo_mode_na"),
+            "author_mode": bfh.get("author_mode", "solo"),
+            "silo_subsystems_count": int(bf_i.get("silo_subsystems_count", 0)),
+            "knowledge_silo_pct": bf_i.get("knowledge_silo_pct"),
+            "burning_files_count": int(hs_i.get("burning_files_count", 0)),
+        }
+
     def _byte_len(obj: dict[str, Any]) -> int:
         # Reserve 1 byte for trailing newline when printed to stdout
         return len(json.dumps(obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8")) + 1
@@ -6255,7 +7308,7 @@ def build_compact_summary(
     if _byte_len(summary) > cap:
         summary["crew_pulse_envelope"] = str(summary.get("crew_pulse_envelope") or "")[:240]
     if _byte_len(summary) > cap:
-        for drop_key in ("social_copy_out", "csv_out", "journal_out", "crew_pulse_envelope", "out"):
+        for drop_key in ("social_copy_out", "csv_out", "journal_out", "crew_pulse_envelope", "out", "bus_factor", "vibes"):
             summary.pop(drop_key, None)
             if _byte_len(summary) <= cap:
                 break
@@ -6356,6 +7409,29 @@ def render_personal_journal_markdown(story: dict[str, Any]) -> str:
         f"- **Statically Typed Stack Share:** {craft['typed_share_pct']:.1f}%",
         f"- **Takeaway:** {craft['summary']}",
         "",
+    ])
+
+    v_sum = pr.get("vibes_summary")
+    if isinstance(v_sum, dict) and v_sum.get("status") == "correlated":
+        lines.extend([
+            "## AI vs. Human Craft & Rework (VIBES)",
+            "",
+            f"- **VIBES-Attested Commits:** {v_sum['vibes_attested_commits']} ({v_sum['vibes_attested_commit_pct']:.1f}%) vs. {v_sum['human_only_commits']} human-only commits ({fmt_int(v_sum['vibes_attested_unique_lines'])} attested unique lines).",
+        ])
+        if v_sum.get("rework_14d_vibes_pct") is not None or v_sum.get("rework_14d_human_pct") is not None:
+            v14 = f"{v_sum['rework_14d_vibes_pct']:.1f}%" if v_sum.get("rework_14d_vibes_pct") is not None else "N/A"
+            h14 = f"{v_sum['rework_14d_human_pct']:.1f}%" if v_sum.get("rework_14d_human_pct") is not None else "N/A"
+            d14 = f" ({v_sum['rework_14d_delta_pp']:+.1f} pp)" if v_sum.get("rework_14d_delta_pp") is not None else ""
+            lines.append(f"- **14-Day Rework / Churn:** VIBES-attested {v14} vs. human baseline {h14}{d14}.")
+        if v_sum.get("vibes_test_co_commit_pct") is not None or v_sum.get("human_test_co_commit_pct") is not None:
+            vt = f"{v_sum['vibes_test_co_commit_pct']:.1f}%" if v_sum.get("vibes_test_co_commit_pct") is not None else "N/A"
+            ht = f"{v_sum['human_test_co_commit_pct']:.1f}%" if v_sum.get("human_test_co_commit_pct") is not None else "N/A"
+            lines.append(f"- **Test Co-Commit Rate:** VIBES-attested {vt} vs. human baseline {ht}.")
+        if v_sum.get("primary_tool") or v_sum.get("primary_model"):
+            lines.append(f"- **Primary Tool / Model:** `{v_sum.get('primary_tool') or 'unknown'}` · `{v_sum.get('primary_model') or 'unknown'}`.")
+        lines.append("")
+
+    lines.extend([
         "## Top 5 Things to Tidy Next",
         "",
     ])
@@ -7584,9 +8660,234 @@ def run_self_test() -> None:
             sym_refused = True
         assert sym_refused, "Expected read_json_safe symlink refusal!"
 
+    # --- Phase 2: VIBES correlation + Bus-Factor / Churn x Complexity Hotspots wiring & privacy propagation ---
+    # (a) When VIBES is absent, status is 'not_present', quality_radar signals stay strictly at 6, and solo bus_factor is 'solo_mode_na'
+    no_vibes_story = compute_metrics_story(synth_telemetry, synth_manifest, style="social")
+    assert no_vibes_story["vibes_correlation"]["status"] == "not_present"
+    assert len(no_vibes_story["quality_radar"]["signals"]) == 6
+    assert no_vibes_story["bus_factor_and_hotspots"]["status"] == "solo_mode_na"
+    assert no_vibes_story["bus_factor_and_hotspots"]["bus_factor"]["silo_subsystems_count"] == 0
+
+    # (b) Correlated VIBES + team bus-factor silos + burning file hotspot -> corporate Risk Register, personal retro, quality_radar advisory notes, and fail-closed strict/social redaction
+    synth_vibes_raw = {
+        "schema_version": "1.0.0",
+        "status": "correlated",
+        "privacy_mode": "local",
+        "public_share_safe": False,
+        "portfolio": {
+            "repos_scanned": 2,
+            "repos_with_vibes": 1,
+            "repos_correlated": 1,
+            "provenance_counts": {
+                "sessions": 4,
+                "edges": 3,
+                "delegations": 1,
+                "manifest_entries": {"environment": 1, "prompt": 2},
+                "assurance_levels": {"high": 6},
+                "actions": {"create": 4, "modify": 2},
+                "provenance_refs": {"with_prompt_ref": 4, "with_reasoning_ref": 2, "with_command_ref": 1, "with_decision_ref": 0},
+            },
+            "ai_vs_human_split": {
+                "total_commits": 20,
+                "vibes_attested_commits": 12,
+                "vibes_attested_commit_pct": 60.0,
+                "trailer_co_authored_commits": 8,
+                "trailer_co_authored_commit_pct": 40.0,
+                "trailer_only_commits": 2,
+                "vibes_and_trailer_overlap_commits": 6,
+                "human_only_commits": 6,
+                "human_only_commit_pct": 30.0,
+                "vibes_annotation_events": 18,
+                "vibes_matched_line_annotations": 18,
+                "vibes_unmatched_line_annotations": 0,
+                "vibes_attested_line_spans": 240,
+                "vibes_attested_unique_lines": 210,
+                "vibes_attested_loc_pct": 62.5,
+            },
+            "rework_churn": {
+                "7d": {
+                    "vibes_attested": {"units_total": 10, "units_reworked": 2, "rework_rate_pct": 20.0},
+                    "human_only": {"units_total": 8, "units_reworked": 1, "rework_rate_pct": 12.5},
+                    "delta_rework_pct": 7.5,
+                    "rework_ratio": 1.6,
+                },
+                "14d": {
+                    "vibes_attested": {"units_total": 10, "units_reworked": 4, "rework_rate_pct": 40.0},
+                    "human_only": {"units_total": 8, "units_reworked": 1, "rework_rate_pct": 12.5},
+                    "delta_rework_pct": 27.5,
+                    "rework_ratio": 3.2,
+                },
+                "30d": {
+                    "vibes_attested": {"units_total": 10, "units_reworked": 5, "rework_rate_pct": 50.0},
+                    "human_only": {"units_total": 8, "units_reworked": 2, "rework_rate_pct": 25.0},
+                    "delta_rework_pct": 25.0,
+                    "rework_ratio": 2.0,
+                },
+            },
+            "velocity_and_craft": {
+                "vibes_attested": {"commits": 12, "active_days": 4, "commits_per_active_day": 3.0, "median_diff_loc": 85.0, "test_co_commit_pct": 75.0},
+                "human_only": {"commits": 6, "active_days": 3, "commits_per_active_day": 2.0, "median_diff_loc": 60.0, "test_co_commit_pct": 50.0},
+                "vibes_vs_human": {"commits_per_active_day_ratio": 1.5, "median_diff_loc_delta": 25.0, "test_co_commit_pct_delta": 25.0},
+            },
+            "model_tool_breakdown": [
+                {"tool_name": "Antigravity CLI", "model_name": "gemini-4-neon", "sessions": 4, "attested_commits": 12, "attested_unique_lines": 210},
+            ],
+        },
+        "repos": [
+            {
+                "display_name": "SecretCorpCore",
+                "visibility": "private",
+                "vibes_present": True,
+                "status": "correlated",
+                "ai_vs_human_split": {"total_commits": 20, "vibes_attested_commits": 12, "human_only_commits": 6},
+                "rework_churn": {},
+            }
+        ],
+        "prompt_text": "SECRET_PROMPT_SHOULD_BE_DROPPED",
+        "verification": {"vibes_sha256": "a" * 64},
+    }
+    synth_bf_team = {
+        "schema_version": "1.0.0",
+        "status": "analyzed",
+        "author_mode": "team",
+        "privacy_mode": "local",
+        "public_share_safe": False,
+        "portfolio": {"repos_scanned": 1, "commits_analyzed": 20, "source": "git_history_and_live_head"},
+        "bus_factor": {
+            "status": "analyzed",
+            "author_mode": "team",
+            "unique_contributors_count": 3,
+            "active_subsystems_count": 2,
+            "eligible_subsystems_count": 2,
+            "silo_subsystems_count": 1,
+            "knowledge_silo_pct": 50.0,
+            "eligible_silo_pct": 50.0,
+            "min_bus_factor": 1,
+            "median_bus_factor": 1.5,
+            "subsystems": [
+                {
+                    "repo_display": "SecretCorpCore",
+                    "subsystem": "src/payments",
+                    "subsystem_bucket": "Subsystem #01",
+                    "commits": 12,
+                    "contributors_count": 1,
+                    "bus_factor": 1,
+                    "top_contributor_share_pct": 100.0,
+                    "primary_owner": "Alice SecretOwner",
+                    "is_eligible": True,
+                    "is_silo": True,
+                    "risk_level": "HIGH",
+                },
+                {
+                    "repo_display": "SecretCorpCore",
+                    "subsystem": "src/api",
+                    "subsystem_bucket": "Subsystem #02",
+                    "commits": 8,
+                    "contributors_count": 2,
+                    "bus_factor": 2,
+                    "top_contributor_share_pct": 50.0,
+                    "primary_owner": "Bob Peer",
+                    "is_eligible": True,
+                    "is_silo": False,
+                    "risk_level": "WATCH",
+                },
+            ],
+            "silo_subsystems": [],
+        },
+        "hotspots": {
+            "status": "analyzed",
+            "complexity_source": "live_head_snapshot",
+            "files_evaluated": 4,
+            "burning_files_count": 1,
+            "oversized_churning_count": 1,
+            "deeply_nested_churning_count": 1,
+            "top_k": 10,
+            "top_files": [
+                {
+                    "rank": 1,
+                    "repo_display": "SecretCorpCore",
+                    "file": "src/payments/billing_monolith.py",
+                    "file_bucket": "Hotspot #01",
+                    "subsystem": "src/payments",
+                    "subsystem_bucket": "Subsystem #01",
+                    "language": "Python",
+                    "touch_commits": 11,
+                    "lines_added": 950,
+                    "lines_deleted": 210,
+                    "line_churn": 1160,
+                    "contributors_count": 1,
+                    "prod_lines": 1050,
+                    "deep_nested_lines": 260,
+                    "deep_nesting_rate_pct": 24.76,
+                    "hotspot_score": 82.5,
+                    "is_oversized": True,
+                    "is_deeply_nested": True,
+                    "is_burning": True,
+                    "severity": "HIGH",
+                }
+            ],
+        },
+        "repos": [{"display_name": "SecretCorpCore", "visibility": "private_or_unverified", "commits_analyzed": 20, "burning_files_in_top_k": 1, "top_hotspot_score": 82.5}],
+        "verification": {"bus_factor_sha256": "b" * 64},
+    }
+
+    # Corporate internal mode preserves actionable team silos & burning files in Risk Register + VIBES rework signal
+    corp_p2_tel = json.loads(json.dumps(synth_telemetry))
+    corp_p2_tel["privacy_policy"] = {"mode": "internal", "privacy_mode": "internal", "public_share_safe": False}
+    corp_p2_tel.setdefault("meta", {})["privacy_mode"] = "internal"
+    corp_p2_tel["meta"]["public_share_safe"] = False
+    corp_p2_tel["layers"]["solo_and_agent_deduped"]["author_mode"] = "team"
+    corp_p2_story = compute_metrics_story(
+        corp_p2_tel,
+        synth_manifest,
+        style="corporate",
+        vibes=synth_vibes_raw,
+        bus_factor=synth_bf_team,
+        vibes_rework_threshold_pp=10.0,
+    )
+    assert corp_p2_story["vibes_correlation"]["status"] == "correlated"
+    assert corp_p2_story["quality_radar"]["signals"]["vibes_rework_delta"]["status"] == "watch"
+    assert corp_p2_story["quality_radar"]["signals"]["vibes_rework_delta"]["delta_rework_pct"] == 27.5
+    assert any(n["id"] == "bus_factor_knowledge_silos" for n in corp_p2_story["quality_radar"]["advisory_notes"])
+    assert any(n["id"] == "churn_complexity_hotspots" for n in corp_p2_story["quality_radar"]["advisory_notes"])
+    assert any(n["id"] == "vibes_rework_delta" for n in corp_p2_story["quality_radar"]["advisory_notes"])
+    corp_reg_cats = {r["category"] for r in corp_p2_story["corporate_kpi"]["risk_and_debt_register"]}
+    assert "Knowledge Silo / Bus Factor" in corp_reg_cats
+    assert "Churn x Complexity Hotspot" in corp_reg_cats
+    assert "AI-Assisted Rework / Churn" in corp_reg_cats
+    assert "SECRET_PROMPT_SHOULD_BE_DROPPED" not in json.dumps(corp_p2_story)
+
+    # Personal mode surfaces VIBES craft summary & journal section
+    pers_p2_story = compute_metrics_story(
+        corp_p2_tel,
+        synth_manifest,
+        style="personal",
+        vibes=synth_vibes_raw,
+        bus_factor=synth_bf_team,
+    )
+    assert pers_p2_story["personal_retro"]["vibes_summary"]["rework_14d_delta_pp"] == 27.5
+    pers_journal = render_personal_journal_markdown(pers_p2_story)
+    assert "AI vs. Human Craft & Rework (VIBES)" in pers_journal
+
+    # Social / strict mode enforces fail-closed redaction of private repo, author names, and file/subsystem paths!
+    social_p2_story = compute_metrics_story(
+        synth_telemetry,
+        synth_manifest,
+        style="social",
+        vibes=synth_vibes_raw,
+        bus_factor=synth_bf_team,
+    )
+    social_p2_dump = json.dumps(social_p2_story, ensure_ascii=False)
+    for forbidden in ("SecretCorpCore", "Alice SecretOwner", "Bob Peer", "src/payments", "billing_monolith.py", "SECRET_PROMPT_SHOULD_BE_DROPPED"):
+        assert forbidden not in social_p2_dump, f"Strict/social privacy leak in Phase 2 story: {forbidden}"
+    p2_compact = build_compact_summary(social_p2_story, out_path="metrics_story.json")
+    assert len((json.dumps(p2_compact, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")) <= MAX_SUMMARY_JSON_BYTES
+    assert p2_compact["vibes"]["status"] == "correlated"
+    assert p2_compact["bus_factor"]["silo_subsystems_count"] == 1
+
     print(
         "compute_metrics.py --self-test PASS (schema 3.0.0: social/corporate/personal styles + QoQ period_comparison + "
-        "bootstrap 95% CI & Cliff's Delta + optional DORA ingestion/privacy/CSV + <=8 KiB summary-json + "
+        "bootstrap 95% CI & Cliff's Delta + optional DORA/VIBES/Bus-Factor ingestion/privacy/CSV + <=8 KiB summary-json + "
         "corporate_kpi register + RFC-4180 CSV + personal_retro sustainability/journal + maestro branding + "
         "single-repo baseline_only backward-compat + zero-division & symlink guards + privacy check + SHA-256 verified)"
     )
@@ -7598,6 +8899,9 @@ def main() -> int:
     parser.add_argument("--manifest", type=pathlib.Path, help="Path to repo_manifest.json")
     parser.add_argument("--out", type=pathlib.Path, help="Output path for metrics_story.json")
     parser.add_argument("--dora", type=pathlib.Path, default=None, help="Optional path to dora_ingest.py JSON artifact (bounded read, symlink-refused)")
+    parser.add_argument("--vibes", type=pathlib.Path, default=None, help="Optional path to vibes_correlate.py JSON artifact (bounded read, symlink-refused; overrides embedded telemetry vibes_provenance)")
+    parser.add_argument("--bus-factor", type=pathlib.Path, default=None, help="Optional path to bus_factor.py JSON artifact (bounded read, symlink-refused; overrides embedded telemetry bus_factor_and_hotspots)")
+    parser.add_argument("--vibes-rework-threshold", type=float, default=DEFAULT_VIBES_REWORK_THRESHOLD_PP, help="Advisory threshold in percentage points when VIBES-attested 14d rework exceeds human baseline (default: 10.0)")
     parser.add_argument("--summary-json", action="store_true", help="Emit compact <= 8192 byte structured JSON summary to stdout while writing full metrics_story.json to --out")
     parser.add_argument("--style", choices=OUTPUT_STYLES, default="social", help="Output style payload: social | corporate | personal (default: social)")
     parser.add_argument("--audience", choices=("executive", "technical"), default=None, help="Primary framing audience (default: technical for corporate, executive for social/personal)")
@@ -7616,16 +8920,23 @@ def main() -> int:
 
     if not args.telemetry or not args.manifest or not args.out:
         parser.error("--telemetry, --manifest, and --out are required unless --self-test is specified")
+    if args.vibes_rework_threshold < 0.0 or args.vibes_rework_threshold > 100.0:
+        parser.error("--vibes-rework-threshold must be between 0.0 and 100.0")
 
     telemetry = read_json_safe(args.telemetry, max_bytes=MAX_TELEMETRY_JSON_BYTES)
     manifest = read_json_safe(args.manifest, max_bytes=MAX_MANIFEST_JSON_BYTES)
     dora_data = read_json_safe(args.dora, max_bytes=MAX_DORA_JSON_BYTES) if args.dora is not None else None
+    vibes_data = read_json_safe(args.vibes, max_bytes=MAX_VIBES_JSON_BYTES) if args.vibes is not None else None
+    bus_factor_data = read_json_safe(args.bus_factor, max_bytes=MAX_BUS_FACTOR_JSON_BYTES) if args.bus_factor is not None else None
     story = compute_metrics_story(
         telemetry,
         manifest,
         audience=args.audience,
         style=args.style,
         dora=dora_data,
+        vibes=vibes_data,
+        bus_factor=bus_factor_data,
+        vibes_rework_threshold_pp=args.vibes_rework_threshold,
     )
 
     write_text_atomic(args.out, json.dumps(story, indent=2, ensure_ascii=False) + "\n")
@@ -7699,6 +9010,10 @@ def main() -> int:
     }
     if "dora_metrics" in story:
         summary["dora_status"] = story["dora_metrics"]["status"]
+    if "vibes_correlation" in story:
+        summary["vibes_status"] = story["vibes_correlation"]["status"]
+    if "bus_factor_and_hotspots" in story:
+        summary["bus_factor_status"] = story["bus_factor_and_hotspots"]["status"]
     if args.social_copy_out:
         summary["social_copy_out"] = str(args.social_copy_out)
     if args.csv_out:

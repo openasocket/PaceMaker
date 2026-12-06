@@ -18,7 +18,9 @@ Usage:
     [--year YYYY] [--quarter YYYY-Q1..Q4] \
     [--since YYYY-MM-DD] [--until YYYY-MM-DD] \
     [--baseline-since YYYY-MM-DD] [--baseline-until YYYY-MM-DD] \
-    [--cutoff 2026-12-31T23:59:59Z] [--verify]
+    [--cutoff 2026-12-31T23:59:59Z] [--no-vibes] \
+    [--backend auto|duckdb|json] [--duckdb-out <path>] \
+    [--summary-json] [--verify]
   python3 engine/analyze_velocity.py --self-test
 """
 
@@ -40,6 +42,14 @@ import tempfile
 import threading
 from typing import Any
 
+_ENGINE_DIR = pathlib.Path(__file__).resolve().parent
+if str(_ENGINE_DIR) not in sys.path:
+    sys.path.insert(0, str(_ENGINE_DIR))
+
+import bus_factor as bus_factor_mod  # noqa: E402
+import duckdb_store as duckdb_mod  # noqa: E402
+import vibes_correlate as vibes_mod  # noqa: E402
+
 SCHEMA_VERSION = "3.0.0"
 MAX_SCAN_DEPTH = 4
 GIT_TIMEOUT_SECONDS = 180
@@ -47,6 +57,8 @@ MAX_WORKERS = min(8, max(2, (os.cpu_count() or 4)))
 WINDOW_PRESETS = ("all-time", "annual", "quarterly", "monthly", "sprint", "custom")
 PRIVACY_MODES = ("auto", "strict", "internal", "local")
 PRIVACY_CLI_CHOICES = ("auto", "strict", "internal", "local", "open")
+ANALYTICS_BACKENDS = ("auto", "duckdb", "json")
+MAX_SUMMARY_JSON_BYTES = 8192
 OVERSIZED_FILE_LINE_THRESHOLD = 800
 OVERSIZED_FILES_TOP_N = 10
 MAX_LIVE_BLOB_READ_BYTES = 10_000_000
@@ -281,6 +293,7 @@ AGENT_AUTHOR_HINT_RE = re.compile(
 )
 EXTERNAL_BOT_RE = re.compile(r"(?:dependabot|renovate|github-actions|snyk-bot|codecov|greenkeeper)", re.I)
 REVERT_RE = re.compile(r"^\s*revert\b", re.I)
+REVERT_COMMIT_REF_RE = re.compile(r"reverts\s+commit\s+([0-9a-f]{7,40})\b", re.I)
 TEST_PATH_RE = re.compile(
     r"(?:^|/)(?:tests?|__tests__|spec|specs)/|(?:_test\.|\.test\.|\.spec\.|test_[^/]+\.(?:py|js|ts|rs|go|rb)$)",
     re.I,
@@ -1145,6 +1158,7 @@ def snapshot_live_head(repo_path: pathlib.Path) -> dict[str, Any]:
             "md_files": 0,
             "prod_source_files": 0,
             "oversized_candidates": [],
+            "live_prod_files": {},
             "has_maestro_files": False,
         }
 
@@ -1158,6 +1172,7 @@ def snapshot_live_head(repo_path: pathlib.Path) -> dict[str, Any]:
     prod_source_files = 0
     has_maestro_files = False
     oversized_candidates: list[dict[str, Any]] = []
+    live_prod_files: dict[str, dict[str, Any]] = {}
     by_lang: dict[str, dict[str, int]] = {}
     cx = dict(empty_cx)
 
@@ -1267,10 +1282,27 @@ def snapshot_live_head(repo_path: pathlib.Path) -> dict[str, Any]:
                                 cx["shell_false_guards"] += fcx["shell_false_guards"]
                                 cx["shell_true_calls"] += fcx["shell_true_calls"]
                                 cx["unsafe_or_unwrap_hits"] += fcx["unsafe_or_unwrap_hits"]
-                                if fcx["prod_lines"] > OVERSIZED_FILE_LINE_THRESHOLD:
+                                prod_lines_n = int(fcx["prod_lines"])
+                                fns_n = int(fcx["functions"])
+                                deep_n = int(fcx["deep_nested_lines"])
+                                dec_n = int(fcx["decisions"])
+                                live_prod_files[info["path"]] = {
+                                    "language": lang,
+                                    "subsystem": extract_subsystem(info["path"]),
+                                    "prod_lines": prod_lines_n,
+                                    "decisions": dec_n,
+                                    "functions": fns_n,
+                                    "deep_nested_lines": deep_n,
+                                    "deep_nesting_rate_pct": round(100.0 * deep_n / max(1, prod_lines_n), 2) if prod_lines_n > 0 else 0.0,
+                                    "decision_density_per_kloc": round(1000.0 * dec_n / max(1, prod_lines_n), 2) if prod_lines_n > 0 else 0.0,
+                                    "avg_lines_per_function": round(prod_lines_n / max(1, fns_n), 2) if fns_n > 0 else float(prod_lines_n),
+                                    "shell_true_calls": int(fcx["shell_true_calls"]),
+                                    "unsafe_or_unwrap_hits": int(fcx["unsafe_or_unwrap_hits"]),
+                                }
+                                if prod_lines_n > OVERSIZED_FILE_LINE_THRESHOLD:
                                     oversized_candidates.append({
                                         "file": rel,
-                                        "prod_lines": int(fcx["prod_lines"]),
+                                        "prod_lines": prod_lines_n,
                                         "language": lang,
                                     })
         except OSError:
@@ -1304,6 +1336,7 @@ def snapshot_live_head(repo_path: pathlib.Path) -> dict[str, Any]:
         "md_files": md_files,
         "prod_source_files": prod_source_files,
         "oversized_candidates": oversized_candidates,
+        "live_prod_files": live_prod_files,
         "has_maestro_files": has_maestro_files,
     }
 
@@ -1376,6 +1409,7 @@ def parse_repo_commits(
 
         co_authors = [m.group(1).strip() for m in CO_AUTHOR_RE.finditer(body)]
         has_ai_co_author = any(AI_TRAILER_HINT_RE.search(ca) for ca in co_authors)
+        reverted_shas = [m.group(1).lower() for m in REVERT_COMMIT_REF_RE.finditer(body)]
 
         prog_ins = 0
         prog_del = 0
@@ -1392,6 +1426,8 @@ def parse_repo_commits(
         prod_source_files_touched = 0
         touched_dirs: set[str] = set()
         touched_paths: list[str] = []
+        touched_files: list[dict[str, Any]] = []
+        prod_file_deltas: dict[str, dict[str, int]] = {}
         code_subsystems: set[str] = set()
         all_subsystems: set[str] = set()
         lang_ins: dict[str, int] = collections.defaultdict(int)
@@ -1412,6 +1448,14 @@ def parse_repo_commits(
             all_subsystems.add(sub)
             if raw_ins == "-" or raw_del == "-":
                 # binary file
+                touched_files.append({
+                    "path": norm_path,
+                    "ins": 0,
+                    "del": 0,
+                    "is_programming": False,
+                    "is_test": bool(TEST_PATH_RE.search(norm_path)),
+                    "is_excluded": True,
+                })
                 continue
             try:
                 ins_n = int(raw_ins)
@@ -1440,6 +1484,18 @@ def parse_repo_commits(
                     lang_ins[finfo["language"]] += ins_n
                     if not finfo["is_test"]:
                         prod_source_files_touched += 1
+                        if not finfo["is_doc"]:
+                            pfd = prod_file_deltas.setdefault(finfo["path"], {"ins": 0, "del": 0})
+                            pfd["ins"] += ins_n
+                            pfd["del"] += del_n
+            touched_files.append({
+                "path": finfo["path"],
+                "ins": ins_n,
+                "del": del_n,
+                "is_programming": finfo["is_programming"],
+                "is_test": finfo["is_test"],
+                "is_excluded": finfo["is_excluded"],
+            })
 
         orch_markers = detect_orchestration_markers(subject, body, touched_paths)
         commit_subsystems = sorted(code_subsystems or all_subsystems)
@@ -1456,6 +1512,7 @@ def parse_repo_commits(
             "hour": hour_int,
             "weekday": weekday_int,
             "is_revert": bool(REVERT_RE.search(subject)),
+            "reverted_shas": reverted_shas,
             "has_ai_co_author": has_ai_co_author,
             "orchestration_markers": orch_markers,
             "prog_ins": prog_ins,
@@ -1475,6 +1532,8 @@ def parse_repo_commits(
             "subsystems": commit_subsystems,
             "is_vertical_slice": (prod_source_files_touched > 0 and test_files_touched > 0),
             "lang_ins": dict(lang_ins),
+            "touched_files": touched_files,
+            "prod_file_deltas": prod_file_deltas,
         })
 
     live = snapshot_live_head(repo_path) if not meta["is_worktree"] else None
@@ -1567,7 +1626,7 @@ def assign_public_display_names(
 
 
 SCHEMA_AND_TOOL_VOCAB = frozenset({
-    "crew", "maestro", "cursor", "claude", "codex", "copilot", "aider", "antigravity",
+    "crew", "maestro", "pacemaker", "cursor", "claude", "codex", "copilot", "aider", "antigravity",
     "gemini", "grok", "opencode", "vibes", "data", "core", "docs", "test", "tests",
     "code", "repo", "repos", "app", "apps", "api", "cli", "web", "tool", "tools",
     "agent", "agents", "work", "time", "line", "lines", "file", "files", "meta",
@@ -1637,13 +1696,36 @@ def assert_zero_privacy_leaks(
     for ev in telemetry.get("commit_events", []) or []:
         if isinstance(ev, dict) and ev.get("repo"):
             repo_fields.append(str(ev["repo"]))
+    vp = telemetry.get("vibes_provenance")
+    if isinstance(vp, dict):
+        for vr in vp.get("repos", []) or []:
+            if isinstance(vr, dict) and vr.get("display_name"):
+                repo_fields.append(str(vr["display_name"]))
+    bfh = telemetry.get("bus_factor_and_hotspots")
+    if isinstance(bfh, dict):
+        for br in bfh.get("repos", []) or []:
+            if isinstance(br, dict) and br.get("display_name"):
+                repo_fields.append(str(br["display_name"]))
+        bf_inner = bfh.get("bus_factor") or {}
+        for row in (bf_inner.get("subsystems") or []) + (bf_inner.get("silo_subsystems") or []):
+            if isinstance(row, dict) and row.get("repo_display"):
+                repo_fields.append(str(row["repo_display"]))
+        hs_inner = bfh.get("hotspots") or {}
+        for item in hs_inner.get("top_files") or []:
+            if isinstance(item, dict) and item.get("repo_display"):
+                repo_fields.append(str(item["repo_display"]))
     for val in repo_fields:
         vl = val.strip().lower()
         if vl in private_lower:
             leaks.append(f"private_repo_field:{private_lower[vl]}")
 
-    # 2. Full string-value scan for distinctive private repo names (excludes JSON schema keys & fixed tool/domain vocab)
-    all_str_blob = "\n".join(_iter_string_values(telemetry))
+    # 2. Full string-value scan for distinctive private repo names & secrets (excludes JSON schema keys & fixed tool/domain vocab)
+    all_str_values = _iter_string_values(telemetry)
+    for sval in all_str_values:
+        for label, pat in vibes_mod.SECRET_PATTERNS:
+            if pat.search(sval):
+                leaks.append(f"secret_pattern:{label}")
+    all_str_blob = "\n".join(all_str_values)
     for pname in private_real_names:
         if not pname or pname.lower() in SCHEMA_AND_TOOL_VOCAB or len(pname) < 4:
             continue
@@ -1768,11 +1850,20 @@ def analyze_workspace(
     until: str | None = None,
     baseline_since: str | None = None,
     baseline_until: str | None = None,
+    include_vibes: bool = True,
+    backend: str = "auto",
+    duckdb_out: pathlib.Path | str | None = None,
 ) -> dict[str, Any]:
     if out_dir is None:
         raise ValueError("out_dir is required")
     privacy_mode = normalize_privacy_mode(privacy_mode)
     public_share_safe = privacy_mode in ("auto", "strict")
+    norm_backend = (backend or "auto").strip().lower()
+    if norm_backend not in ANALYTICS_BACKENDS:
+        raise ValueError(f"Invalid --backend {backend!r}; expected one of {ANALYTICS_BACKENDS}")
+    validated_duckdb_out: str | None = None
+    if duckdb_out is not None:
+        validated_duckdb_out = duckdb_mod.assert_safe_db_path(duckdb_out)
 
     win_cfg = resolve_window_config(
         window_preset=window,
@@ -2082,6 +2173,8 @@ def analyze_workspace(
     monthly_map: dict[str, dict[str, Any]] = {}
     repo_summary_map: dict[str, dict[str, Any]] = {}
     commit_events: list[dict[str, Any]] = []
+    l3_commits_by_ckey: dict[str, list[dict[str, Any]]] = collections.defaultdict(list)
+    l3_bf_commits: list[dict[str, Any]] = []
 
     for sha in sorted(deduped_commits.keys()):
         c, meta = deduped_commits[sha]
@@ -2099,6 +2192,17 @@ def analyze_workspace(
             continue
 
         disp = display_names[meta["canonical_key"]]
+        ckey = meta["canonical_key"]
+        l3_commits_by_ckey[ckey].append(c)
+        l3_bf_commits.append({
+            "sha": c["sha"],
+            "date": c["date"],
+            "author_name": c["author_name"],
+            "author_email": c["author_email"],
+            "canonical_key": ckey,
+            "subsystems": c.get("subsystems") or ["(root)"],
+            "prod_file_deltas": c.get("prod_file_deltas") or {},
+        })
         l3_commits += 1
         author_key = (c["author_email"] or c["author_name"] or "unknown").lower()
         l3_unique_authors.add(author_key)
@@ -2412,6 +2516,198 @@ def analyze_workspace(
         for lang, info in sorted(live_by_lang.items(), key=lambda kv: (-kv[1]["code_lines"], kv[0]))
     ]
 
+    # Automatic read-only .ai-audit/ VIBES provenance correlation (never reads .ai-audit/blobs/; --no-vibes opts out)
+    supplied_roots_strs = [str(rr) for rr in resolved_roots] + [os.path.realpath(rr) for rr in resolved_roots]
+    if include_vibes:
+        vibes_since_dt = vibes_mod.parse_window_bound(win_cfg["since"], end_of_day=False) if win_cfg.get("since") else None
+        vibes_until_dt = vibes_mod.parse_window_bound(win_cfg["until"], end_of_day=True) if win_cfg.get("until") else None
+        vibes_repo_results: list[dict[str, Any]] = []
+        for ckey in sorted(
+            canonical_repos.keys(),
+            key=lambda k: (canonical_repos[k]["meta"]["root_index"], canonical_repos[k]["meta"]["canonical_repo"], k),
+        ):
+            r = canonical_repos[ckey]
+            rmeta = r["meta"]
+            rpath = pathlib.Path(rmeta["abs_path"])
+            vibes_data = vibes_mod.parse_vibes_audit_dir(
+                rpath,
+                since_dt=vibes_since_dt,
+                until_dt=vibes_until_dt,
+            )
+            v_vis = (
+                "public"
+                if rmeta["visibility"] in ("public_verified", "public_local_evidence", "upstream_oss")
+                else "private"
+            )
+            vibes_repo_results.append(
+                vibes_mod.correlate_repo_vibes(
+                    l3_commits_by_ckey.get(ckey, []),
+                    vibes_data,
+                    display_name=display_names[ckey],
+                    visibility=v_vis,
+                )
+            )
+        vibes_provenance: dict[str, Any] = vibes_mod.aggregate_repo_correlations(
+            vibes_repo_results,
+            privacy_mode=privacy_mode,
+            window_meta={"since": win_cfg.get("since"), "until": win_cfg.get("until")},
+            telemetry_ref={
+                "layer_3_total_commits": l3_commits,
+                "layer_3_ai_co_authored_commits": l3_ai_co_authored,
+                "layer_3_prog_ins": l3_prog_ins,
+            },
+            private_real_names=set(private_real_names),
+            supplied_roots=supplied_roots_strs,
+        )
+        trust_reuse["vibes_repos_detected"] = int(
+            (vibes_provenance.get("portfolio") or {}).get("repos_with_vibes", 0)
+        )
+    else:
+        vibes_provenance = {
+            "schema_version": vibes_mod.SCHEMA_VERSION,
+            "engine": vibes_mod.ENGINE_NAME,
+            "status": "disabled",
+            "reason": "Disabled via --no-vibes",
+            "privacy_mode": privacy_mode,
+            "public_share_safe": public_share_safe,
+            "window": {"since": win_cfg.get("since"), "until": win_cfg.get("until")},
+            "privacy_guarantees": {
+                "blobs_directory_blocked": True,
+                "sensitive_raw_fields_stripped": True,
+                "file_paths_omitted": True,
+                "commit_hashes_omitted": True,
+            },
+            "portfolio": {
+                "repos_scanned": len(canonical_repos),
+                "repos_with_vibes": 0,
+                "repos_correlated": 0,
+                "ai_vs_human_split": {
+                    "total_commits": l3_commits,
+                    "vibes_attested_commits": 0,
+                    "vibes_attested_commit_pct": 0.0,
+                    "trailer_co_authored_commits": l3_ai_co_authored,
+                    "trailer_co_authored_commit_pct": round(100.0 * l3_ai_co_authored / l3_commits, 2) if l3_commits else 0.0,
+                    "trailer_only_commits": l3_ai_co_authored,
+                    "vibes_and_trailer_overlap_commits": 0,
+                    "human_only_commits": max(0, l3_commits - l3_ai_co_authored),
+                    "human_only_commit_pct": round(100.0 * max(0, l3_commits - l3_ai_co_authored) / l3_commits, 2) if l3_commits else 0.0,
+                    "vibes_attested_line_spans": 0,
+                    "vibes_attested_unique_lines": 0,
+                },
+                "rework_churn": {},
+                "velocity_and_craft": {},
+                "model_tool_breakdown": [],
+            },
+            "repos": [],
+            "warnings": [],
+        }
+        trust_reuse["vibes_repos_detected"] = 0
+
+    # Deterministic Bus-Factor & Churn x Complexity Hotspots via engine/bus_factor.py (zero extra git calls)
+    bf_repo_is_private = {
+        ckey: (privacy_mode == "strict") or (r["meta"]["visibility"] == "private_or_unverified")
+        for ckey, r in canonical_repos.items()
+    }
+    bf_live_head_by_repo = {
+        ckey: ((r.get("live") or {}).get("live_prod_files") or {})
+        for ckey, r in canonical_repos.items()
+    }
+    l3_bf_commits.sort(key=lambda c: (c["date"], c["canonical_key"], c["sha"]))
+    bf_block, bf_sub_bucket_map, bf_raw_subs, bf_raw_authors = bus_factor_mod.compute_subsystem_bus_factor(
+        l3_bf_commits,
+        team_mode=all_authors,
+        display_names=display_names,
+        repo_is_private=bf_repo_is_private,
+        privacy_mode=privacy_mode,
+    )
+    hs_block, bf_raw_files = bus_factor_mod.compute_churn_complexity_hotspots(
+        l3_bf_commits,
+        bf_live_head_by_repo,
+        display_names=display_names,
+        repo_is_private=bf_repo_is_private,
+        subsystem_bucket_map=bf_sub_bucket_map,
+        privacy_mode=privacy_mode,
+    )
+    bf_advisories = bus_factor_mod.build_risk_advisories(bf_block, hs_block)
+
+    bf_silos_by_repo: dict[str, int] = collections.defaultdict(int)
+    bf_subs_by_repo: dict[str, int] = collections.defaultdict(int)
+    for row in bf_block.get("subsystems") or []:
+        rdisp = row["repo_display"]
+        bf_subs_by_repo[rdisp] += 1
+        if row["is_silo"]:
+            bf_silos_by_repo[rdisp] += 1
+    bf_burning_by_repo: dict[str, int] = collections.defaultdict(int)
+    bf_top_score_by_repo: dict[str, float] = collections.defaultdict(float)
+    for item in hs_block.get("top_files") or []:
+        rdisp = item["repo_display"]
+        if item["is_burning"]:
+            bf_burning_by_repo[rdisp] += 1
+        if item["hotspot_score"] > bf_top_score_by_repo[rdisp]:
+            bf_top_score_by_repo[rdisp] = item["hotspot_score"]
+    bf_repo_rollups: list[dict[str, Any]] = []
+    for ckey in sorted(
+        canonical_repos.keys(),
+        key=lambda k: (-len(l3_commits_by_ckey.get(k, [])), display_names[k]),
+    ):
+        rdisp = display_names[ckey]
+        bf_repo_rollups.append({
+            "display_name": rdisp,
+            "visibility": canonical_repos[ckey]["meta"]["visibility"],
+            "commits_analyzed": len(l3_commits_by_ckey.get(ckey, [])),
+            "active_subsystems_count": bf_subs_by_repo.get(rdisp, 0) if all_authors else None,
+            "silo_subsystems_count": bf_silos_by_repo.get(rdisp, 0) if all_authors else None,
+            "burning_files_in_top_k": bf_burning_by_repo.get(rdisp, 0),
+            "top_hotspot_score": round(bf_top_score_by_repo.get(rdisp, 0.0), 2),
+        })
+
+    bus_factor_payload: dict[str, Any] = {
+        "schema_version": bus_factor_mod.SCHEMA_VERSION,
+        "engine": bus_factor_mod.ENGINE_NAME,
+        "status": "solo_mode_na" if not all_authors else bf_block["status"],
+        "author_mode": "team" if all_authors else "solo",
+        "privacy_mode": privacy_mode,
+        "public_share_safe": public_share_safe,
+        "window": {"since": win_cfg.get("since"), "until": win_cfg.get("until")},
+        "portfolio": {
+            "repos_scanned": len(canonical_repos),
+            "commits_analyzed": len(l3_bf_commits),
+            "source": "git_history_and_live_head",
+        },
+        "bus_factor": bf_block,
+        "hotspots": hs_block,
+        "advisories": bf_advisories,
+        "repos": bf_repo_rollups,
+        "warnings": [],
+    }
+    bf_public_subs: set[str] = set()
+    bf_public_files: set[str] = set()
+    if privacy_mode != "strict":
+        for c_item in l3_bf_commits:
+            if not bf_repo_is_private.get(c_item["canonical_key"], True):
+                for s_name in c_item.get("subsystems") or []:
+                    bf_public_subs.add(s_name)
+                for f_name in (c_item.get("prod_file_deltas") or {}).keys():
+                    bf_public_files.add(f_name)
+    bf_leaks = bus_factor_mod.assert_zero_privacy_leaks(
+        bus_factor_payload,
+        privacy_mode=privacy_mode,
+        private_real_names=set(private_real_names),
+        raw_author_tokens=bf_raw_authors,
+        raw_file_paths=bf_raw_files - bf_public_files,
+        raw_subsystem_names=bf_raw_subs - bf_public_subs,
+        supplied_roots=supplied_roots_strs,
+    )
+    if bf_leaks:
+        raise RuntimeError(f"Privacy-Closed Gate BLOCKED bus_factor telemetry due to leaks: {bf_leaks}")
+    bf_sha = bus_factor_mod.canonical_sha256(bus_factor_payload)
+    bus_factor_payload["verification"] = {
+        "bus_factor_sha256": bf_sha,
+        "privacy_leak_check": "PASS",
+        "leaks_found": 0,
+        "public_share_safe": public_share_safe,
+    }
+
     telemetry: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "snapshot_cutoff_utc": snapshot_cutoff,
@@ -2579,6 +2875,8 @@ def analyze_workspace(
         "daily_series": daily_series,
         "repos": repos_public,
         "commit_events": commit_events,
+        "vibes_provenance": vibes_provenance,
+        "bus_factor_and_hotspots": bus_factor_payload,
     }
 
     # Fail-closed privacy leak gate before writing anything!
@@ -2638,6 +2936,43 @@ def analyze_workspace(
         saved_m_sha = loaded_m.pop("verification")["manifest_sha256"]
         assert canonical_sha256(loaded_m) == saved_m_sha, "manifest_sha256 verification failed"
 
+    # Optional DuckDB analytics backend (defaulting to zero extra files unless --duckdb-out is requested)
+    if validated_duckdb_out is not None or norm_backend == "duckdb":
+        target_db = validated_duckdb_out if validated_duckdb_out is not None else ":memory:"
+        duck_res = duckdb_mod.materialize_and_summarize(
+            telemetry,
+            vibes_data=vibes_provenance,
+            backend=norm_backend,
+            db_path=target_db,
+            strict_backend=False,
+            privacy_mode=privacy_mode,
+            query_name="summary",
+            max_summary_bytes=MAX_SUMMARY_JSON_BYTES,
+        )
+        analytics_backend: dict[str, Any] = {
+            "requested_backend": norm_backend,
+            "backend_used": duck_res.get("backend_used", "json_fallback"),
+            "duckdb_version": duck_res.get("duckdb_version"),
+            "materialized": bool(
+                validated_duckdb_out is not None
+                and duck_res.get("backend_used") != "json_fallback"
+                and pathlib.Path(validated_duckdb_out).exists()
+            ),
+            "db_path": validated_duckdb_out,
+            "table_counts": duck_res.get("table_counts") or {},
+        }
+    else:
+        det = duckdb_mod.detect_duckdb_backend(norm_backend)
+        analytics_backend = {
+            "requested_backend": norm_backend,
+            "backend_used": "json_fallback",
+            "duckdb_available": det.get("backend_family") == "duckdb",
+            "duckdb_version": det.get("duckdb_version"),
+            "materialized": False,
+            "db_path": None,
+            "table_counts": {},
+        }
+
     return {
         "telemetry_path": str(telemetry_path),
         "manifest_path": str(manifest_path),
@@ -2647,7 +2982,97 @@ def analyze_workspace(
         "window_config": win_cfg,
         "comparison_summary": comparison_summary,
         "layers": telemetry["layers"],
+        "vibes_provenance": vibes_provenance,
+        "bus_factor_and_hotspots": bus_factor_payload,
+        "analytics_backend": analytics_backend,
     }
+
+
+def _safe_summary_path(raw_path: pathlib.Path | str | None, *, strip_home: bool) -> str | None:
+    if raw_path is None:
+        return None
+    s = str(raw_path)
+    if strip_home:
+        home_str = str(pathlib.Path.home())
+        if len(home_str) > 3 and home_str in s:
+            return pathlib.Path(s).name
+    return s
+
+
+def build_compact_summary(
+    result: dict[str, Any],
+    *,
+    max_bytes: int = MAX_SUMMARY_JSON_BYTES,
+) -> dict[str, Any]:
+    """Build a compact structured stdout JSON summary strictly <= 8192 UTF-8 bytes (incl. newline)."""
+    cap = max(512, min(MAX_SUMMARY_JSON_BYTES, int(max_bytes)))
+    meta = result.get("meta") or {}
+    priv_mode = str(meta.get("privacy_mode") or "auto")
+    strip_home = priv_mode in ("auto", "strict", "internal") or bool(meta.get("public_share_safe"))
+    l3 = (result.get("layers") or {}).get("solo_and_agent_deduped") or {}
+    live = ((result.get("layers") or {}).get("solo_ownership_split") or {}).get("owned_live_codebase_snapshot") or {}
+    vp = result.get("vibes_provenance") or {}
+    vp_port = vp.get("portfolio") or {}
+    vp_split = vp_port.get("ai_vs_human_split") or {}
+    vp_rw14 = (vp_port.get("rework_churn") or {}).get("14d") or {}
+    bfh = result.get("bus_factor_and_hotspots") or {}
+    bf = bfh.get("bus_factor") or {}
+    hs = bfh.get("hotspots") or {}
+    ab = result.get("analytics_backend") or {}
+
+    summary: dict[str, Any] = {
+        "status": "PASS",
+        "schema_version": SCHEMA_VERSION,
+        "telemetry_path": _safe_summary_path(result.get("telemetry_path"), strip_home=strip_home),
+        "manifest_path": _safe_summary_path(result.get("manifest_path"), strip_home=strip_home),
+        "telemetry_sha256": result.get("telemetry_sha256", ""),
+        "manifest_sha256": result.get("manifest_sha256", ""),
+        "window_config": result.get("window_config") or {},
+        "comparison_has_data": bool((result.get("comparison_summary") or {}).get("has_data", False)),
+        "public_share_safe": bool(meta.get("public_share_safe", False)),
+        "maestro_detected": bool(meta.get("maestro_detected", False)),
+        "primary_commits": int(l3.get("commits", 0)),
+        "active_repos": int(l3.get("active_repos_count", 0)),
+        "active_subsystems": int(l3.get("active_subsystems_count", 0)),
+        "strict_programming_live_loc": int(live.get("programming_code_lines", 0)),
+        "vibes": {
+            "status": vp.get("status", "not_present"),
+            "repos_with_vibes": int(vp_port.get("repos_with_vibes", 0)),
+            "repos_correlated": int(vp_port.get("repos_correlated", 0)),
+            "vibes_attested_commits": int(vp_split.get("vibes_attested_commits", 0)),
+            "human_only_commits": int(vp_split.get("human_only_commits", 0)),
+            "rework_14d_vibes_pct": (vp_rw14.get("vibes_attested") or {}).get("rework_rate_pct"),
+            "rework_14d_human_pct": (vp_rw14.get("human_only") or {}).get("rework_rate_pct"),
+            "rework_14d_delta_pct": vp_rw14.get("delta_rework_pct"),
+        },
+        "bus_factor": {
+            "status": bfh.get("status", "solo_mode_na"),
+            "author_mode": bfh.get("author_mode", l3.get("author_mode", "solo")),
+            "silo_subsystems_count": int(bf.get("silo_subsystems_count", 0)),
+            "knowledge_silo_pct": bf.get("knowledge_silo_pct"),
+            "min_bus_factor": bf.get("min_bus_factor"),
+            "burning_files_count": int(hs.get("burning_files_count", 0)),
+            "top_hotspots_count": len(hs.get("top_files") or []),
+        },
+        "analytics_backend": {
+            "requested_backend": ab.get("requested_backend", "auto"),
+            "backend_used": ab.get("backend_used", "json_fallback"),
+            "materialized": bool(ab.get("materialized", False)),
+            "db_path": _safe_summary_path(ab.get("db_path"), strip_home=strip_home),
+        },
+    }
+
+    def _byte_len(obj: dict[str, Any]) -> int:
+        return len(json.dumps(obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8")) + 1
+
+    if _byte_len(summary) > cap:
+        for drop_key in ("window_config", "analytics_backend", "bus_factor", "vibes", "telemetry_path", "manifest_path"):
+            summary.pop(drop_key, None)
+            if _byte_len(summary) <= cap:
+                break
+    if _byte_len(summary) > cap:
+        raise RuntimeError(f"Compact summary JSON exceeded {cap}-byte budget ({_byte_len(summary)} bytes)")
+    return summary
 
 
 def _git_commit_synthetic(repo: pathlib.Path, rel_file: str, content: str, msg: str, date_iso: str, author_name: str, author_email: str) -> None:
@@ -3112,11 +3537,160 @@ def run_self_test() -> None:
                 raised = True
             assert raised, f"Expected ValueError for hostile window config: {bad_kwargs}"
 
+        # --- Case 8: Automatic read-only .ai-audit/ VIBES extraction (blobs hard-blocked, prompts stripped), --no-vibes, symlink refusal, bus-factor + hotspots, DuckDB backend & <= 8192 byte --summary-json ---
+        v_repo = base / "VibesPrivateApp"
+        v_repo.mkdir()
+        run_git(v_repo, ["init", "-b", "main"])
+        _git_commit_synthetic(
+            v_repo, "src/core/engine.py", "def run(x):\n    if x > 0:\n        return x + 1\n    return 0\n",
+            "feat: vibes attested engine", "2026-04-01T10:00:00Z", "Alex Dev", "alex@example.com"
+        )
+        v_sha1 = run_git(v_repo, ["rev-parse", "HEAD"]).stdout.strip()
+        _git_commit_synthetic(
+            v_repo, "src/core/engine.py", "def run(x):\n    if x > 0:\n        return x + 2\n    return -1\n",
+            "fix: rework engine within 7d", "2026-04-04T10:00:00Z", "Alex Dev", "alex@example.com"
+        )
+        _git_commit_synthetic(
+            v_repo, "src/util/helpers.py", "def helper():\n    return 1\n",
+            "feat: human util", "2026-04-10T10:00:00Z", "Sam Peer", "sam@example.com"
+        )
+        for idx_s in range(4):
+            _git_commit_synthetic(
+                v_repo, "src/core/engine.py", f"def run(x):\n    return x + {idx_s + 3}\n",
+                f"feat: core silo commit {idx_s}", f"2026-04-1{idx_s + 1}T10:00:00Z", "Alex Dev", "alex@example.com"
+            )
+
+        decoy_blob_secret = "ghp" + "_DecoyBlobSecretToken998877665544332211"
+        decoy_prompt_text = "ULTRA_SECRET_PROMPT_DO_NOT_LEAK_9911"
+        audit_dir = v_repo / ".ai-audit"
+        (audit_dir / "blobs").mkdir(parents=True, exist_ok=True)
+        (audit_dir / "blobs" / "secret_blob.txt").write_text(decoy_blob_secret, encoding="utf-8")
+        (audit_dir / "config.json").write_text(
+            json.dumps({"standard": "VIBES", "standard_version": "1.3", "assurance_level": "medium"}),
+            encoding="utf-8",
+        )
+        (audit_dir / "manifest.json").write_text(
+            json.dumps({
+                "entries": {
+                    "env_alpha": {
+                        "type": "environment",
+                        "tool_name": "Antigravity CLI",
+                        "model_name": "gemini-4-neon",
+                        "assurance_level": "high",
+                    },
+                    "prompt_blob_1": {
+                        "type": "prompt",
+                        "description": decoy_prompt_text,
+                    },
+                }
+            }),
+            encoding="utf-8",
+        )
+        (audit_dir / "annotations.jsonl").write_text(
+            "\n".join([
+                json.dumps({
+                    "type": "session",
+                    "session_id": "sess-001",
+                    "environment_hash": "env_alpha",
+                    "timestamp": "2026-04-01T09:59:00Z",
+                    "description": decoy_prompt_text,
+                }),
+                json.dumps({
+                    "type": "line",
+                    "file_path": "src/core/engine.py",
+                    "line_start": 1,
+                    "line_end": 4,
+                    "commit_hash": v_sha1,
+                    "environment_hash": "env_alpha",
+                    "action": "create",
+                    "timestamp": "2026-04-01T10:00:00Z",
+                    "assurance_level": "high",
+                    "prompt_text": decoy_prompt_text,
+                    "reasoning_text": "SECRET_REASONING_NEVER_EMIT",
+                }),
+            ]) + "\n",
+            encoding="utf-8",
+        )
+
+        # (a) Default auto-VIBES + team mode + strict privacy + DuckDB --duckdb-out + --summary-json <= 8192 bytes
+        out_vibes = base / "out-vibes-team"
+        duck_file = base / "out-vibes-db" / "pacemaker.duckdb"
+        res_vibes = analyze_workspace(
+            root_dir=v_repo,
+            out_dir=out_vibes,
+            all_authors=True,
+            privacy_mode="strict",
+            backend="auto",
+            duckdb_out=duck_file,
+            verify=True,
+        )
+        v_raw_text = (out_vibes / "raw_telemetry.json").read_text(encoding="utf-8")
+        v_raw = json.loads(v_raw_text)
+        assert decoy_blob_secret not in v_raw_text, "Decoy .ai-audit/blobs/ secret leaked!"
+        assert decoy_prompt_text not in v_raw_text, "VIBES prompt_text leaked!"
+        assert "SECRET_REASONING_NEVER_EMIT" not in v_raw_text, "VIBES reasoning_text leaked!"
+        assert "VibesPrivateApp" not in v_raw_text, "Private repo leaked in strict mode!"
+        assert "Alex Dev" not in v_raw_text and "Sam Peer" not in v_raw_text, "Author names leaked in strict mode!"
+        assert "src/core/engine.py" not in v_raw_text, "Raw file path leaked in strict mode!"
+        assert v_raw["vibes_provenance"]["status"] == "correlated"
+        assert v_raw["vibes_provenance"]["portfolio"]["ai_vs_human_split"]["vibes_attested_commits"] == 1
+        assert v_raw["vibes_provenance"]["portfolio"]["rework_churn"]["7d"]["vibes_attested"]["rework_rate_pct"] == 100.0
+        assert v_raw["bus_factor_and_hotspots"]["status"] == "analyzed"
+        assert v_raw["bus_factor_and_hotspots"]["bus_factor"]["silo_subsystems_count"] >= 1
+        assert res_vibes["analytics_backend"]["backend_used"] in ("duckdb_python", "duckdb_cli", "json_fallback")
+
+        compact_sum = build_compact_summary(res_vibes)
+        compact_bytes = len((json.dumps(compact_sum, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8"))
+        assert compact_bytes <= MAX_SUMMARY_JSON_BYTES, f"Compact summary exceeded 8192 bytes: {compact_bytes}"
+        assert compact_sum["vibes"]["status"] == "correlated"
+        assert compact_sum["bus_factor"]["silo_subsystems_count"] >= 1
+
+        # (b) --no-vibes opt-out + zero extra DuckDB files when --duckdb-out omitted + solo mode honest solo_mode_na
+        out_no_vibes = base / "out-no-vibes"
+        res_no_vibes = analyze_workspace(
+            root_dir=v_repo,
+            out_dir=out_no_vibes,
+            authors_arg="Alex Dev,alex@example.com",
+            privacy_mode="strict",
+            include_vibes=False,
+            backend="json",
+            verify=True,
+        )
+        assert res_no_vibes["vibes_provenance"]["status"] == "disabled"
+        assert res_no_vibes["bus_factor_and_hotspots"]["status"] == "solo_mode_na"
+        assert res_no_vibes["analytics_backend"]["backend_used"] == "json_fallback"
+        assert res_no_vibes["analytics_backend"]["materialized"] is False
+        assert sorted(p.name for p in out_no_vibes.iterdir()) == ["raw_telemetry.json", "repo_manifest.json"]
+
+        # (c) Symlinked .ai-audit/ directory refused fail-closed
+        sym_repo = base / "SymVibesRepo"
+        sym_repo.mkdir()
+        run_git(sym_repo, ["init", "-b", "main"])
+        _git_commit_synthetic(
+            sym_repo, "src/app.py", "def ok():\n    return 1\n",
+            "feat: init", "2026-04-02T10:00:00Z", "Alex Dev", "alex@example.com"
+        )
+        outside_audit = base / "outside-audit"
+        outside_audit.mkdir()
+        (sym_repo / ".ai-audit").symlink_to(outside_audit)
+        sym_refused = False
+        try:
+            analyze_workspace(
+                root_dir=sym_repo,
+                out_dir=base / "out-sym-refused",
+                authors_arg="Alex Dev,alex@example.com",
+                privacy_mode="strict",
+            )
+        except vibes_mod.SymlinkRefusalError:
+            sym_refused = True
+        assert sym_refused, "Expected fail-closed SymlinkRefusalError on symlinked .ai-audit/ directory!"
+
         print(
             "analyze_velocity.py --self-test PASS (schema 3.0.0: single-repo, multi-folder overlap dedup, "
             "empty/corrupted repos, team mode, worktree dedup, subsystem concurrency, strict LOC, complexity vector, "
-            ".neckbeard.json reuse, quarterly QoQ & custom comparison windows, debt_hotspots, maestro_detected, "
-            "style-aware privacy modes strict/internal/local, hostile fail-closed gates, SHA-256 verified)"
+            ".neckbeard.json & .ai-audit/ VIBES reuse, --no-vibes & symlink refusal, bus-factor & hotspots, "
+            "optional DuckDB backend & <=8 KiB summary-json, quarterly QoQ & custom comparison windows, "
+            "debt_hotspots, maestro_detected, style-aware privacy modes strict/internal/local, hostile fail-closed gates, SHA-256 verified)"
         )
 
 
@@ -3137,6 +3711,10 @@ def main() -> int:
     parser.add_argument("--baseline-since", type=str, default=None, help="Optional explicit comparison baseline start date YYYY-MM-DD")
     parser.add_argument("--baseline-until", type=str, default=None, help="Optional explicit comparison baseline end date YYYY-MM-DD")
     parser.add_argument("--cutoff", type=str, default=None, help="Optional ISO-8601 UTC cutoff timestamp")
+    parser.add_argument("--no-vibes", action="store_true", help="Disable automatic read-only .ai-audit/ VIBES provenance extraction")
+    parser.add_argument("--backend", choices=ANALYTICS_BACKENDS, default="auto", help="Optional analytics backend: auto|duckdb|json (default: auto; writes zero extra files unless --duckdb-out is set)")
+    parser.add_argument("--duckdb-out", type=pathlib.Path, default=None, help="Optional output path to materialize a DuckDB analytics database (e.g., .local/pacemaker.duckdb)")
+    parser.add_argument("--summary-json", action="store_true", help="Emit compact <= 8192 UTF-8 byte JSON summary to stdout")
     parser.add_argument("--verify", action="store_true", help="Re-read and verify canonical SHA-256 digests after write")
     parser.add_argument("--self-test", action="store_true", help="Run built-in deterministic self-test")
     args = parser.parse_args()
@@ -3168,7 +3746,18 @@ def main() -> int:
         until=args.until,
         baseline_since=args.baseline_since,
         baseline_until=args.baseline_until,
+        include_vibes=not args.no_vibes,
+        backend=args.backend,
+        duckdb_out=args.duckdb_out,
     )
+    if args.summary_json:
+        compact = build_compact_summary(result, max_bytes=MAX_SUMMARY_JSON_BYTES)
+        out_json = json.dumps(compact, separators=(",", ":"), ensure_ascii=False)
+        if len((out_json + "\n").encode("utf-8")) > MAX_SUMMARY_JSON_BYTES:
+            raise RuntimeError("Compact --summary-json exceeded 8192-byte budget")
+        print(out_json)
+        return 0
+
     print(json.dumps({
         "status": "PASS",
         "schema_version": SCHEMA_VERSION,
@@ -3184,6 +3773,9 @@ def main() -> int:
         "active_repos": result["layers"]["solo_and_agent_deduped"]["active_repos_count"],
         "active_subsystems": result["layers"]["solo_and_agent_deduped"]["active_subsystems_count"],
         "strict_programming_live_loc": result["layers"]["solo_ownership_split"]["owned_live_codebase_snapshot"]["programming_code_lines"],
+        "vibes_status": result["vibes_provenance"]["status"],
+        "bus_factor_status": result["bus_factor_and_hotspots"]["status"],
+        "analytics_backend": result["analytics_backend"],
     }, indent=2))
     return 0
 
