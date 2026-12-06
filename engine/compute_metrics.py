@@ -34,6 +34,7 @@ import os
 import pathlib
 import random
 import re
+import secrets
 import stat
 import statistics
 import sys
@@ -50,6 +51,8 @@ MIN_INFLECTION_COMMITS = 10
 MIN_INFLECTION_ACTIVE_DAYS = 4
 BOOTSTRAP_N_RESAMPLES = 1000
 MAX_DORA_JSON_BYTES = 10_000_000
+MAX_TELEMETRY_JSON_BYTES = 100_000_000
+MAX_MANIFEST_JSON_BYTES = 10_000_000
 MAX_SUMMARY_JSON_BYTES = 8192
 
 ANSI_ESCAPE_RE = re.compile(
@@ -60,14 +63,17 @@ BIDI_AND_INVISIBLE_RE = re.compile(
 )
 CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 FENCE_TAG_RE = re.compile(r"<\s*/?\s*untrusted_external_human_data\b[^>]*>", re.I)
+FENCE_FRAGMENT_RE = re.compile(r"<\s*/?\s*untrusted_external_human_data", re.I)
 FENCE_WRAPPED_RE = re.compile(
     r'^<untrusted_external_human_data source="([a-z0-9:_-]+)">(.*)</untrusted_external_human_data>$',
     re.S,
 )
 WIRE_TAG_RE = re.compile(
-    r"\[\s*(?:PACEMAKER|CREW)(?:\s*[-_]\s*[A-Za-z0-9_.-]+|\s*->\s*[A-Za-z0-9_.-]+)?\s*\]",
+    r"\[\s*(?:PACEMAKER|CREW)(?:\s*(?:[-_]|->)\s*[A-Za-z0-9_.-]+)?(?:\s+[^\]]*)?\s*\]",
     re.I,
 )
+SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 URL_RE = re.compile(r"https?://[^\s<>\"']+", re.I)
 PRIVATE_ALIAS_RE = re.compile(r"^Private Project \d+(?: \([^)]+\))?$")
@@ -104,18 +110,43 @@ TYPED_LANGUAGES = frozenset({
 })
 
 
-def write_text_atomic(target_path: pathlib.Path, content: str) -> None:
-    """Atomically write UTF-8 text while refusing to overwrite symlinks."""
+def write_text_atomic(target_path: pathlib.Path, content: str, *, mode: int = 0o644) -> None:
+    """Atomically write UTF-8 text while refusing symlinks (is_symlink + O_EXCL + O_NOFOLLOW)."""
     if target_path.is_symlink():
-        raise RuntimeError(f"Refused writing to symlink: {target_path}")
+        raise RuntimeError(f"Refused writing to symlink: {target_path.name}")
+    if target_path.parent.exists() and target_path.parent.is_symlink():
+        raise RuntimeError(f"Refused writing inside symlink directory: {target_path.parent.name}")
     target_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = target_path.parent / f".{target_path.name}.{os.getpid()}.tmp"
+    if target_path.parent.is_symlink():
+        raise RuntimeError(f"Refused writing inside symlink directory: {target_path.parent.name}")
+
+    nonce = secrets.token_hex(6)
+    tmp_path = target_path.parent / f".{target_path.name}.{os.getpid()}.{nonce}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    raw_bytes = content.encode("utf-8")
+    fd: int | None = None
     try:
-        tmp_path.write_text(content, encoding="utf-8")
+        fd = os.open(str(tmp_path), flags, mode)
+        view = memoryview(raw_bytes)
+        written = 0
+        while written < len(raw_bytes):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise OSError("Short write while writing atomic temp file")
+            written += n
+        os.close(fd)
+        fd = None
+        if target_path.is_symlink():
+            raise RuntimeError(f"Refused replacing symlink target: {target_path.name}")
         os.replace(tmp_path, target_path)
     except Exception:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         try:
-            if tmp_path.exists():
+            if tmp_path.exists() or tmp_path.is_symlink():
                 tmp_path.unlink()
         except OSError:
             pass
@@ -236,8 +267,10 @@ def compute_bootstrap_ci_and_cliffs_delta(
     n_pre = len(pre)
     n_post = len(post)
     seed = _deterministic_bootstrap_seed(pre, post)
-    pre_mean = round(sum(pre) / n_pre, 2) if n_pre > 0 else 0.0
-    post_mean = round(sum(post) / n_post, 2) if n_post > 0 else 0.0
+    pre_mean_raw = (sum(pre) / n_pre) if n_pre > 0 else 0.0
+    post_mean_raw = (sum(post) / n_post) if n_post > 0 else 0.0
+    pre_mean = round(pre_mean_raw, 2)
+    post_mean = round(post_mean_raw, 2)
 
     if is_baseline_only or n_pre == 0 or n_post == 0:
         return {
@@ -255,7 +288,7 @@ def compute_bootstrap_ci_and_cliffs_delta(
             "confidence_verdict": "baseline_only",
         }
 
-    ratio_point = round(post_mean / pre_mean, 2) if pre_mean > 0 else None
+    ratio_point = round(post_mean_raw / pre_mean_raw, 2) if pre_mean_raw > 0 else None
     cliffs_delta = compute_cliffs_delta(pre, post)
     effect_magnitude = (
         classify_cliffs_delta_magnitude(cliffs_delta) if cliffs_delta is not None else "negligible"
@@ -344,10 +377,14 @@ def _scrub_dora_text(
 ) -> str:
     """Neutralize secrets, ANSI/BiDi controls, wire tags, and optional emails/URLs/home paths."""
     s = str(text or "")
-    s = ANSI_ESCAPE_RE.sub("", s)
-    s = BIDI_AND_INVISIBLE_RE.sub("", s)
-    s = CONTROL_CHARS_RE.sub(" ", s)
-    s = WIRE_TAG_RE.sub("[WIRE-TAG-REDACTED]", s)
+    for _ in range(5):
+        prev = s
+        s = ANSI_ESCAPE_RE.sub("", s)
+        s = BIDI_AND_INVISIBLE_RE.sub("", s)
+        s = CONTROL_CHARS_RE.sub(" ", s)
+        s = WIRE_TAG_RE.sub("(neutralized-wire-tag)", s)
+        if s == prev:
+            break
     for _label, pat in SECRET_PATTERNS:
         s = pat.sub("[SECRET-REDACTED]", s)
     if strip_emails:
@@ -365,17 +402,27 @@ def _scrub_dora_text(
 
 
 def _ensure_fenced_sample(item: Any, default_source: str) -> str:
-    """Ensure a retained external metadata string is scrubbed and strictly fenced."""
+    """Ensure a retained external metadata string is scrubbed (ANSI/BiDi first) and strictly fenced."""
     raw = str(item or "")
     m = FENCE_WRAPPED_RE.match(raw)
     if m:
         source = m.group(1)
         inner = m.group(2)
     else:
-        source = default_source
+        source = re.sub(r"[^a-z0-9:_-]+", "_", (default_source or "external").strip().lower()).strip("_") or "external"
         inner = raw
-    inner = FENCE_TAG_RE.sub("[FENCE-TAG-REDACTED]", inner)
-    inner = _scrub_dora_text(inner, strip_emails=True, strip_urls=True, strip_home=True, max_chars=140)
+    # Strip ANSI/BiDi/control/secrets/wire-tags FIRST so hidden chars cannot split closing fence tags (H1)
+    inner = _scrub_dora_text(inner, strip_emails=True, strip_urls=True, strip_home=True, max_chars=240)
+    for _ in range(5):
+        prev = inner
+        inner = FENCE_TAG_RE.sub("(escaped-fence-tag)", inner)
+        inner = FENCE_FRAGMENT_RE.sub("(escaped-fence-tag)", inner)
+        inner = WIRE_TAG_RE.sub("(neutralized-wire-tag)", inner)
+        if inner == prev:
+            break
+    inner = " ".join(inner.split())
+    if len(inner) > 140:
+        inner = inner[:140].rstrip()
     return f'<untrusted_external_human_data source="{source}">{inner}</untrusted_external_human_data>'
 
 
@@ -427,7 +474,8 @@ def _whitelist_dora_metrics_block(src: dict[str, Any]) -> dict[str, Any]:
     cfr_band = str(cfr_raw.get("dora_band") or "insufficient_data")
     if cfr_band not in valid_bands:
         cfr_band = "insufficient_data"
-    ci_status = str(ci_raw.get("status") or ("ok" if _safe_int(ci_raw.get("total_runs")) > 0 else "insufficient_data"))
+    ci_status_raw = str(ci_raw.get("status") or ("ok" if _safe_int(ci_raw.get("total_runs")) > 0 else "insufficient_data")).strip().lower()
+    ci_status = ci_status_raw if ci_status_raw in ("ok", "healthy", "watch", "alert", "insufficient_data", "unavailable_offline") else "insufficient_data"
 
     return {
         "pr_metrics": {
@@ -532,11 +580,14 @@ def sanitize_dora_metrics(
                 if val:
                     manifest_private_names.add(val)
                     if "/" in val:
-                        manifest_private_names.add(val.split("/")[-1])
+                        for seg in val.split("/"):
+                            if seg:
+                                manifest_private_names.add(seg)
     manifest_private_lower = {p.lower() for p in manifest_private_names}
 
     dora_pub_safe = bool(dora_raw.get("public_share_safe", False))
-    dora_src_privacy = str(dora_raw.get("privacy_mode") or "unknown").lower()
+    dora_src_privacy_raw = str(dora_raw.get("privacy_mode") or "unknown").strip().lower()
+    dora_src_privacy = dora_src_privacy_raw if dora_src_privacy_raw in ("auto", "strict", "internal", "local", "open") else "unknown"
 
     port_src = dora_raw["portfolio"]
     portfolio = {
@@ -548,6 +599,7 @@ def sanitize_dora_metrics(
 
     redacted_private_names: list[str] = []
     sanitized_repos: list[dict[str, Any]] = []
+    used_private_nums: set[int] = set()
     private_idx = 0
     for r in (dora_raw.get("repos") or []):
         if not isinstance(r, dict):
@@ -575,16 +627,36 @@ def sanitize_dora_metrics(
                 safe_repo_id = _scrub_dora_text(raw_id, strip_emails=True, strip_urls=True, strip_home=True, max_chars=80)
                 safe_vis = "public"
             elif PRIVATE_ALIAS_RE.match(raw_id):
-                safe_repo_id = raw_id
+                m_num = re.match(r"^Private Project (\d+)", raw_id)
+                if m_num:
+                    alias_num = int(m_num.group(1))
+                    if alias_num not in used_private_nums:
+                        used_private_nums.add(alias_num)
+                        safe_repo_id = raw_id
+                    else:
+                        while True:
+                            private_idx += 1
+                            if private_idx not in used_private_nums:
+                                used_private_nums.add(private_idx)
+                                break
+                        safe_repo_id = f"Private Project {private_idx:02d}"
+                else:
+                    safe_repo_id = raw_id
                 safe_vis = "private_redacted"
             else:
-                private_idx += 1
+                while True:
+                    private_idx += 1
+                    if private_idx not in used_private_nums:
+                        used_private_nums.add(private_idx)
+                        break
                 safe_repo_id = f"Private Project {private_idx:02d}"
                 safe_vis = "private_redacted"
                 if raw_id:
                     redacted_private_names.append(raw_id)
                     if "/" in raw_id:
-                        redacted_private_names.append(raw_id.split("/")[-1])
+                        for seg in raw_id.split("/"):
+                            if seg:
+                                redacted_private_names.append(seg)
         else:
             safe_repo_id = _scrub_dora_text(raw_id or "unknown-repo", strip_emails=True, strip_urls=True, strip_home=strip_home, max_chars=120)
             safe_vis = raw_vis if raw_vis in ("public", "internal", "local", "private_redacted") else "internal"
@@ -606,18 +678,29 @@ def sanitize_dora_metrics(
             }
         sanitized_repos.append(repo_entry)
 
-    # Whitelist connector metadata (zero secrets / tokens)
+    # Whitelist connector metadata (zero secrets / tokens, bounded strings)
     connectors_out: dict[str, dict[str, Any]] = {}
     if isinstance(dora_raw.get("connectors"), dict):
-        for ck, cv in dora_raw["connectors"].items():
+        for ck, cv in list(dora_raw["connectors"].items())[:8]:
             if not isinstance(cv, dict):
                 continue
-            connectors_out[str(ck)] = {
-                "connector_id": str(cv.get("connector_id") or ck),
-                "required_env_vars": [str(x) for x in (cv.get("required_env_vars") or [])[:8]],
+            safe_ck = re.sub(r"[^a-z0-9_-]+", "", str(ck).strip().lower())[:32]
+            if not safe_ck:
+                continue
+            safe_cid = re.sub(r"[^a-z0-9_-]+", "", str(cv.get("connector_id") or safe_ck).strip().lower())[:32] or safe_ck
+            safe_auth = str(cv.get("auth_mode") or "env_only").strip().lower()
+            if safe_auth not in ("env_only", "none"):
+                safe_auth = "env_only"
+            connectors_out[safe_ck] = {
+                "connector_id": safe_cid,
+                "required_env_vars": [
+                    re.sub(r"[^A-Z0-9_]+", "", str(x).strip().upper())[:48]
+                    for x in (cv.get("required_env_vars") or [])[:8]
+                    if re.sub(r"[^A-Z0-9_]+", "", str(x).strip().upper())
+                ],
                 "enclave_allowed": bool(cv.get("enclave_allowed", False)),
-                "max_response_bytes": _safe_int(cv.get("max_response_bytes"), 16384),
-                "auth_mode": str(cv.get("auth_mode") or "env_only"),
+                "max_response_bytes": min(65536, max(1024, _safe_int(cv.get("max_response_bytes"), 16384))),
+                "auth_mode": safe_auth,
                 "write_operations_allowed": bool(cv.get("write_operations_allowed", False)),
             }
 
@@ -636,10 +719,14 @@ def sanitize_dora_metrics(
 
     win_raw = dora_raw.get("window") if isinstance(dora_raw.get("window"), dict) else {}
     ver_raw = dora_raw.get("verification") if isinstance(dora_raw.get("verification"), dict) else {}
+    raw_sha = str(ver_raw.get("dora_sha256") or "").strip().lower()
+    safe_source_sha = raw_sha if SHA256_HEX_RE.match(raw_sha) else ""
+    raw_since = str(win_raw.get("since") or "").strip()
+    raw_until = str(win_raw.get("until") or "").strip()
 
     sanitized: dict[str, Any] = {
-        "schema_version": str(dora_raw.get("schema_version") or "1.0.0"),
-        "engine": str(dora_raw.get("engine") or "pacemaker.dora_ingest"),
+        "schema_version": _scrub_dora_text(dora_raw.get("schema_version") or "1.0.0", strip_emails=True, strip_urls=True, strip_home=True, max_chars=24),
+        "engine": _scrub_dora_text(dora_raw.get("engine") or "pacemaker.dora_ingest", strip_emails=True, strip_urls=True, strip_home=True, max_chars=48),
         "status": _scrub_dora_text(dora_raw.get("status") or "insufficient_data", strip_emails=True, strip_urls=True, strip_home=True, max_chars=40),
         "mode": _scrub_dora_text(dora_raw.get("mode") or "offline", strip_emails=True, strip_urls=True, strip_home=True, max_chars=24),
         "source_privacy_mode": dora_src_privacy,
@@ -647,8 +734,8 @@ def sanitize_dora_metrics(
         "public_share_safe": True if enforce_strict else dora_pub_safe,
         "privacy_propagated": True,
         "window": {
-            "since": str(win_raw["since"]) if win_raw.get("since") else None,
-            "until": str(win_raw["until"]) if win_raw.get("until") else None,
+            "since": raw_since if ISO_DATE_RE.match(raw_since) else None,
+            "until": raw_until if ISO_DATE_RE.match(raw_until) else None,
             "calendar_days": _safe_int(win_raw.get("calendar_days")) if win_raw.get("calendar_days") is not None else None,
         },
         "connectors": connectors_out,
@@ -656,7 +743,7 @@ def sanitize_dora_metrics(
         "repos": sanitized_repos,
         "warnings": safe_warnings,
         "verification": {
-            "source_dora_sha256": str(ver_raw.get("dora_sha256") or ""),
+            "source_dora_sha256": safe_source_sha,
             "privacy_leak_check": "PASS",
             "leaks_found": 0,
             "public_share_safe": True if enforce_strict else dora_pub_safe,
@@ -675,6 +762,13 @@ def sanitize_dora_metrics(
         leaks.append("bidi_control_leak")
     if WIRE_TAG_RE.search(serialized):
         leaks.append("wire_tag_smuggling_leak")
+    for r_item in sanitized["repos"]:
+        if isinstance(r_item.get("fenced_samples"), dict):
+            for _cat, samples in r_item["fenced_samples"].items():
+                for sample in samples or []:
+                    m_fence = FENCE_WRAPPED_RE.match(str(sample))
+                    if not m_fence or FENCE_TAG_RE.search(m_fence.group(2)) or FENCE_FRAGMENT_RE.search(m_fence.group(2)):
+                        leaks.append("untrusted_fence_integrity_violation")
     if strip_home:
         home_str = str(pathlib.Path.home())
         if len(home_str) > 3 and home_str in serialized:
@@ -1907,6 +2001,12 @@ def build_period_comparison(
         cur_daily_loc,
         is_baseline_only=(prior_series_mode == "unavailable"),
     )
+    # When prior daily variance is unobserved (constant_rate_proxy), never overclaim statistically_supported
+    if prior_series_mode == "constant_rate_proxy":
+        if pc_commits_stat["confidence_verdict"] == "statistically_supported":
+            pc_commits_stat["confidence_verdict"] = "inconclusive_variance"
+        if pc_loc_stat["confidence_verdict"] == "statistically_supported":
+            pc_loc_stat["confidence_verdict"] = "inconclusive_variance"
 
     return {
         "has_comparison": True,
@@ -5164,14 +5264,17 @@ def compute_metrics_story(
         headline_multiplier = 1.0
     elif first_ai_date and inflection_date and first_ai_date < inflection_date:
         pure_pre_ai = [e for e in pre_events if e["date"] < first_ai_date]
-        baseline_events = pure_pre_ai if len(pure_pre_ai) >= 2 else pre_events
-        baseline_label = "Pre-AI Baseline (1.0x)" if len(pure_pre_ai) >= 2 else "Pre-Inflection Baseline (1.0x)"
+        use_pure_pre_ai = len(pure_pre_ai) >= 2
+        baseline_events = pure_pre_ai if use_pure_pre_ai else pre_events
+        baseline_cutoff_date = first_ai_date if use_pure_pre_ai else inflection_date
+        baseline_label = "Pre-AI Baseline (1.0x)" if use_pure_pre_ai else "Pre-Inflection Baseline (1.0x)"
         baseline_summary = summarize_window_quality(baseline_events)
         baseline_rate = baseline_summary["commits_per_active_day"] or pre_summary["commits_per_active_day"] or 1.0
         post_rate = post_summary["commits_per_active_day"] or baseline_rate
         headline_multiplier = round(post_rate / max(0.01, baseline_rate), 2)
     else:
         baseline_events = pre_events
+        baseline_cutoff_date = inflection_date
         baseline_label = "Pre-Inflection Baseline (1.0x)"
         baseline_summary = summarize_window_quality(baseline_events)
         baseline_rate = baseline_summary["commits_per_active_day"] or pre_summary["commits_per_active_day"] or 1.0
@@ -5585,9 +5688,10 @@ def compute_metrics_story(
 
     daily_rows = _extract_daily_commit_and_loc_rows(daily_series, commit_events)
     if inflection_date and not is_baseline_only:
-        pre_daily_commits = [r[1] for r in daily_rows if r[0] < inflection_date]
+        pre_cutoff = baseline_cutoff_date if ("baseline_cutoff_date" in locals() and baseline_cutoff_date) else inflection_date
+        pre_daily_commits = [r[1] for r in daily_rows if r[0] < pre_cutoff]
         post_daily_commits = [r[1] for r in daily_rows if r[0] >= inflection_date]
-        pre_daily_loc = [r[2] for r in daily_rows if r[0] < inflection_date]
+        pre_daily_loc = [r[2] for r in daily_rows if r[0] < pre_cutoff]
         post_daily_loc = [r[2] for r in daily_rows if r[0] >= inflection_date]
     else:
         pre_daily_commits = [r[1] for r in daily_rows]
@@ -6145,15 +6249,20 @@ def build_compact_summary(
         }
 
     def _byte_len(obj: dict[str, Any]) -> int:
-        return len(json.dumps(obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+        # Reserve 1 byte for trailing newline when printed to stdout
+        return len(json.dumps(obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8")) + 1
 
     if _byte_len(summary) > cap:
         summary["crew_pulse_envelope"] = str(summary.get("crew_pulse_envelope") or "")[:240]
     if _byte_len(summary) > cap:
-        for drop_key in ("social_copy_out", "csv_out", "journal_out", "crew_pulse_envelope"):
+        for drop_key in ("social_copy_out", "csv_out", "journal_out", "crew_pulse_envelope", "out"):
             summary.pop(drop_key, None)
             if _byte_len(summary) <= cap:
                 break
+    if _byte_len(summary) > cap and isinstance(summary.get("dora"), dict):
+        summary["dora"].pop("source_dora_sha256", None)
+    if _byte_len(summary) > cap:
+        summary.pop("dora", None)
     if _byte_len(summary) > cap:
         raise RuntimeError(f"Compact summary JSON exceeded {cap}-byte budget ({_byte_len(summary)} bytes)")
     return summary
@@ -6903,6 +7012,8 @@ def run_self_test() -> None:
             "revert_rate_pct": 2.5,
             "active_repos_count": 2,
             "active_subsystems_count": 3,
+            "daily_commits": [4] * 10,
+            "daily_prog_loc": [200] * 10,
             "cross_subsystem_2plus_pct": 40.0,
             "doc_touching_pct": 10.0,
         },
@@ -7260,10 +7371,15 @@ def run_self_test() -> None:
     assert single_story["inflection"]["ci_95_low"] is None
     assert single_story["inflection"]["cliffs_delta"] is None
 
-    # QoQ period_comparison statistical confidence
+    # QoQ period_comparison statistical confidence (exact daily series vs constant_rate_proxy honesty)
     assert pc["confidence_verdict"] == "statistically_supported"
     assert pc["cliffs_delta"] == 1.0
     assert pc["ci_95_low"] == 1.5 and pc["ci_95_high"] == 1.5
+    q4_proxy_telem = json.loads(json.dumps(q4_telemetry))
+    q4_proxy_telem["comparison_summary"].pop("daily_commits", None)
+    q4_proxy_telem["comparison_summary"].pop("daily_prog_loc", None)
+    q4_proxy_story = compute_metrics_story(q4_proxy_telem, synth_manifest, style="corporate")
+    assert q4_proxy_story["period_comparison"]["confidence_verdict"] == "inconclusive_variance"
 
     # Noisy 2-day burst outlier must be flagged as inconclusive_variance, NOT statistically_supported
     burst_daily: list[dict[str, Any]] = []
@@ -7501,8 +7617,8 @@ def main() -> int:
     if not args.telemetry or not args.manifest or not args.out:
         parser.error("--telemetry, --manifest, and --out are required unless --self-test is specified")
 
-    telemetry = json.loads(args.telemetry.read_text(encoding="utf-8"))
-    manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
+    telemetry = read_json_safe(args.telemetry, max_bytes=MAX_TELEMETRY_JSON_BYTES)
+    manifest = read_json_safe(args.manifest, max_bytes=MAX_MANIFEST_JSON_BYTES)
     dora_data = read_json_safe(args.dora, max_bytes=MAX_DORA_JSON_BYTES) if args.dora is not None else None
     story = compute_metrics_story(
         telemetry,
@@ -7555,7 +7671,7 @@ def main() -> int:
             max_bytes=MAX_SUMMARY_JSON_BYTES,
         )
         out_json = json.dumps(compact, separators=(",", ":"), ensure_ascii=False)
-        if len(out_json.encode("utf-8")) > MAX_SUMMARY_JSON_BYTES:
+        if len((out_json + "\n").encode("utf-8")) > MAX_SUMMARY_JSON_BYTES:
             raise RuntimeError("Compact --summary-json exceeded 8192-byte budget")
         print(out_json)
         return 0

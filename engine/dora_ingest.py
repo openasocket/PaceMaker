@@ -41,10 +41,13 @@ import argparse
 import collections
 import datetime
 import hashlib
+import ipaddress
 import json
 import os
 import pathlib
 import re
+import secrets
+import stat
 import statistics
 import subprocess
 import sys
@@ -60,6 +63,7 @@ DEFAULT_CACHE_DIR = ".local/dora-cache"
 DEFAULT_MAX_SUMMARY_BYTES = 8192
 MIN_SUMMARY_BYTES = 512
 MAX_SUMMARY_BYTES_HARD_CAP = 8192
+# Crew MCP connector descriptor response cap (16 KiB) vs direct local API page ingestion cap (256 KiB before reduction to <= 8 KiB stdout)
 MAX_CONNECTOR_RESPONSE_BYTES = 16384
 MAX_API_PAGE_BYTES = 262144
 MAX_LOCAL_JSON_BYTES = 10_000_000
@@ -128,7 +132,34 @@ SCRUBBED_ENV_EXACT = frozenset({
 })
 SCRUBBED_ENV_PREFIXES = ("DYLD_",)
 
+ALLOWED_SUBPROCESS_ENV_BASE = frozenset({
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+    "GITLAB_HOST",
+})
+
 ENV_TOKEN_NAMES = ("GITHUB_TOKEN", "GH_TOKEN", "GITLAB_TOKEN")
+PROVIDER_ENV_TOKENS: dict[str, tuple[str, ...]] = {
+    "github": ("GITHUB_TOKEN", "GH_TOKEN"),
+    "gitlab": ("GITLAB_TOKEN",),
+}
 
 REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)+$")
 SAFE_SOURCE_RE = re.compile(r"[^a-z0-9:_-]+")
@@ -142,8 +173,13 @@ BIDI_AND_INVISIBLE_RE = re.compile(
 )
 CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 FENCE_TAG_RE = re.compile(r"<\s*/?\s*untrusted_external_human_data\b[^>]*>", re.I)
+FENCE_FRAGMENT_RE = re.compile(r"<\s*/?\s*untrusted_external_human_data", re.I)
+FENCE_WRAPPED_RE = re.compile(
+    r'^<untrusted_external_human_data source="([a-z0-9:_-]+)">(.*)</untrusted_external_human_data>$',
+    re.S,
+)
 WIRE_TAG_RE = re.compile(
-    r"\[\s*(?:PACEMAKER|CREW)(?:\s*[-_]\s*[A-Za-z0-9_.-]+|\s*->\s*[A-Za-z0-9_.-]+)?\s*\]",
+    r"\[\s*(?:PACEMAKER|CREW)(?:\s*(?:[-_]|->)\s*[A-Za-z0-9_.-]+)?(?:\s+[^\]]*)?\s*\]",
     re.I,
 )
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
@@ -319,6 +355,8 @@ def read_json_safe(
         raise
     try:
         st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise DoraIngestError(f"Refused non-regular file: {path.name}")
         if st.st_size > max_bytes:
             raise DoraIngestError(f"JSON file exceeds bounded limit ({st.st_size} > {max_bytes} bytes): {path.name}")
         chunks: list[bytes] = []
@@ -351,7 +389,7 @@ def write_text_atomic(
     if target_path.parent.is_symlink():
         raise SymlinkRefusalError(f"Refused writing inside symlink directory: {target_path.parent.name}")
 
-    nonce = hashlib.sha256(f"{os.getpid()}:{target_path.name}:{len(content)}".encode("utf-8")).hexdigest()[:12]
+    nonce = secrets.token_hex(6)
     tmp_path = target_path.parent / f".{target_path.name}.{os.getpid()}.{nonce}.tmp"
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     raw_bytes = content.encode("utf-8")
@@ -416,15 +454,17 @@ def sanitize_untrusted_text(
         text = EMAIL_RE.sub("[REDACTED_EMAIL]", text)
     if strip_urls:
         text = URL_RE.sub("[REDACTED_URL]", text)
-    # Fixed-point neutralization against nested fence-tag or wire-tag smuggling
+    # Fixed-point neutralization against nested ANSI/BiDi, fence-tag, or wire-tag smuggling
     for _ in range(5):
         prev = text
+        text = ANSI_ESCAPE_RE.sub("", text)
+        text = BIDI_AND_INVISIBLE_RE.sub("", text)
         text = FENCE_TAG_RE.sub("(escaped-fence-tag)", text)
         text = WIRE_TAG_RE.sub("(neutralized-wire-tag)", text)
         if text == prev:
             break
-    # Also collapse any leftover raw fragment of the tag name with angle brackets
-    text = re.sub(r"</?\s*untrusted_external_human_data", "(escaped-fence-tag)", text, flags=re.I)
+    # Also collapse any leftover raw fragment of the tag name with angle brackets (including `< /untrusted...`)
+    text = FENCE_FRAGMENT_RE.sub("(escaped-fence-tag)", text)
     text = re.sub(r"\s+", " ", text).strip()
     if len(text) > max_chars:
         text = text[: max(1, max_chars - 3)].rstrip() + "..."
@@ -462,13 +502,21 @@ def active_env_tokens() -> list[str]:
     return tokens
 
 
-def scrubbed_subprocess_env() -> dict[str, str]:
-    """Build a scrubbed environment dict for read-only CLI calls (INV-16)."""
+def scrubbed_subprocess_env(provider: str | None = None) -> dict[str, str]:
+    """Build a minimal allowlisted + scrubbed environment dict for read-only CLI calls (INV-16)."""
+    allowed = set(ALLOWED_SUBPROCESS_ENV_BASE)
+    if provider in PROVIDER_ENV_TOKENS:
+        allowed.update(PROVIDER_ENV_TOKENS[provider])
+    else:
+        allowed.update(ENV_TOKEN_NAMES)
+
     clean: dict[str, str] = {}
     for k, v in os.environ.items():
         if k in SCRUBBED_ENV_EXACT:
             continue
         if any(k.startswith(pref) for pref in SCRUBBED_ENV_PREFIXES):
+            continue
+        if k not in allowed:
             continue
         clean[k] = v
     clean["GH_PROMPT_DISABLED"] = "1"
@@ -508,15 +556,21 @@ def parse_repo_spec(raw: str, provider_hint: str = "auto") -> dict[str, str]:
         slug = slug[:-4]
     if slug.startswith("-") or not REPO_SLUG_RE.match(slug):
         raise ValueError(f"Invalid repository slug {slug!r}; expected owner/repo or group/subgroup/repo")
+    segments = slug.split("/")
+    if any(seg in ("", ".", "..") or seg.startswith("-") for seg in segments):
+        raise ValueError(f"Unsafe repository slug segment rejected: {slug!r}")
 
     if detected_provider == "auto":
         # Subgroups (>2 path segments) are GitLab-style; otherwise check env hint or default github
-        if slug.count("/") >= 2:
+        if len(segments) >= 3:
             detected_provider = "gitlab"
         elif os.environ.get("GITLAB_TOKEN") and not (os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")):
             detected_provider = "gitlab"
         else:
             detected_provider = "github"
+
+    if detected_provider == "github" and len(segments) != 2:
+        raise ValueError(f"Invalid GitHub repository slug {slug!r}; expected exact owner/repo")
 
     return {"repo": slug, "provider": detected_provider}
 
@@ -597,11 +651,21 @@ def save_cached_snapshot(
 
 def _validate_api_endpoint(endpoint: str) -> str:
     ep = endpoint.strip()
-    if not ep or ".." in ep or any(ch in ep for ch in ("\n", "\r", "\x00", " ")):
+    if not ep or ".." in ep or "://" in ep or "#" in ep or "\\" in ep or any(ch in ep for ch in ("\n", "\r", "\x00", " ")):
         raise ValueError(f"Unsafe API endpoint rejected: {ep!r}")
     if ep.startswith("-"):
         raise ValueError(f"Flag-like API endpoint rejected: {ep!r}")
-    return ep
+    normalized = ep.lstrip("/")
+    if not normalized.startswith(("repos/", "projects/")):
+        raise ValueError(f"Non-allowlisted API endpoint prefix rejected: {ep!r}")
+    return normalized
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Fail-closed redirect blocker so auth headers cannot leak across hosts/schemes (INV-16)."""
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+        raise urllib.error.HTTPError(req.full_url, code, "redirect_blocked", headers, fp)
 
 
 def _run_readonly_cli_get(
@@ -611,15 +675,19 @@ def _run_readonly_cli_get(
     offline: bool,
     enclave: bool,
 ) -> tuple[Any | None, str | None]:
-    """Execute read-only `gh api --method GET` or `glab api --method GET` (`shell=False`, scrubbed env)."""
+    """Execute read-only `gh api --method GET` or `glab api --method GET` (`shell=False`, env-only auth, scrubbed env)."""
     if offline or enclave:
         raise OfflineNetworkBlockedError(
             f"Blocked live CLI API call in {'enclave' if enclave else 'offline'} mode"
         )
     ep = _validate_api_endpoint(endpoint)
     if provider == "github":
+        if not (os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or "").strip():
+            return None, "missing_env_token:GITHUB_TOKEN_or_GH_TOKEN"
         argv = ["gh", "api", "--method", "GET", "-H", "Accept: application/vnd.github+json", ep]
     elif provider == "gitlab":
+        if not os.environ.get("GITLAB_TOKEN", "").strip():
+            return None, "missing_env_token:GITLAB_TOKEN"
         argv = ["glab", "api", "--method", "GET", ep]
     else:
         return None, f"unsupported_provider:{provider}"
@@ -628,7 +696,7 @@ def _run_readonly_cli_get(
         proc = subprocess.run(
             argv,
             shell=False,
-            env=scrubbed_subprocess_env(),
+            env=scrubbed_subprocess_env(provider=provider),
             capture_output=True,
             text=True,
             errors="replace",
@@ -661,9 +729,25 @@ def _allowed_https_base(provider: str) -> str:
         parsed = urllib.parse.urlparse(host)
         if parsed.scheme != "https" or not parsed.netloc:
             raise ValueError("GITLAB_HOST must be an explicit https:// URL")
-        hostname = (parsed.hostname or "").lower()
-        if hostname in ("localhost", "127.0.0.1", "::1", "169.254.169.254"):
+        if parsed.username or parsed.password or parsed.query or parsed.fragment:
+            raise ValueError("GITLAB_HOST must not contain credentials, query, or fragment")
+        hostname = (parsed.hostname or "").lower().rstrip(".")
+        if not hostname or hostname == "localhost" or hostname.endswith(".localhost") or hostname in (
+            "metadata.google.internal",
+            "metadata",
+        ):
             raise ValueError("Refused loopback/metadata GITLAB_HOST")
+        try:
+            ip = ipaddress.ip_address(hostname)
+            targets = [ip]
+            if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+                targets.append(ip.ipv4_mapped)
+            for addr in targets:
+                if addr.is_loopback or addr.is_link_local or addr.is_unspecified or addr.is_multicast:
+                    raise ValueError("Refused non-public/loopback/metadata IP in GITLAB_HOST")
+        except ValueError as exc:
+            if "Refused" in str(exc):
+                raise
         return f"{host}/api/v4"
     raise ValueError(f"Unsupported provider: {provider}")
 
@@ -676,7 +760,7 @@ def _fetch_https_get(
     enclave: bool,
     max_bytes: int = MAX_API_PAGE_BYTES,
 ) -> tuple[Any | None, str | None]:
-    """Read-only HTTPS GET via stdlib urllib using env-var auth ONLY (INV-16)."""
+    """Read-only HTTPS GET via stdlib urllib using env-var auth ONLY (INV-16, no redirects)."""
     if offline or enclave:
         raise OfflineNetworkBlockedError(
             f"Blocked live HTTPS call in {'enclave' if enclave else 'offline'} mode"
@@ -704,13 +788,16 @@ def _fetch_https_get(
         headers["PRIVATE-TOKEN"] = tok
 
     req = urllib.request.Request(url, headers=headers, method="GET")
+    opener = urllib.request.build_opener(_NoRedirectHandler())
     try:
-        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_SECONDS) as resp:
+        with opener.open(req, timeout=HTTP_TIMEOUT_SECONDS) as resp:
             body = resp.read(max_bytes + 1)
             if len(body) > max_bytes:
                 return None, f"response_exceeded_{max_bytes}_bytes"
             return json.loads(body.decode("utf-8", errors="replace")), None
     except urllib.error.HTTPError as exc:
+        if exc.reason == "redirect_blocked" or exc.code in (301, 302, 303, 307, 308):
+            return None, f"http_redirect_blocked_{exc.code}"
         return None, f"http_{exc.code}"
     except urllib.error.URLError as exc:
         reason = scrub_secrets(str(exc.reason), extra_tokens=active_env_tokens())[:120]
@@ -1226,7 +1313,7 @@ def compute_repo_dora(
 
         head_sha = str(run.get("head_sha") or run.get("sha") or run.get("commit_sha") or "").strip().lower()
         if head_sha:
-            sha_outcomes[(wf_key, head_sha)].append((run_dt, attempt, str(run.get("id") or idx), conclusion))
+            sha_outcomes[(wf_key, head_sha)].append((run_dt, attempt, str(run.get("id") or idx), conclusion, is_retry))
 
     # Detect non-deterministic pass-after-fail on identical (workflow, head_sha)
     flaky_sha_count = 0
@@ -1234,13 +1321,13 @@ def compute_repo_dora(
     for (_wf, _sha), events in sha_outcomes.items():
         events.sort(key=lambda e: (e[0], e[1], e[2]))
         if len(events) > 1:
-            # Count re-runs when multiple runs occurred on identical (workflow, sha) without run_attempt > 1
+            # Count re-runs when multiple runs occurred on identical (workflow, sha) not already counted via is_retry
             for ev in events[1:]:
-                if ev[1] <= 1:
+                if not ev[4]:
                     duplicate_sha_retries += 1
         saw_failure = False
         pass_after_fail = False
-        for _dt, att, _rid, concl in events:
+        for _dt, att, _rid, concl, _already_retry in events:
             if concl in FAILURE_STATUSES:
                 saw_failure = True
             elif concl in SUCCESS_STATUSES and (saw_failure or att > 1):
@@ -1458,13 +1545,22 @@ def assert_zero_privacy_and_security_leaks(
         if pat.search(serialized):
             leaks.append(f"secret_pattern:{label}")
 
-    # 2. Zero raw ANSI, BiDi controls, or wire-tag smuggling in ANY privacy mode
+    # 2. Zero raw ANSI, BiDi controls, wire-tag smuggling, or fence breakout in ANY privacy mode
     if ANSI_ESCAPE_RE.search(serialized):
         leaks.append("ansi_escape_leak")
     if BIDI_AND_INVISIBLE_RE.search(serialized):
         leaks.append("bidi_control_leak")
     if WIRE_TAG_RE.search(serialized):
         leaks.append("wire_tag_smuggling_leak")
+    for repo in payload.get("repos", []) or []:
+        if isinstance(repo, dict) and isinstance(repo.get("fenced_samples"), dict):
+            for _cat, samples in repo["fenced_samples"].items():
+                if not isinstance(samples, list):
+                    continue
+                for sample in samples:
+                    m_fence = FENCE_WRAPPED_RE.match(str(sample))
+                    if not m_fence or FENCE_TAG_RE.search(m_fence.group(2)) or FENCE_FRAGMENT_RE.search(m_fence.group(2)):
+                        leaks.append("untrusted_fence_integrity_violation")
 
     # 3. Zero $HOME path in auto, strict, internal
     if privacy_mode in ("auto", "strict", "internal"):
@@ -1553,9 +1649,10 @@ def build_bounded_summary(
         summary["out_path"] = safe_out
 
     def _byte_len(obj: dict[str, Any]) -> int:
-        return len(json.dumps(obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+        # Reserve 1 byte for trailing newline when printed to stdout
+        return len(json.dumps(obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8")) + 1
 
-    # Progressive compaction until strictly <= cap bytes
+    # Progressive compaction until strictly <= cap UTF-8 bytes (including trailing newline)
     while _byte_len(summary) > cap and summary["repos"]:
         summary["repos"].pop()
         summary["repos_omitted_for_budget"] += 1
@@ -1565,6 +1662,21 @@ def build_bounded_summary(
     if _byte_len(summary) > cap:
         summary["repos"] = []
         summary["repos_omitted_for_budget"] = len(compact_repos)
+    if _byte_len(summary) > cap:
+        for drop_key in ("out_path", "window", "verification"):
+            summary.pop(drop_key, None)
+            if _byte_len(summary) <= cap:
+                break
+    if _byte_len(summary) > cap:
+        port = summary.get("portfolio") or {}
+        summary["portfolio"] = {
+            "repos_total": port.get("repos_total", 0),
+            "repos_analyzed": port.get("repos_analyzed", 0),
+            "deploy_band": (port.get("deployment_frequency") or {}).get("dora_band"),
+            "cfr_pct": (port.get("change_failure_rate") or {}).get("cfr_pct"),
+            "flake_pct": (port.get("ci_reliability") or {}).get("flake_rate_pct"),
+            "compacted_for_budget": True,
+        }
 
     if _byte_len(summary) > cap:
         raise DoraIngestError(f"Summary JSON still exceeds {cap} byte cap ({_byte_len(summary)} bytes)")
@@ -1724,7 +1836,7 @@ def ingest_dora(
             private_idx += 1
             repo_id = f"Private Project {private_idx:02d}"
             visibility_label = "private_redacted"
-            private_real_names.extend([slug, slug.split("/")[-1]])
+            private_real_names.extend([slug, *slug.split("/")])
         elif privacy == "auto":
             if is_verified_public:
                 repo_id = str(target.get("manifest_display_name") or slug.split("/")[-1])
@@ -1733,7 +1845,7 @@ def ingest_dora(
                 private_idx += 1
                 repo_id = f"Private Project {private_idx:02d}"
                 visibility_label = "private_redacted"
-                private_real_names.extend([slug, slug.split("/")[-1]])
+                private_real_names.extend([slug, *slug.split("/")])
         elif privacy == "internal":
             repo_id = slug
             visibility_label = "public" if is_verified_public else "internal"
@@ -2212,7 +2324,8 @@ def main(argv: list[str] | None = None) -> int:
             max_bytes=args.max_summary_bytes,
         )
         out_json = json.dumps(summary, separators=(",", ":"), ensure_ascii=False)
-        if len(out_json.encode("utf-8")) > min(MAX_SUMMARY_BYTES_HARD_CAP, max(MIN_SUMMARY_BYTES, args.max_summary_bytes)):
+        eff_cap = min(MAX_SUMMARY_BYTES_HARD_CAP, max(MIN_SUMMARY_BYTES, args.max_summary_bytes))
+        if len((out_json + "\n").encode("utf-8")) > eff_cap:
             raise DoraIngestError("Stdout summary exceeded byte budget")
         print(out_json)
         return 0
