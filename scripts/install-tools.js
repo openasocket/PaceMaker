@@ -332,11 +332,19 @@ function getHomeDir(env = process.env) {
   return '';
 }
 
+function stripTrailingSlashes(raw) {
+  let end = raw.length;
+  while (end > 0 && (raw[end - 1] === '/' || raw[end - 1] === '\\')) {
+    end -= 1;
+  }
+  return raw.slice(0, end);
+}
+
 function collectHomeDirs(env = process.env) {
   const homes = new Set();
   const addHome = (candidate) => {
     if (typeof candidate !== 'string') return;
-    const trimmed = candidate.trim().replace(/[\\/]+$/, '');
+    const trimmed = stripTrailingSlashes(candidate.trim());
     if (trimmed.length >= 2) homes.add(trimmed);
   };
   addHome(getEnvCaseInsensitive(env, 'HOME'));
@@ -374,17 +382,29 @@ function redactHomeString(text, homeDirs = []) {
   return out;
 }
 
-function redactHomeInValue(value, homeDirs) {
+const MAX_REDACT_DEPTH = 64;
+const MAX_REDACT_NODES = 100_000;
+
+function redactHomeInValue(value, homeDirs, state = null, depth = 0) {
   if (typeof value === 'string') return redactHomeString(value, homeDirs);
-  if (Array.isArray(value)) return value.map((entry) => redactHomeInValue(entry, homeDirs));
-  if (value && typeof value === 'object') {
-    const out = {};
-    for (const [k, v] of Object.entries(value)) {
-      out[k] = redactHomeInValue(v, homeDirs);
-    }
-    return out;
+  if (!value || typeof value !== 'object') return value;
+  const ctx = state || { seen: new WeakSet(), nodes: 0 };
+  ctx.nodes += 1;
+  if (depth > MAX_REDACT_DEPTH || ctx.nodes > MAX_REDACT_NODES) {
+    return '[Truncated]';
   }
-  return value;
+  if (ctx.seen.has(value)) {
+    return '[Circular]';
+  }
+  ctx.seen.add(value);
+  if (Array.isArray(value)) {
+    return value.map((entry) => redactHomeInValue(entry, homeDirs, ctx, depth + 1));
+  }
+  const out = {};
+  for (const [k, v] of Object.entries(value)) {
+    out[k] = redactHomeInValue(v, homeDirs, ctx, depth + 1);
+  }
+  return out;
 }
 
 function filterWindowsPathext(pathextEnv) {
@@ -781,8 +801,14 @@ function verifyChromiumLaunchFlags(options = {}) {
         repoRoot,
       );
       renderExportsChecked = true;
-      const fnMatch = content.match(/export\s+function\s+buildBrowserArgs\b[\s\S]*?\n\}/);
-      const inspectText = fnMatch ? fnMatch[0] : content;
+      const fnIdx = content.indexOf('export function buildBrowserArgs');
+      let inspectText = content;
+      if (fnIdx !== -1) {
+        const closeIdx = content.indexOf('\n}', fnIdx);
+        if (closeIdx !== -1 && closeIdx - fnIdx <= 16384) {
+          inspectText = content.slice(fnIdx, closeIdx + 2);
+        }
+      }
       renderExportsMissing = REQUIRED_CHROMIUM_FLAGS.filter((flag) => !inspectText.includes(flag));
     } else {
       error = 'engine/render_exports.mjs not found';
@@ -1167,10 +1193,24 @@ function formatJsonReport(report, options = {}) {
   out = `${JSON.stringify(slim)}\n`;
   if (byteLen(out) <= maxBytes) return out;
 
-  // Step 3: Defensive hard-cap trim preserving summary & chromiumFlags
+  // Step 3: Defensive hard-cap trim preserving summary & chromiumFlags via O(N log N) binary search
   slim.truncated = true;
-  while (slim.results.length > 0 && byteLen(`${JSON.stringify(slim)}\n`) > maxBytes) {
-    slim.results.pop();
+  if (slim.results.length > 0 && byteLen(`${JSON.stringify(slim)}\n`) > maxBytes) {
+    const allResults = slim.results;
+    let lo = 0;
+    let hi = allResults.length - 1;
+    let best = 0;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      slim.results = allResults.slice(0, mid);
+      if (byteLen(`${JSON.stringify(slim)}\n`) <= maxBytes) {
+        best = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    slim.results = allResults.slice(0, best);
   }
   out = `${JSON.stringify(slim)}\n`;
   if (byteLen(out) <= maxBytes) return out;

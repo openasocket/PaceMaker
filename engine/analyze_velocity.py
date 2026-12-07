@@ -35,11 +35,13 @@ import json
 import os
 import pathlib
 import re
+import stat
 import statistics
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 from typing import Any
 
 _ENGINE_DIR = pathlib.Path(__file__).resolve().parent
@@ -63,6 +65,13 @@ OVERSIZED_FILE_LINE_THRESHOLD = 800
 OVERSIZED_FILES_TOP_N = 10
 MAX_LIVE_BLOB_READ_BYTES = 10_000_000
 MAX_COMPLEXITY_BLOB_BYTES = 2_000_000
+MAX_COMPLEXITY_LINE_LENGTH = 4096
+MAX_NECKBEARD_JSON_BYTES = 4 * 1024 * 1024
+MAX_GRAPH_JSON_BYTES = 32 * 1024 * 1024
+MAX_SCAN_DIRS = 50_000
+MAX_DISCOVERED_REPOS = 2_000
+SCAN_DEADLINE_SECONDS = 120.0
+MAX_WALK_NODES = 2_000_000
 DOC_SPRAWL_MIN_MD_FILES = 20
 
 SUBSYSTEM_CONTAINERS = frozenset({
@@ -266,7 +275,7 @@ EXT_TO_LANGUAGE = {
 
 DOC_EXTENSIONS = frozenset({".md", ".mdx", ".rst", ".adoc", ".txt"})
 
-CO_AUTHOR_RE = re.compile(r"(?im)^Co-Authored-By:\s*(.+?)\s*$")
+CO_AUTHOR_RE = re.compile(r"(?im)^Co-Authored-By:[ \t]*([^\r\n]+)$")
 AI_TRAILER_HINT_RE = re.compile(
     r"(?:claude|anthropic|openai|codex|copilot|cursor|gemini|grok|antigravity|windsurf|aider|devin|bot|agent|ai)",
     re.I,
@@ -296,7 +305,7 @@ EXTERNAL_BOT_RE = re.compile(r"(?:dependabot|renovate|github-actions|snyk-bot|co
 REVERT_RE = re.compile(r"^\s*revert\b", re.I)
 REVERT_COMMIT_REF_RE = re.compile(r"reverts\s+commit\s+([0-9a-f]{7,40})\b", re.I)
 TEST_PATH_RE = re.compile(
-    r"(?:^|/)(?:tests?|__tests__|spec|specs)/|(?:_test\.|\.test\.|\.spec\.|test_[^/]+\.(?:py|js|ts|rs|go|rb)$)",
+    r"(?:^|/)(?:tests?|__tests__|spec|specs)/|(?:_test\.|\.test\.|\.spec\.|(?<![A-Za-z0-9_])test_[^/]+\.(?:py|js|ts|rs|go|rb)$)",
     re.I,
 )
 DECISION_TOKEN_RE = re.compile(r"\b(?:if|elif|for|while|match|switch|case|catch)\b|&&|\|\|")
@@ -318,8 +327,6 @@ MAESTRO_TRACKED_PATH_RE = re.compile(r"(?:^|/)(?:\.maestro/|Auto Run Docs/)", re
 QUARTER_RE = re.compile(r"^(\d{4})-Q([1-4])$", re.I)
 BARE_QUARTER_RE = re.compile(r"^Q([1-4])$", re.I)
 RUST_CFG_TEST_RE = re.compile(r"^\s*#\[\s*cfg\s*\(\s*test\s*\)\s*\]")
-RENAME_BRACE_RE = re.compile(r"\{[^{}]*?\s=>\s([^{}]*?)\}")
-RENAME_ARROW_RE = re.compile(r"^.+?\s=>\s(.+)$")
 WEEKDAY_NAMES = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 
 
@@ -715,16 +722,27 @@ def is_within_root(path: pathlib.Path, resolved_root: pathlib.Path) -> bool:
 def discover_git_checkouts_multi(
     resolved_roots: list[pathlib.Path],
     exclude_names: set[str] | None = None,
+    *,
+    max_dirs: int = MAX_SCAN_DIRS,
+    max_repos: int = MAX_DISCOVERED_REPOS,
+    deadline_seconds: float = SCAN_DEADLINE_SECONDS,
 ) -> tuple[list[dict[str, Any]], list[dict[str, str]], int, list[dict[str, str]]]:
-    """Discover git checkouts across 1..N roots (single repos or parent folders) with overlap deduplication."""
+    """Discover git checkouts across 1..N roots (single repos or parent folders) with overlap, cycle, and deadline guardrails."""
     excludes = exclude_names or set()
     checkouts: list[dict[str, Any]] = []
     skipped: list[dict[str, str]] = []
     warnings: list[dict[str, str]] = []
     seen_realpaths: set[str] = set()
     overlapping_deduped = 0
+    dirs_visited = 0
+    deadline = time.monotonic() + max(1.0, float(deadline_seconds))
+    limit_hit = False
 
     for root_idx, resolved_root in enumerate(resolved_roots):
+        if limit_hit:
+            break
+        seen_dir_inodes: set[tuple[int, int]] = set()
+
         def _on_walk_error(_err: OSError) -> None:
             warnings.append({
                 "code": "unreadable_directory",
@@ -733,7 +751,39 @@ def discover_git_checkouts_multi(
             })
 
         for dirpath, dirnames, filenames in os.walk(resolved_root, followlinks=False, onerror=_on_walk_error):
+            dirs_visited += 1
+            if dirs_visited > max_dirs:
+                warnings.append({
+                    "code": "scan_dir_limit_reached",
+                    "root_index": str(root_idx),
+                    "message": f"Stopped workspace scan after visiting {max_dirs} directories.",
+                })
+                limit_hit = True
+                dirnames[:] = []
+                break
+            if time.monotonic() > deadline:
+                warnings.append({
+                    "code": "scan_deadline_reached",
+                    "root_index": str(root_idx),
+                    "message": f"Stopped workspace scan after {deadline_seconds:.0f}s deadline.",
+                })
+                limit_hit = True
+                dirnames[:] = []
+                break
+
             cur = pathlib.Path(dirpath)
+            try:
+                cur_st = os.lstat(cur)
+                if cur_st.st_ino != 0:
+                    inode_key = (cur_st.st_dev, cur_st.st_ino)
+                    if inode_key in seen_dir_inodes:
+                        dirnames[:] = []
+                        continue
+                    seen_dir_inodes.add(inode_key)
+            except OSError:
+                dirnames[:] = []
+                continue
+
             rel = cur.relative_to(resolved_root)
             depth = len(rel.parts)
 
@@ -755,12 +805,21 @@ def discover_git_checkouts_multi(
             has_git_file = ".git" in filenames
             if has_git_dir or has_git_file:
                 git_entry = cur / ".git"
-                if not is_within_root(git_entry, resolved_root):
+                if git_entry.is_symlink() or not is_within_root(git_entry, resolved_root):
                     skipped.append({"path": f"root[{root_idx}]:git_symlink", "reason": "git_symlink_escape_outside_root"})
                 else:
                     real_cur = os.path.realpath(cur)
                     if real_cur in seen_realpaths:
                         overlapping_deduped += 1
+                    elif len(checkouts) >= max_repos:
+                        warnings.append({
+                            "code": "scan_repo_limit_reached",
+                            "root_index": str(root_idx),
+                            "message": f"Stopped repository discovery at cap ({max_repos} repositories).",
+                        })
+                        limit_hit = True
+                        dirnames[:] = []
+                        break
                     else:
                         seen_realpaths.add(real_cur)
                         checkouts.append({
@@ -781,8 +840,8 @@ def discover_git_checkouts_multi(
                     skipped.append({"path": f"root[{root_idx}]:excluded", "reason": "excluded_by_user"})
                     continue
                 cand = cur / d
-                if cand.is_symlink() and not is_within_root(cand, resolved_root):
-                    skipped.append({"path": f"root[{root_idx}]:symlink", "reason": "symlink_escape_outside_root"})
+                if cand.is_symlink():
+                    skipped.append({"path": f"root[{root_idx}]:symlink", "reason": "symlink_dir_refused"})
                     continue
                 next_dirs.append(d)
             dirnames[:] = next_dirs
@@ -812,15 +871,47 @@ def parse_github_nwo(url: str) -> str | None:
     return m.group(1) if m else None
 
 
+def _normalize_brace_rename(raw_path: str) -> str:
+    """Replace git numstat `{old => new}` rename segments in strictly O(N) time."""
+    if "{" not in raw_path or " => " not in raw_path:
+        return raw_path
+    out: list[str] = []
+    pos = 0
+    n = len(raw_path)
+    while pos < n:
+        open_idx = raw_path.find("{", pos)
+        if open_idx == -1:
+            out.append(raw_path[pos:])
+            break
+        close_idx = raw_path.find("}", open_idx + 1)
+        if close_idx == -1:
+            out.append(raw_path[pos:])
+            break
+        next_open = raw_path.find("{", open_idx + 1, close_idx)
+        if next_open != -1:
+            out.append(raw_path[pos:next_open])
+            pos = next_open
+            continue
+        inner = raw_path[open_idx + 1 : close_idx]
+        arrow_idx = inner.find(" => ")
+        if arrow_idx == -1:
+            out.append(raw_path[pos : close_idx + 1])
+        else:
+            out.append(raw_path[pos:open_idx])
+            out.append(inner[arrow_idx + 4 :])
+        pos = close_idx + 1
+    return "".join(out)
+
+
 def normalize_numstat_path(raw_path: str) -> str:
     p = raw_path.strip()
     if " => " in p:
         if "{" in p and "}" in p:
-            p = RENAME_BRACE_RE.sub(r"\1", p)
+            p = _normalize_brace_rename(p)
         else:
-            m = RENAME_ARROW_RE.match(p)
-            if m:
-                p = m.group(1)
+            _, rhs = p.split(" => ", 1)
+            if rhs:
+                p = rhs
     return p.strip()
 
 
@@ -1033,8 +1124,41 @@ def strip_rust_inline_tests(text: str) -> str:
     return "\n".join(out)
 
 
+def _read_bounded_json_file(target: pathlib.Path, max_bytes: int) -> Any | None:
+    """Safely read a bounded regular non-symlink JSON file with O_NOFOLLOW."""
+    if target.is_symlink():
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(str(target), flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+            return None
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                return None
+            chunks.append(chunk)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    try:
+        return json.loads(b"".join(chunks).decode("utf-8", errors="replace"))
+    except Exception:
+        return None
+
+
 def ingest_existing_trust_artifacts(repo_path: pathlib.Path) -> dict[str, Any]:
-    """Read-only ingestion of existing .neckbeard.json or rustygraphify-out/graph.json artifacts (never mutates)."""
+    """Read-only bounded ingestion of existing .neckbeard.json or rustygraphify-out/graph.json artifacts (never mutates)."""
     result: dict[str, Any] = {
         "neckbeard_ledger_ingested": False,
         "neckbeard_trust_boundaries": 0,
@@ -1044,30 +1168,24 @@ def ingest_existing_trust_artifacts(repo_path: pathlib.Path) -> dict[str, Any]:
         "graph_edges": 0,
     }
     nb_path = repo_path / ".neckbeard.json"
-    if nb_path.is_file() and not nb_path.is_symlink():
-        try:
-            nb = json.loads(nb_path.read_text(encoding="utf-8", errors="replace"))
-            if isinstance(nb, dict):
-                result["neckbeard_ledger_ingested"] = True
-                tb = nb.get("trustBoundaries") or nb.get("trust_boundaries") or nb.get("boundaries") or []
-                inv = nb.get("invariants") or nb.get("checks") or nb.get("rules") or []
-                result["neckbeard_trust_boundaries"] = len(tb) if isinstance(tb, list) else (int(tb) if isinstance(tb, int) else 0)
-                result["neckbeard_invariants"] = len(inv) if isinstance(inv, list) else (int(inv) if isinstance(inv, int) else 0)
-        except Exception:
-            pass
+    nb = _read_bounded_json_file(nb_path, MAX_NECKBEARD_JSON_BYTES)
+    if isinstance(nb, dict):
+        result["neckbeard_ledger_ingested"] = True
+        tb = nb.get("trustBoundaries") or nb.get("trust_boundaries") or nb.get("boundaries") or []
+        inv = nb.get("invariants") or nb.get("checks") or nb.get("rules") or []
+        result["neckbeard_trust_boundaries"] = len(tb) if isinstance(tb, list) else (int(tb) if isinstance(tb, int) else 0)
+        result["neckbeard_invariants"] = len(inv) if isinstance(inv, list) else (int(inv) if isinstance(inv, int) else 0)
 
-    g_path = repo_path / "rustygraphify-out" / "graph.json"
-    if g_path.is_file() and not g_path.is_symlink():
-        try:
-            g = json.loads(g_path.read_text(encoding="utf-8", errors="replace"))
-            if isinstance(g, dict):
-                result["graph_artifact_ingested"] = True
-                nodes = g.get("nodes") or []
-                edges = g.get("edges") or g.get("links") or []
-                result["graph_nodes"] = len(nodes) if isinstance(nodes, list) else int(g.get("node_count", 0))
-                result["graph_edges"] = len(edges) if isinstance(edges, list) else int(g.get("edge_count", 0))
-        except Exception:
-            pass
+    g_dir = repo_path / "rustygraphify-out"
+    g_path = g_dir / "graph.json"
+    if not g_dir.is_symlink():
+        g = _read_bounded_json_file(g_path, MAX_GRAPH_JSON_BYTES)
+        if isinstance(g, dict):
+            result["graph_artifact_ingested"] = True
+            nodes = g.get("nodes") or []
+            edges = g.get("edges") or g.get("links") or []
+            result["graph_nodes"] = len(nodes) if isinstance(nodes, list) else int(g.get("node_count", 0))
+            result["graph_edges"] = len(edges) if isinstance(edges, list) else int(g.get("edge_count", 0))
 
     return result
 
@@ -1090,6 +1208,8 @@ def analyze_production_file_complexity(text: str, lang: str) -> dict[str, int]:
         if not stripped:
             continue
         non_empty += 1
+        if len(line) > MAX_COMPLEXITY_LINE_LENGTH:
+            continue
         leading_spaces = len(line) - len(line.lstrip(" "))
         leading_tabs = len(line) - len(line.lstrip("\t"))
         if leading_spaces >= 16 or leading_tabs >= 4:
@@ -1640,16 +1760,30 @@ SCHEMA_AND_TOOL_VOCAB = frozenset({
 })
 
 
-def _iter_string_values(obj: Any) -> list[str]:
+def _iter_string_values(obj: Any, *, max_nodes: int = MAX_WALK_NODES) -> list[str]:
     out: list[str] = []
-    if isinstance(obj, str):
-        out.append(obj)
-    elif isinstance(obj, dict):
-        for v in obj.values():
-            out.extend(_iter_string_values(v))
-    elif isinstance(obj, list):
-        for item in obj:
-            out.extend(_iter_string_values(item))
+    stack: list[Any] = [obj]
+    seen: set[int] = set()
+    nodes = 0
+    while stack:
+        cur = stack.pop()
+        nodes += 1
+        if nodes > max_nodes:
+            break
+        if isinstance(cur, str):
+            out.append(cur)
+        elif isinstance(cur, dict):
+            oid = id(cur)
+            if oid in seen:
+                continue
+            seen.add(oid)
+            stack.extend(cur.values())
+        elif isinstance(cur, (list, tuple)):
+            oid = id(cur)
+            if oid in seen:
+                continue
+            seen.add(oid)
+            stack.extend(cur)
     return out
 
 

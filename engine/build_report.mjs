@@ -395,12 +395,21 @@ export function buildReport({
   // Optional custom studio photos copy
   let heroMediaHtml = DEFAULT_HERO_SVG;
   let wrappedBgHtml = DEFAULT_WRAPPED_SVG;
-  if (photosDir && fs.existsSync(photosDir) && fs.statSync(photosDir).isDirectory()) {
+  if (photosDir && fs.existsSync(photosDir) && !fs.lstatSync(photosDir).isSymbolicLink() && fs.lstatSync(photosDir).isDirectory()) {
     const destImages = path.join(outDir, 'assets', 'images');
     fs.mkdirSync(destImages, { recursive: true });
-    const files = fs.readdirSync(photosDir).filter((f) => /\.(?:jpe?g|png|webp|svg)$/i.test(f));
-    for (const f of files) {
+    const files = [];
+    for (const f of fs.readdirSync(photosDir)) {
+      if (!/\.(?:jpe?g|png|webp|svg)$/i.test(f)) continue;
       const srcFile = path.join(photosDir, f);
+      let st;
+      try {
+        st = fs.lstatSync(srcFile);
+      } catch {
+        continue;
+      }
+      if (st.isSymbolicLink() || !st.isFile()) continue;
+      files.push(f);
       const dstFile = path.join(destImages, f);
       if (path.resolve(srcFile) !== path.resolve(dstFile)) {
         fs.copyFileSync(srcFile, dstFile);

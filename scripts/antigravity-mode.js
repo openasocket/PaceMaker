@@ -149,8 +149,8 @@ function syncAntigravityGlobalRule(home, mode = 'skills', stopDir = null) {
     if (existing === null || startIdx === -1 || endIdx === -1) {
       return { mode: resolvedMode, changed: false, path: geminiMdPath };
     }
-    const beforeTrimmed = existing.slice(0, startIdx).replace(/\s+$/, '');
-    const afterTrimmed = existing.slice(endIdx + FENCE_END.length).replace(/^\s+/, '');
+    const beforeTrimmed = existing.slice(0, startIdx).trimEnd();
+    const afterTrimmed = existing.slice(endIdx + FENCE_END.length).trimStart();
     let next;
     if (!beforeTrimmed && !afterTrimmed) next = '';
     else if (!beforeTrimmed) next = afterTrimmed.endsWith('\n') ? afterTrimmed : `${afterTrimmed}\n`;
@@ -169,7 +169,7 @@ function syncAntigravityGlobalRule(home, mode = 'skills', stopDir = null) {
     next = `${existing.slice(0, startIdx)}${ruleBlock}${existing.slice(endIdx + FENCE_END.length)}`;
     if (!next.endsWith('\n')) next += '\n';
   } else {
-    next = `${existing.replace(/\s+$/, '')}\n\n${ruleBlock}\n`;
+    next = `${existing.trimEnd()}\n\n${ruleBlock}\n`;
   }
 
   if (!dirSt) fs.mkdirSync(geminiDir, { recursive: true, mode: 0o700 });

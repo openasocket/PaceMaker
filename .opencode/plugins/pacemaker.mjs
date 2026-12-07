@@ -39,14 +39,27 @@ export function loadBundledSkills() {
       .sort((a, b) => a.name.localeCompare(b.name))
       .map((ent) => {
         const skillPath = path.join(rootSkillsDir, ent.name, 'SKILL.md');
-        if (!fs.existsSync(skillPath)) return null;
+        let st;
+        try {
+          st = fs.lstatSync(skillPath);
+        } catch {
+          return null;
+        }
+        if (st.isSymbolicLink() || !st.isFile() || st.size > 512 * 1024) return null;
         const raw = fs.readFileSync(skillPath, 'utf8');
+        let body = raw;
+        if (raw.startsWith('---')) {
+          const closeIdx = raw.indexOf('---', 3);
+          if (closeIdx !== -1 && closeIdx <= 16384) {
+            body = raw.slice(closeIdx + 3);
+          }
+        }
         return {
           id: ent.name,
           name: ent.name,
           description: `PaceMaker skill (${ent.name})`,
           path: skillPath,
-          content: raw.replace(/^---[\s\S]*?---\s*/, '').trim(),
+          content: body.trim(),
         };
       })
       .filter(Boolean);

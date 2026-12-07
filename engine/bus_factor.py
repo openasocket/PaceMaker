@@ -51,6 +51,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from typing import Any
 
 SCHEMA_VERSION = "1.0.0"
@@ -70,6 +71,11 @@ MAX_TELEMETRY_BYTES = 134_217_728     # 128 MiB
 MAX_MANIFEST_BYTES = 16_777_216       # 16 MiB
 MAX_LIVE_BLOB_READ_BYTES = 10_000_000 # 10 MiB
 MAX_COMPLEXITY_BLOB_BYTES = 2_000_000 # 2 MiB
+MAX_COMPLEXITY_LINE_LENGTH = 4096
+MAX_SCAN_DIRS = 50_000
+MAX_DISCOVERED_REPOS = 2_000
+SCAN_DEADLINE_SECONDS = 120.0
+MAX_WALK_NODES = 2_000_000
 
 OVERSIZED_FILE_LINE_THRESHOLD = 800
 DEEP_NESTING_ALERT_PCT = 20.0
@@ -305,7 +311,7 @@ AGENT_AUTHOR_HINT_RE = re.compile(
 )
 TEST_PATH_RE = re.compile(
     r"(?:^|/)(?:tests?|__tests__|spec|specs|e2e|integration|unit)/"
-    r"|(?:_test\.|\.test\.|\.spec\.|test_[^/]+\.(?:py|js|ts|rs|go|rb)$)",
+    r"|(?:_test\.|\.test\.|\.spec\.|(?<![A-Za-z0-9_])test_[^/]+\.(?:py|js|ts|rs|go|rb)$)",
     re.I,
 )
 DECISION_TOKEN_RE = re.compile(r"\b(?:if|elif|for|while|match|switch|case|catch)\b|&&|\|\|")
@@ -317,23 +323,23 @@ FUNC_DEF_RE = re.compile(
 SHELL_TRUE_RE = re.compile(r"\bshell\s*[:=]\s*(?:true|True)\b")
 UNSAFE_UNWRAP_RE = re.compile(r"\bunsafe\s*\{|\.unwrap\s*\(")
 RUST_CFG_TEST_RE = re.compile(r"^\s*#\[\s*cfg\s*\(\s*test\s*\)\s*\]")
-RENAME_BRACE_RE = re.compile(r"\{[^{}]*?\s=>\s([^{}]*?)\}")
-RENAME_ARROW_RE = re.compile(r"^.+?\s=>\s(.+)$")
 HEX_SHA_RE = re.compile(r"\b[0-9a-f]{40}\b")
 
 # Sanitization & secret scrubbing patterns
 ANSI_ESCAPE_RE = re.compile(
-    r"\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])"
+    r"\x1b(?:\][^\x07\x1b]{0,4096}(?:\x07|\x1b\\)|\[[0-?]{0,64}[ -/]{0,16}[@-~]|[@-Z\\-_])"
 )
 BIDI_AND_INVISIBLE_RE = re.compile(
     r"[\u200b-\u200f\u202a-\u202e\u2060-\u2069\u061c\ufeff\U000e0000-\U000e007f]"
 )
 CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 WIRE_TAG_RE = re.compile(
-    r"\[\s*(?:PACEMAKER|CREW)(?:\s*(?:[-_]|->)\s*[A-Za-z0-9_.-]+)?(?:\s+[^\]]*)?\s*\]",
+    r"\[\s{0,16}(?:PACEMAKER|CREW)(?:(?=[\s_\->])[^\]]{0,512})?\]",
     re.I,
 )
-EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+EMAIL_RE = re.compile(
+    r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@(?:[A-Za-z0-9-]{1,63}\.){1,8}[A-Za-z]{2,24}(?![A-Za-z0-9-])"
+)
 URL_RE = re.compile(r"https?://[^\s<>\"']+", re.I)
 
 SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -342,7 +348,7 @@ SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("gitlab_pat", re.compile(r"\bglpat-[A-Za-z0-9_-]{10,}\b")),
     ("api_secret_key", re.compile(r"\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{12,}\b")),
     ("aws_access_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
-    ("pem_private_key", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
+    ("pem_private_key", re.compile(r"-----BEGIN [A-Z0-9 ]{0,64}PRIVATE KEY-----")),
     (
         "auth_header_token",
         re.compile(r"(?i)\b(?:bearer|private-token)\s+[A-Za-z0-9._~+/=-]{12,}\b"),
@@ -647,15 +653,47 @@ def date_in_window(
     return True
 
 
+def _normalize_brace_rename(raw_path: str) -> str:
+    """Replace git numstat `{old => new}` rename segments in strictly O(N) time."""
+    if "{" not in raw_path or " => " not in raw_path:
+        return raw_path
+    out: list[str] = []
+    pos = 0
+    n = len(raw_path)
+    while pos < n:
+        open_idx = raw_path.find("{", pos)
+        if open_idx == -1:
+            out.append(raw_path[pos:])
+            break
+        close_idx = raw_path.find("}", open_idx + 1)
+        if close_idx == -1:
+            out.append(raw_path[pos:])
+            break
+        next_open = raw_path.find("{", open_idx + 1, close_idx)
+        if next_open != -1:
+            out.append(raw_path[pos:next_open])
+            pos = next_open
+            continue
+        inner = raw_path[open_idx + 1 : close_idx]
+        arrow_idx = inner.find(" => ")
+        if arrow_idx == -1:
+            out.append(raw_path[pos : close_idx + 1])
+        else:
+            out.append(raw_path[pos:open_idx])
+            out.append(inner[arrow_idx + 4 :])
+        pos = close_idx + 1
+    return "".join(out)
+
+
 def normalize_numstat_path(raw_path: str) -> str:
     p = raw_path.strip()
     if " => " in p:
         if "{" in p and "}" in p:
-            p = RENAME_BRACE_RE.sub(r"\1", p)
+            p = _normalize_brace_rename(p)
         else:
-            m = RENAME_ARROW_RE.match(p)
-            if m:
-                p = m.group(1)
+            _, rhs = p.split(" => ", 1)
+            if rhs:
+                p = rhs
     p = p.strip().replace("\\", "/")
     while p.startswith("./"):
         p = p[2:]
@@ -755,6 +793,8 @@ def analyze_production_file_complexity(text: str, lang: str) -> dict[str, Any]:
         if not stripped:
             continue
         non_empty += 1
+        if len(line) > MAX_COMPLEXITY_LINE_LENGTH:
+            continue
         leading_spaces = len(line) - len(line.lstrip(" "))
         leading_tabs = len(line) - len(line.lstrip("\t"))
         if leading_spaces >= 16 or leading_tabs >= 4:
@@ -917,14 +957,23 @@ def discover_git_repos(
     roots: list[pathlib.Path],
     *,
     exclude_names: set[str] | None = None,
+    max_dirs: int = MAX_SCAN_DIRS,
+    max_repos: int = MAX_DISCOVERED_REPOS,
+    deadline_seconds: float = SCAN_DEADLINE_SECONDS,
 ) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
-    """Discover 1..N git repos safely (refusing symlink escapes, deduplicating overlapping roots)."""
+    """Discover 1..N git repos safely (iterative walk with symlink refusal, inode cycle detection, and bounds)."""
     excludes = {e.strip().lower() for e in (exclude_names or set()) if e.strip()}
     discovered: list[dict[str, Any]] = []
     skipped: list[dict[str, str]] = []
     seen_realpaths: set[str] = set()
+    seen_dir_inodes: set[tuple[int, int]] = set()
+    dirs_visited = 0
+    deadline = time.monotonic() + max(1.0, float(deadline_seconds))
+    limit_hit = False
 
     for root_idx, raw_root in enumerate(roots):
+        if limit_hit:
+            break
         root_path = raw_root.expanduser()
         if not root_path.exists():
             skipped.append({"reason": "root_not_found", "item": root_path.name})
@@ -934,24 +983,49 @@ def discover_git_repos(
             continue
         resolved_root = root_path.resolve()
 
-        def _walk(cur: pathlib.Path, depth: int) -> None:
+        stack: list[tuple[pathlib.Path, int]] = [(resolved_root, 0)]
+        while stack:
+            cur, depth = stack.pop()
+            dirs_visited += 1
+            if dirs_visited > max_dirs:
+                skipped.append({"reason": "scan_dir_limit_reached", "item": cur.name})
+                limit_hit = True
+                break
+            if time.monotonic() > deadline:
+                skipped.append({"reason": "scan_deadline_reached", "item": cur.name})
+                limit_hit = True
+                break
             if depth > MAX_SCAN_DEPTH:
-                return
+                continue
             if cur.is_symlink() and not _is_darwin_system_root_symlink(cur):
                 skipped.append({"reason": "symlink_dir_refused", "item": cur.name})
-                return
+                continue
             if not _is_within_root(cur, resolved_root):
                 skipped.append({"reason": "symlink_escape_refused", "item": cur.name})
-                return
+                continue
+            try:
+                cur_st = os.lstat(cur)
+                if cur_st.st_ino != 0:
+                    inode_key = (cur_st.st_dev, cur_st.st_ino)
+                    if inode_key in seen_dir_inodes:
+                        continue
+                    seen_dir_inodes.add(inode_key)
+            except OSError:
+                skipped.append({"reason": "unreadable_dir", "item": cur.name})
+                continue
 
             git_marker = cur / ".git"
             if git_marker.exists() or git_marker.is_symlink():
                 if git_marker.is_symlink():
                     skipped.append({"reason": "symlink_git_dir_refused", "item": cur.name})
-                    return
+                    continue
                 real_cur = os.path.realpath(str(cur))
                 if real_cur in seen_realpaths:
-                    return
+                    continue
+                if len(discovered) >= max_repos:
+                    skipped.append({"reason": "scan_repo_limit_reached", "item": cur.name})
+                    limit_hit = True
+                    break
                 seen_realpaths.add(real_cur)
                 try:
                     rel = str(cur.resolve().relative_to(resolved_root))
@@ -960,7 +1034,7 @@ def discover_git_repos(
                 leaf = resolved_root.name if rel == "." else cur.name
                 if leaf.lower() in excludes:
                     skipped.append({"reason": "excluded", "item": leaf})
-                    return
+                    continue
                 discovered.append({
                     "root_index": root_idx,
                     "abs_path": cur.resolve(),
@@ -968,14 +1042,15 @@ def discover_git_repos(
                     "leaf_name": leaf,
                     "git_kind": "worktree_file" if git_marker.is_file() else "git_dir",
                 })
-                return
+                continue
 
             try:
                 entries = sorted(cur.iterdir(), key=lambda p: p.name)
             except OSError:
                 skipped.append({"reason": "unreadable_dir", "item": cur.name})
-                return
+                continue
 
+            child_dirs: list[pathlib.Path] = []
             for child in entries:
                 if child.name in SKIP_DIRS or child.name.lower() in excludes:
                     continue
@@ -983,9 +1058,9 @@ def discover_git_repos(
                     skipped.append({"reason": "symlink_child_refused", "item": child.name})
                     continue
                 if child.is_dir():
-                    _walk(child, depth + 1)
-
-        _walk(resolved_root, 0)
+                    child_dirs.append(child)
+            for child in reversed(child_dirs):
+                stack.append((child, depth + 1))
 
     return discovered, skipped
 
@@ -1670,16 +1745,30 @@ def build_risk_advisories(
     return advisories
 
 
-def _iter_string_values(obj: Any) -> list[str]:
+def _iter_string_values(obj: Any, *, max_nodes: int = MAX_WALK_NODES) -> list[str]:
     out: list[str] = []
-    if isinstance(obj, str):
-        out.append(obj)
-    elif isinstance(obj, dict):
-        for v in obj.values():
-            out.extend(_iter_string_values(v))
-    elif isinstance(obj, list):
-        for item in obj:
-            out.extend(_iter_string_values(item))
+    stack: list[Any] = [obj]
+    seen: set[int] = set()
+    nodes = 0
+    while stack:
+        cur = stack.pop()
+        nodes += 1
+        if nodes > max_nodes:
+            break
+        if isinstance(cur, str):
+            out.append(cur)
+        elif isinstance(cur, dict):
+            oid = id(cur)
+            if oid in seen:
+                continue
+            seen.add(oid)
+            stack.extend(cur.values())
+        elif isinstance(cur, (list, tuple)):
+            oid = id(cur)
+            if oid in seen:
+                continue
+            seen.add(oid)
+            stack.extend(cur)
     return out
 
 
@@ -2498,17 +2587,30 @@ def build_bounded_summary(
     def _byte_len(obj: dict[str, Any]) -> int:
         return len(json.dumps(obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8")) + 1
 
-    while _byte_len(summary) > cap and summary["repos"]:
-        summary["repos"].pop()
-        summary["repos_omitted_for_budget"] += 1
+    def _trim_list_binary(container: dict[str, Any], list_key: str, omitted_key: str) -> None:
+        items = container.get(list_key)
+        if not isinstance(items, list) or not items or _byte_len(summary) <= cap:
+            return
+        orig = list(items)
+        orig_len = len(orig)
+        base_omitted = int(container.get(omitted_key, 0) or 0)
+        lo, hi = 0, orig_len - 1
+        best = 0
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            container[list_key] = orig[:mid]
+            container[omitted_key] = base_omitted + (orig_len - mid)
+            if _byte_len(summary) <= cap:
+                best = mid
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        container[list_key] = orig[:best]
+        container[omitted_key] = base_omitted + (orig_len - best)
 
-    while _byte_len(summary) > cap and summary["bus_factor"]["silo_subsystems"]:
-        summary["bus_factor"]["silo_subsystems"].pop()
-        summary["bus_factor"]["silos_omitted_for_budget"] += 1
-
-    while _byte_len(summary) > cap and summary["hotspots"]["top_files"]:
-        summary["hotspots"]["top_files"].pop()
-        summary["hotspots"]["hotspots_omitted_for_budget"] += 1
+    _trim_list_binary(summary, "repos", "repos_omitted_for_budget")
+    _trim_list_binary(summary["bus_factor"], "silo_subsystems", "silos_omitted_for_budget")
+    _trim_list_binary(summary["hotspots"], "top_files", "hotspots_omitted_for_budget")
 
     if _byte_len(summary) > cap:
         for drop_key in ("out_path", "window", "verification"):

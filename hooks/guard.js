@@ -26,7 +26,83 @@ const SIBLING_CREW_STORES = new Set([
   '.dealmaker.json',
 ]);
 
-const DESTRUCTIVE_GIT_RE = /\bgit\s+(?:push\s+(?:[^\n]*\s)?(?:--force|-f|--force-with-lease)|reset\s+--hard|clean\s+-[a-zA-Z]*f|filter-branch|filter-repo)\b/i;
+const GIT_GLOBAL_VALUE_FLAGS = new Set([
+  '-c',
+  '-C',
+  '--git-dir',
+  '--work-tree',
+  '--namespace',
+  '--super-prefix',
+  '--config-env',
+]);
+
+/**
+ * Strictly O(N) destructive git history mutation detector (zero ReDoS backtracking).
+ * Blocks `git push --force|-f|--force-with-lease`, `git reset --hard`,
+ * `git clean -*f|--force`, `git filter-branch`, and `git filter-repo`.
+ */
+function isDestructiveGitCommand(command) {
+  const text = String(command || '');
+  if (!text) return false;
+  const segments = text.split(/[\r\n;|]|&&|\|\|/);
+  for (const seg of segments) {
+    const tokens = seg.trim().split(/\s+/).filter(Boolean);
+    for (let i = 0; i < tokens.length; i += 1) {
+      const rawTok = tokens[i].replace(/^['"]|['"]$/g, '');
+      const tokLower = rawTok.toLowerCase();
+      if (tokLower !== 'git' && !tokLower.endsWith('/git') && !tokLower.endsWith('\\git')) {
+        continue;
+      }
+      // Advance past git global options (e.g. `git -C repo push --force`)
+      let j = i + 1;
+      while (j < tokens.length && tokens[j].startsWith('-')) {
+        const opt = tokens[j];
+        if (GIT_GLOBAL_VALUE_FLAGS.has(opt)) {
+          j += 2;
+        } else {
+          j += 1;
+        }
+      }
+      if (j >= tokens.length) continue;
+      const sub = tokens[j].toLowerCase();
+      if (sub === 'filter-branch' || sub === 'filter-repo') {
+        return true;
+      }
+      if (sub === 'push') {
+        for (let k = j + 1; k < tokens.length; k += 1) {
+          const arg = tokens[k].toLowerCase();
+          if (
+            arg === '--force' ||
+            arg === '-f' ||
+            arg === '--force-with-lease' ||
+            arg.startsWith('--force-with-lease=')
+          ) {
+            return true;
+          }
+        }
+        break;
+      } else if (sub === 'reset') {
+        for (let k = j + 1; k < tokens.length; k += 1) {
+          if (tokens[k].toLowerCase() === '--hard') {
+            return true;
+          }
+        }
+        break;
+      } else if (sub === 'clean') {
+        for (let k = j + 1; k < tokens.length; k += 1) {
+          const arg = tokens[k].toLowerCase();
+          if (arg === '--force') return true;
+          if (arg.startsWith('-') && !arg.startsWith('--') && arg.includes('f')) {
+            return true;
+          }
+        }
+        break;
+      }
+      break;
+    }
+  }
+  return false;
+}
 
 function evaluateToolUse(input) {
   const toolName = String((input && input.tool_name) || '').trim();
@@ -54,7 +130,7 @@ function evaluateToolUse(input) {
 
   if (toolName === 'Bash') {
     const command = String(toolInput.command || '');
-    if (DESTRUCTIVE_GIT_RE.test(command)) {
+    if (isDestructiveGitCommand(command)) {
       return {
         allow: false,
         reason: 'PaceMaker Reproducible-Telemetry Gate: destructive git history mutation blocked during velocity auditing.',
@@ -67,6 +143,7 @@ function evaluateToolUse(input) {
 
 module.exports = {
   SIBLING_CREW_STORES,
+  isDestructiveGitCommand,
   evaluateToolUse,
 };
 

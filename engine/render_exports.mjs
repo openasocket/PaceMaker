@@ -116,6 +116,65 @@ function formatBytes(bytes) {
   return `${bytes} B`;
 }
 
+const MAX_HTML_META_READ_BYTES = 64 * 1024 * 1024;
+const MAX_VIDEO_UPLOAD_BYTES = 512 * 1024 * 1024;
+const MAX_CDP_STDERR_LINES = 200;
+
+/**
+ * Strictly O(N) extractor for `<script ... id="telemetry-data" ...>...</script>`
+ * (eliminates quadratic backtracking on repeated `<script ` tags).
+ */
+export function extractTelemetryScriptJson(html) {
+  if (typeof html !== 'string' || !html) return null;
+  const lower = html.toLowerCase();
+  let pos = 0;
+  while (pos < lower.length) {
+    const openIdx = lower.indexOf('<script', pos);
+    if (openIdx === -1) return null;
+    const tagEnd = lower.indexOf('>', openIdx + 7);
+    if (tagEnd === -1) return null;
+    const openTag = lower.slice(openIdx, tagEnd + 1);
+    if (openTag.includes('id="telemetry-data"') || openTag.includes("id='telemetry-data'")) {
+      const closeIdx = lower.indexOf('</script>', tagEnd + 1);
+      if (closeIdx === -1) return null;
+      return html.slice(tagEnd + 1, closeIdx);
+    }
+    pos = tagEnd + 1;
+  }
+  return null;
+}
+
+/**
+ * Strictly O(N) extractor for `<html ... data-style="social|corporate|personal" ...>`.
+ */
+export function extractHtmlDataStyle(html) {
+  if (typeof html !== 'string' || !html) return null;
+  const lower = html.toLowerCase();
+  let pos = 0;
+  while (pos < lower.length) {
+    const openIdx = lower.indexOf('<html', pos);
+    if (openIdx === -1) return null;
+    const after = lower[openIdx + 5];
+    if (after && !/\s|>/.test(after)) {
+      pos = openIdx + 5;
+      continue;
+    }
+    const tagEnd = lower.indexOf('>', openIdx + 5);
+    if (tagEnd === -1) return null;
+    const openTag = lower.slice(openIdx, tagEnd + 1);
+    for (const styleName of CONCRETE_STYLES) {
+      if (
+        openTag.includes(`data-style="${styleName}"`) ||
+        openTag.includes(`data-style='${styleName}'`)
+      ) {
+        return styleName;
+      }
+    }
+    pos = tagEnd + 1;
+  }
+  return null;
+}
+
 /**
  * Detect report output style and public_share_safe posture from embedded #telemetry-data JSON
  * in index.html (or cards.html / corporate-deck.html), <html data-style="...">, or presence of corporate-deck.html.
@@ -131,12 +190,18 @@ export function detectReportMeta(reportDir, explicitStyle = 'auto') {
 
   for (const candidate of ['index.html', 'cards.html', 'corporate-deck.html']) {
     const filePath = path.join(reportDir, candidate);
-    if (!fs.existsSync(filePath)) continue;
+    let st;
+    try {
+      st = fs.lstatSync(filePath);
+    } catch {
+      continue;
+    }
+    if (st.isSymbolicLink() || !st.isFile() || st.size > MAX_HTML_META_READ_BYTES) continue;
     try {
       const html = fs.readFileSync(filePath, 'utf8');
-      const jsonMatch = html.match(/<script[^>]*id="telemetry-data"[^>]*>([\s\S]*?)<\/script>/i);
-      if (jsonMatch && jsonMatch[1]) {
-        const parsed = JSON.parse(jsonMatch[1]);
+      const jsonBody = extractTelemetryScriptJson(html);
+      if (jsonBody) {
+        const parsed = JSON.parse(jsonBody);
         const meta = parsed?.meta || {};
         const policy = meta.privacy_policy || parsed?.privacy_policy || {};
         const rawMode = String(meta.privacy_mode || policy.privacy_mode || policy.mode || '').trim().toLowerCase();
@@ -158,9 +223,9 @@ export function detectReportMeta(reportDir, explicitStyle = 'auto') {
         break;
       }
       if (!detectedStyle) {
-        const attrMatch = html.match(/<html\b[^>]*\bdata-style=["'](social|corporate|personal)["']/i);
-        if (attrMatch && attrMatch[1]) {
-          detectedStyle = attrMatch[1].toLowerCase();
+        const attrStyle = extractHtmlDataStyle(html);
+        if (attrStyle) {
+          detectedStyle = attrStyle;
         }
       }
     } catch {
@@ -337,16 +402,26 @@ function startStaticServer(rootDir) {
           return;
         }
         uploadBytesWritten = 0;
+        let uploadAborted = false;
         const ws = fs.createWriteStream(uploadTargetPath);
         req.on('data', (chunk) => {
           uploadBytesWritten += chunk.length;
+          if (!uploadAborted && uploadBytesWritten > MAX_VIDEO_UPLOAD_BYTES) {
+            uploadAborted = true;
+            req.unpipe(ws);
+            ws.destroy();
+            res.writeHead(413, { 'Content-Type': 'text/plain' });
+            res.end('Payload Too Large');
+          }
         });
         req.pipe(ws);
         ws.on('finish', () => {
+          if (uploadAborted) return;
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ ok: true, bytes: uploadBytesWritten }));
         });
         ws.on('error', (err) => {
+          if (uploadAborted) return;
           res.writeHead(500, { 'Content-Type': 'text/plain' });
           res.end(String(err.message || 'Write failed'));
         });
@@ -415,7 +490,12 @@ class PipeCDPClient {
 
     child.stderr?.on('data', (chunk) => {
       const text = chunk.toString('utf8').trim();
-      if (text) this.stderrLines.push(text);
+      if (text) {
+        this.stderrLines.push(text);
+        if (this.stderrLines.length > MAX_CDP_STDERR_LINES) {
+          this.stderrLines.splice(0, this.stderrLines.length - MAX_CDP_STDERR_LINES);
+        }
+      }
     });
 
     readStream.on('data', (chunk) => this._onData(chunk));
@@ -771,18 +851,47 @@ async function capturePng(cdp, sessionId, outPath, baseRoot, options = {}) {
   };
 }
 
+function extractPdfUris(rawLatin) {
+  const uris = new Set();
+  const n = rawLatin.length;
+  let pos = 0;
+  while (pos < n) {
+    const idx = rawLatin.indexOf('/URI', pos);
+    if (idx === -1) break;
+    let i = idx + 4;
+    let ws = 0;
+    while (i < n && ws < 32 && (rawLatin[i] === ' ' || rawLatin[i] === '\t' || rawLatin[i] === '\r' || rawLatin[i] === '\n')) {
+      i += 1;
+      ws += 1;
+    }
+    if (i < n && rawLatin[i] === '(') {
+      const start = i + 1;
+      const closeIdx = rawLatin.indexOf(')', start);
+      if (closeIdx === -1) {
+        break;
+      }
+      if (closeIdx > start && closeIdx - start <= 2048) {
+        uris.add(rawLatin.slice(start, closeIdx));
+      }
+      pos = closeIdx + 1;
+    } else {
+      pos = i;
+    }
+  }
+  return [...uris];
+}
+
 export function inspectPdfBuffer(buf) {
   const headerOk = buf.length >= 8 && buf.subarray(0, 5).toString('ascii') === '%PDF-';
   const rawLatin = buf.toString('latin1');
   // Count PDF leaf page objects (/Type /Page but NOT /Type /Pages)
-  const pageMatches = rawLatin.match(/\/Type\s*\/Page\b(?!s)/g) || [];
-  const pagesCountMatches = [...rawLatin.matchAll(/\/Type\s*\/Pages\b[\s\S]{0,200}?\/Count\s+(\d+)/g)].map(
+  const pageMatches = rawLatin.match(/\/Type\s{0,32}\/Page\b(?!s)/g) || [];
+  const pagesCountMatches = [...rawLatin.matchAll(/\/Type\s{0,32}\/Pages\b[\s\S]{0,200}?\/Count\s{1,32}(\d+)/g)].map(
     (m) => Number(m[1])
   );
   const maxCatalogCount = pagesCountMatches.length > 0 ? Math.max(...pagesCountMatches) : null;
   const pageCount = pageMatches.length > 0 ? pageMatches.length : (maxCatalogCount ?? 0);
-  const uriMatches = [...rawLatin.matchAll(/\/URI\s*\(([^)]+)\)/g)].map((m) => m[1]);
-  const uris = [...new Set(uriMatches)];
+  const uris = extractPdfUris(rawLatin);
   return {
     pdf_header_verified: headerOk,
     page_count: pageCount,

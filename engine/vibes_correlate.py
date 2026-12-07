@@ -53,6 +53,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import time
 from typing import Any
 
 SCHEMA_VERSION = "1.0.0"
@@ -63,6 +64,9 @@ MIN_SUMMARY_BYTES = 512
 MAX_SUMMARY_BYTES_HARD_CAP = 8192
 
 MAX_SCAN_DEPTH = 4
+MAX_SCAN_DIRS = 50_000
+MAX_DISCOVERED_REPOS = 2_000
+SCAN_DEADLINE_SECONDS = 120.0
 GIT_TIMEOUT_SECONDS = 120
 MAX_CONFIG_BYTES = 1_048_576          # 1 MiB
 MAX_MANIFEST_BYTES = 33_554_432       # 32 MiB
@@ -174,10 +178,10 @@ PROGRAMMING_EXTENSIONS = frozenset({
 
 TEST_PATH_RE = re.compile(
     r"(?:^|/)(?:__tests__|tests?|spec|specs|e2e|integration|unit)(?:/|$)"
-    r"|(?:_test\.|\.test\.|\.spec\.|test_[^/]+$)",
+    r"|(?:_test\.|\.test\.|\.spec\.|(?<![A-Za-z0-9_])test_[^/]+$)",
     re.I,
 )
-CO_AUTHOR_RE = re.compile(r"^\s*Co-Authored-By:\s*(.+)$", re.I | re.M)
+CO_AUTHOR_RE = re.compile(r"^[ \t]*Co-Authored-By:[ \t]*([^\r\n]+)$", re.I | re.M)
 AI_TRAILER_HINT_RE = re.compile(
     r"\b(?:claude|anthropic|copilot|github-copilot|cursor|codex|openai|gemini|"
     r"antigravity|windsurf|codeium|aider|devin|swe-agent|grok|xai|opencode|"
@@ -226,17 +230,19 @@ BLOCKED_FIELD_PREFIXES = (
 
 # Sanitization & secret scrubbing patterns
 ANSI_ESCAPE_RE = re.compile(
-    r"\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])"
+    r"\x1b(?:\][^\x07\x1b]{0,4096}(?:\x07|\x1b\\)|\[[0-?]{0,64}[ -/]{0,16}[@-~]|[@-Z\\-_])"
 )
 BIDI_AND_INVISIBLE_RE = re.compile(
     r"[\u200b-\u200f\u202a-\u202e\u2060-\u2069\u061c\ufeff\U000e0000-\U000e007f]"
 )
 CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 WIRE_TAG_RE = re.compile(
-    r"\[\s*(?:PACEMAKER|CREW)(?:\s*(?:[-_]|->)\s*[A-Za-z0-9_.-]+)?(?:\s+[^\]]*)?\s*\]",
+    r"\[\s{0,16}(?:PACEMAKER|CREW)(?:(?=[\s_\->])[^\]]{0,512})?\]",
     re.I,
 )
-EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+EMAIL_RE = re.compile(
+    r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@(?:[A-Za-z0-9-]{1,63}\.){1,8}[A-Za-z]{2,24}(?![A-Za-z0-9-])"
+)
 URL_RE = re.compile(r"https?://[^\s<>\"']+", re.I)
 
 SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -245,7 +251,7 @@ SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("gitlab_pat", re.compile(r"\bglpat-[A-Za-z0-9_-]{10,}\b")),
     ("api_secret_key", re.compile(r"\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{12,}\b")),
     ("aws_access_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
-    ("pem_private_key", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
+    ("pem_private_key", re.compile(r"-----BEGIN [A-Z0-9 ]{0,64}PRIVATE KEY-----")),
     (
         "auth_header_token",
         re.compile(r"(?i)\b(?:bearer|private-token)\s+[A-Za-z0-9._~+/=-]{12,}\b"),
@@ -911,11 +917,43 @@ def _run_git(repo_path: pathlib.Path, args: list[str], *, timeout: int = GIT_TIM
     )
 
 
+def _normalize_brace_rename(raw_path: str) -> str:
+    """Replace git numstat `{old => new}` rename segments in strictly O(N) time."""
+    if "{" not in raw_path or " => " not in raw_path:
+        return raw_path
+    out: list[str] = []
+    pos = 0
+    n = len(raw_path)
+    while pos < n:
+        open_idx = raw_path.find("{", pos)
+        if open_idx == -1:
+            out.append(raw_path[pos:])
+            break
+        close_idx = raw_path.find("}", open_idx + 1)
+        if close_idx == -1:
+            out.append(raw_path[pos:])
+            break
+        next_open = raw_path.find("{", open_idx + 1, close_idx)
+        if next_open != -1:
+            out.append(raw_path[pos:next_open])
+            pos = next_open
+            continue
+        inner = raw_path[open_idx + 1 : close_idx]
+        arrow_idx = inner.find(" => ")
+        if arrow_idx == -1:
+            out.append(raw_path[pos : close_idx + 1])
+        else:
+            out.append(raw_path[pos:open_idx])
+            out.append(inner[arrow_idx + 4 :])
+        pos = close_idx + 1
+    return "".join(out)
+
+
 def _normalize_numstat_path(raw_path: str) -> str:
     p = raw_path.strip()
     if " => " in p:
         if "{" in p and "}" in p:
-            p = re.sub(r"\{[^{}]*? => ([^{}]*?)\}", r"\1", p)
+            p = _normalize_brace_rename(p)
         else:
             p = p.split(" => ", 1)[1]
     return _normalize_rel_path(p)
@@ -1631,18 +1669,29 @@ def discover_git_repos(
     *,
     exclude_names: set[str] | None = None,
     max_depth: int = MAX_SCAN_DEPTH,
+    max_dirs: int = MAX_SCAN_DIRS,
+    max_repos: int = MAX_DISCOVERED_REPOS,
+    deadline_seconds: float = SCAN_DEADLINE_SECONDS,
 ) -> list[dict[str, Any]]:
-    """Discover git repos across 1..N roots (up to depth 4), deduplicating overlapping roots & worktrees."""
+    """Discover git repos across 1..N roots (up to depth 4) with symlink refusal, inode cycle guard, and bounds."""
     excludes = {e.strip().lower() for e in (exclude_names or set()) if e.strip()}
     discovered: list[dict[str, Any]] = []
     seen_common_keys: set[str] = set()
+    seen_dir_inodes: set[tuple[int, int]] = set()
+    dirs_visited = 0
+    deadline = time.monotonic() + max(1.0, float(deadline_seconds))
+    limit_hit = False
 
     def _is_excluded_name(name: str) -> bool:
         return name.lower() in excludes
 
     def _register_repo(repo_dir: pathlib.Path, root_idx: int) -> None:
+        nonlocal limit_hit
         if repo_dir.is_symlink():
             raise SymlinkRefusalError(f"Refused symlink repository directory: {repo_dir.name}")
+        if len(discovered) >= max_repos:
+            limit_hit = True
+            return
         real_name = repo_dir.resolve().name or repo_dir.name
         if _is_excluded_name(real_name):
             return
@@ -1659,6 +1708,8 @@ def discover_git_repos(
         })
 
     for root_idx, root in enumerate(roots):
+        if limit_hit:
+            break
         if root.is_symlink():
             raise SymlinkRefusalError(f"Refused symlink root directory: {root.name}")
         if not root.exists() or not root.is_dir():
@@ -1672,10 +1723,23 @@ def discover_git_repos(
             _register_repo(root, root_idx)
             continue
 
-        # Breadth-first bounded directory walk (never follows symlinks)
+        # Breadth-first bounded directory walk (never follows symlinks; tracks (dev, ino) cycles)
         queue: collections.deque[tuple[pathlib.Path, int]] = collections.deque([(root, 0)])
-        while queue:
+        while queue and not limit_hit:
             cur, depth = queue.popleft()
+            dirs_visited += 1
+            if dirs_visited > max_dirs or time.monotonic() > deadline:
+                limit_hit = True
+                break
+            try:
+                cur_st = os.lstat(cur)
+                if cur_st.st_ino != 0:
+                    inode_key = (cur_st.st_dev, cur_st.st_ino)
+                    if inode_key in seen_dir_inodes:
+                        continue
+                    seen_dir_inodes.add(inode_key)
+            except OSError:
+                continue
             if depth >= max_depth:
                 continue
             try:
@@ -1683,6 +1747,8 @@ def discover_git_repos(
             except OSError:
                 continue
             for child in entries:
+                if limit_hit:
+                    break
                 if child.is_symlink():
                     continue
                 if not child.is_dir():
@@ -2268,14 +2334,30 @@ def build_bounded_summary(
     def _byte_len(obj: dict[str, Any]) -> int:
         return len(json.dumps(obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8")) + 1
 
-    # Progressive compaction until strictly <= cap UTF-8 bytes (including trailing newline)
-    while _byte_len(summary) > cap and summary["repos"]:
-        summary["repos"].pop()
-        summary["repos_omitted_for_budget"] += 1
+    def _trim_list_binary(container: dict[str, Any], list_key: str, omitted_key: str) -> None:
+        items = container.get(list_key)
+        if not isinstance(items, list) or not items or _byte_len(summary) <= cap:
+            return
+        orig = list(items)
+        orig_len = len(orig)
+        base_omitted = int(container.get(omitted_key, 0) or 0)
+        lo, hi = 0, orig_len - 1
+        best = 0
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            container[list_key] = orig[:mid]
+            container[omitted_key] = base_omitted + (orig_len - mid)
+            if _byte_len(summary) <= cap:
+                best = mid
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        container[list_key] = orig[:best]
+        container[omitted_key] = base_omitted + (orig_len - best)
 
-    while _byte_len(summary) > cap and summary["portfolio"]["model_tool_breakdown"]:
-        summary["portfolio"]["model_tool_breakdown"].pop()
-        summary["portfolio"]["models_omitted_for_budget"] += 1
+    # Progressive compaction via O(N log N) binary search until strictly <= cap UTF-8 bytes
+    _trim_list_binary(summary, "repos", "repos_omitted_for_budget")
+    _trim_list_binary(summary["portfolio"], "model_tool_breakdown", "models_omitted_for_budget")
 
     if _byte_len(summary) > cap:
         for drop_key in ("out_path", "window", "verification"):

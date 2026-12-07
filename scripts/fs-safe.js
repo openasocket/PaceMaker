@@ -92,27 +92,53 @@ function assertNoAncestorSymlinks(targetPath, label = 'path', stopDir = null) {
   }
 }
 
+const MAX_TREE_DEPTH = 64;
+const MAX_TREE_ENTRIES = 100_000;
+
 /**
  * Walk an existing directory tree iteratively with `fs.lstatSync` (never following
  * symlinks) and throw immediately if the root or any nested file/subdirectory is a symlink.
+ * Guards against directory cycles via `(dev, ino)` tracking and runaway depth/entry bounds.
  * Returns `null` if `rootPath` does not exist (`ENOENT`).
  */
-function assertNoSymlinksInTree(rootPath, label = 'directory tree') {
+function assertNoSymlinksInTree(
+  rootPath,
+  label = 'directory tree',
+  { maxDepth = MAX_TREE_DEPTH, maxEntries = MAX_TREE_ENTRIES } = {}
+) {
   const rootStat = assertNotSymlinkIfExists(rootPath, label);
   if (!rootStat || !rootStat.isDirectory()) return rootStat;
 
-  const stack = [path.resolve(rootPath)];
+  const seenDirs = new Set();
+  if (typeof rootStat.dev === 'number' && typeof rootStat.ino === 'number' && rootStat.ino !== 0) {
+    seenDirs.add(`${rootStat.dev}:${rootStat.ino}`);
+  }
+  const stack = [{ dir: path.resolve(rootPath), depth: 0 }];
+  let inspected = 0;
+
   while (stack.length > 0) {
-    const currentDir = stack.pop();
+    const { dir: currentDir, depth } = stack.pop();
+    if (depth > maxDepth) {
+      throw new Error(`Exceeded maximum directory depth (${maxDepth}) while checking ${label}: ${currentDir}`);
+    }
     const entries = fs.readdirSync(currentDir).sort().reverse();
     for (const entryName of entries) {
+      inspected += 1;
+      if (inspected > maxEntries) {
+        throw new Error(`Exceeded maximum entry limit (${maxEntries}) while checking ${label}: ${rootPath}`);
+      }
       const entryPath = path.join(currentDir, entryName);
       const st = fs.lstatSync(entryPath);
       if (st.isSymbolicLink()) {
         throw new Error(`Refused nested symlink in ${label}: ${entryPath}`);
       }
       if (st.isDirectory()) {
-        stack.push(entryPath);
+        if (typeof st.dev === 'number' && typeof st.ino === 'number' && st.ino !== 0) {
+          const dirKey = `${st.dev}:${st.ino}`;
+          if (seenDirs.has(dirKey)) continue;
+          seenDirs.add(dirKey);
+        }
+        stack.push({ dir: entryPath, depth: depth + 1 });
       }
     }
   }

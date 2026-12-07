@@ -67,6 +67,7 @@ MAX_SUMMARY_BYTES_HARD_CAP = 8192
 MAX_CONNECTOR_RESPONSE_BYTES = 16384
 MAX_API_PAGE_BYTES = 262144
 MAX_LOCAL_JSON_BYTES = 10_000_000
+MAX_WALK_NODES = 2_000_000
 HTTP_TIMEOUT_SECONDS = 15
 CLI_TIMEOUT_SECONDS = 20
 
@@ -166,23 +167,25 @@ SAFE_SOURCE_RE = re.compile(r"[^a-z0-9:_-]+")
 
 # Sanitization patterns
 ANSI_ESCAPE_RE = re.compile(
-    r"\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])"
+    r"\x1b(?:\][^\x07\x1b]{0,4096}(?:\x07|\x1b\\)|\[[0-?]{0,64}[ -/]{0,16}[@-~]|[@-Z\\-_])"
 )
 BIDI_AND_INVISIBLE_RE = re.compile(
     r"[\u200b-\u200f\u202a-\u202e\u2060-\u2069\u061c\ufeff\U000e0000-\U000e007f]"
 )
 CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
-FENCE_TAG_RE = re.compile(r"<\s*/?\s*untrusted_external_human_data\b[^>]*>", re.I)
-FENCE_FRAGMENT_RE = re.compile(r"<\s*/?\s*untrusted_external_human_data", re.I)
+FENCE_TAG_RE = re.compile(r"<\s{0,16}(?:/\s{0,16})?untrusted_external_human_data\b[^<>]{0,256}>", re.I)
+FENCE_FRAGMENT_RE = re.compile(r"<\s{0,16}(?:/\s{0,16})?untrusted_external_human_data", re.I)
 FENCE_WRAPPED_RE = re.compile(
     r'^<untrusted_external_human_data source="([a-z0-9:_-]+)">(.*)</untrusted_external_human_data>$',
     re.S,
 )
 WIRE_TAG_RE = re.compile(
-    r"\[\s*(?:PACEMAKER|CREW)(?:\s*(?:[-_]|->)\s*[A-Za-z0-9_.-]+)?(?:\s+[^\]]*)?\s*\]",
+    r"\[\s{0,16}(?:PACEMAKER|CREW)(?:(?=[\s_\->])[^\]]{0,512})?\]",
     re.I,
 )
-EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+EMAIL_RE = re.compile(
+    r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@(?:[A-Za-z0-9-]{1,63}\.){1,8}[A-Za-z]{2,24}(?![A-Za-z0-9-])"
+)
 URL_RE = re.compile(r"https?://[^\s<>\"']+", re.I)
 
 SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -191,7 +194,7 @@ SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("gitlab_pat", re.compile(r"\bglpat-[A-Za-z0-9_-]{10,}\b")),
     ("api_secret_key", re.compile(r"\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{12,}\b")),
     ("aws_access_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
-    ("pem_private_key", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
+    ("pem_private_key", re.compile(r"-----BEGIN [A-Z0-9 ]{0,64}PRIVATE KEY-----")),
     (
         "auth_header_token",
         re.compile(r"(?i)\b(?:bearer|private-token)\s+[A-Za-z0-9._~+/=-]{12,}\b"),
@@ -1513,16 +1516,30 @@ def _unavailable_repo_report(
     }
 
 
-def _iter_strings(obj: Any) -> list[str]:
+def _iter_strings(obj: Any, *, max_nodes: int = MAX_WALK_NODES) -> list[str]:
     out: list[str] = []
-    if isinstance(obj, str):
-        out.append(obj)
-    elif isinstance(obj, dict):
-        for v in obj.values():
-            out.extend(_iter_strings(v))
-    elif isinstance(obj, list):
-        for item in obj:
-            out.extend(_iter_strings(item))
+    stack: list[Any] = [obj]
+    seen: set[int] = set()
+    nodes = 0
+    while stack:
+        cur = stack.pop()
+        nodes += 1
+        if nodes > max_nodes:
+            break
+        if isinstance(cur, str):
+            out.append(cur)
+        elif isinstance(cur, dict):
+            oid = id(cur)
+            if oid in seen:
+                continue
+            seen.add(oid)
+            stack.extend(cur.values())
+        elif isinstance(cur, (list, tuple)):
+            oid = id(cur)
+            if oid in seen:
+                continue
+            seen.add(oid)
+            stack.extend(cur)
     return out
 
 
@@ -1652,10 +1669,23 @@ def build_bounded_summary(
         # Reserve 1 byte for trailing newline when printed to stdout
         return len(json.dumps(obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8")) + 1
 
-    # Progressive compaction until strictly <= cap UTF-8 bytes (including trailing newline)
-    while _byte_len(summary) > cap and summary["repos"]:
-        summary["repos"].pop()
-        summary["repos_omitted_for_budget"] += 1
+    # Progressive compaction via O(N log N) binary search until strictly <= cap UTF-8 bytes
+    if summary["repos"] and _byte_len(summary) > cap:
+        orig_repos = list(summary["repos"])
+        orig_len = len(orig_repos)
+        lo, hi = 0, orig_len - 1
+        best = 0
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            summary["repos"] = orig_repos[:mid]
+            summary["repos_omitted_for_budget"] = orig_len - mid
+            if _byte_len(summary) <= cap:
+                best = mid
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        summary["repos"] = orig_repos[:best]
+        summary["repos_omitted_for_budget"] = orig_len - best
 
     if _byte_len(summary) > cap:
         summary.pop("connectors", None)

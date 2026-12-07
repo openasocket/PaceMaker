@@ -91,7 +91,7 @@ ALLOWED_CLI_ENV_KEYS = frozenset({
 })
 
 ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
+ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]{0,64}[a-zA-Z]")
 CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 BIDI_RE = re.compile(r"[\u202a-\u202e\u2066-\u2069\u200e\u200f\ufeff]")
 
@@ -644,80 +644,133 @@ def _strip_single_quoted_literals(sql: str) -> str:
     return "".join(out)
 
 
+def _read_sql_single_quoted_literal_at(text: str, start_idx: int) -> tuple[str | None, int]:
+    """Read a SQL single-quoted literal `'...'` (with `''` escapes) at `start_idx` in O(len)."""
+    n = len(text)
+    if start_idx >= n or text[start_idx] != "'":
+        return None, start_idx
+    chars: list[str] = []
+    i = start_idx + 1
+    while i < n:
+        ch = text[i]
+        if ch == "'":
+            if i + 1 < n and text[i + 1] == "'":
+                chars.append("'")
+                i += 2
+                continue
+            return "".join(chars), i + 1
+        chars.append(ch)
+        i += 1
+    return None, start_idx
+
+
 def _extract_copy_direction_and_targets(sql_variant: str) -> tuple[bool, list[str]]:
     """
-    Inspect top-level (paren depth 0) tokens after COPY.
+    Strictly O(N) single-pass inspector for top-level (paren depth 0) tokens in COPY statements.
     Returns (has_top_level_from, list_of_copy_to_targets).
     """
     has_from = False
     targets: list[str] = []
-    for m in COPY_ANY_RE.finditer(sql_variant):
-        rest = sql_variant[m.end():]
-        depth = 0
-        i = 0
-        n = len(rest)
-        in_sq = False
-        in_dq = False
-        top_chars: list[str] = []
-        while i < n:
-            ch = rest[i]
-            if in_sq:
-                if depth == 0:
-                    top_chars.append(ch)
-                if ch == "'":
-                    if i + 1 < n and rest[i + 1] == "'":
-                        if depth == 0:
-                            top_chars.append("'")
-                        i += 2
-                        continue
-                    in_sq = False
-                i += 1
-                continue
-            if in_dq:
-                if ch == '"':
-                    if i + 1 < n and rest[i + 1] == '"':
-                        i += 2
-                        continue
-                    if depth == 0:
-                        top_chars.append('"')
-                    in_dq = False
-                i += 1
-                continue
+    n = len(sql_variant)
+
+    # Pass 1: split sql_variant into top-level (depth 0) statement segments once in O(N).
+    top_statements: list[str] = []
+    cur_chars: list[str] = []
+    depth = 0
+    in_sq = False
+    in_dq = False
+    i = 0
+    while i < n:
+        ch = sql_variant[i]
+        if in_sq:
+            if depth == 0:
+                cur_chars.append(ch)
             if ch == "'":
-                in_sq = True
-                if depth == 0:
-                    top_chars.append(ch)
-            elif ch == '"':
-                in_dq = True
-                if depth == 0:
-                    top_chars.append('"')
-            elif ch == "(":
-                depth += 1
-                if depth == 1:
-                    top_chars.append(" ")
-            elif ch == ")":
-                depth = max(0, depth - 1)
-                if depth == 0:
-                    top_chars.append(" ")
-            elif ch == ";" and depth == 0:
-                break
-            else:
-                if depth == 0:
-                    top_chars.append(ch)
+                if i + 1 < n and sql_variant[i + 1] == "'":
+                    if depth == 0:
+                        cur_chars.append("'")
+                    i += 2
+                    continue
+                in_sq = False
             i += 1
-        top_sql = "".join(top_chars)
-        top_unquoted = _strip_single_quoted_literals(top_sql)
-        if re.search(r"\bFROM\b", top_unquoted, re.I):
+            continue
+        if in_dq:
+            if ch == '"':
+                if i + 1 < n and sql_variant[i + 1] == '"':
+                    i += 2
+                    continue
+                if depth == 0:
+                    cur_chars.append('"')
+                in_dq = False
+            i += 1
+            continue
+        if ch == "'":
+            in_sq = True
+            if depth == 0:
+                cur_chars.append(ch)
+        elif ch == '"':
+            in_dq = True
+            if depth == 0:
+                cur_chars.append('"')
+        elif ch == "(":
+            depth += 1
+            if depth == 1:
+                cur_chars.append(" ")
+        elif ch == ")":
+            depth = max(0, depth - 1)
+            if depth == 0:
+                cur_chars.append(" ")
+        elif ch == ";" and depth == 0:
+            if cur_chars:
+                top_statements.append("".join(cur_chars))
+                cur_chars = []
+        else:
+            if depth == 0:
+                cur_chars.append(ch)
+        i += 1
+    if cur_chars:
+        top_statements.append("".join(cur_chars))
+
+    # Pass 2: inspect each statement that has a top-level COPY at most once (total O(N)).
+    to_kw_re = re.compile(r"\bTO\b[ \t\r\n]*", re.I)
+    from_kw_re = re.compile(r"\bFROM\b", re.I)
+    for stmt in top_statements:
+        stmt_unquoted = _strip_single_quoted_literals(stmt)
+        if not COPY_ANY_RE.search(stmt_unquoted):
+            continue
+        # Locate the first unquoted COPY keyword in `stmt`
+        m_copy = COPY_ANY_RE.search(stmt)
+        if not m_copy:
+            continue
+        after_copy = stmt[m_copy.end():]
+        after_copy_unquoted = _strip_single_quoted_literals(after_copy)
+        if from_kw_re.search(after_copy_unquoted):
             has_from = True
-        for m_to_kw in re.finditer(r"\bTO\b\s*", top_sql, re.I):
-            after_to = top_sql[m_to_kw.end():]
-            m_sq = re.match(r"'((?:''|[^'])*)'", after_to)
-            if not m_sq:
+        # Walk TO tokens outside single quotes in strictly O(len(after_copy))
+        pos = 0
+        alen = len(after_copy)
+        while pos < alen:
+            c = after_copy[pos]
+            if c == "'":
+                _, next_pos = _read_sql_single_quoted_literal_at(after_copy, pos)
+                pos = next_pos if next_pos > pos else pos + 1
+                continue
+            m_to = to_kw_re.search(after_copy, pos)
+            if not m_to:
+                break
+            # Skip any single-quoted string starting before m_to.start()
+            sq_before = after_copy.find("'", pos, m_to.start())
+            if sq_before != -1:
+                _, next_pos = _read_sql_single_quoted_literal_at(after_copy, sq_before)
+                pos = next_pos if next_pos > sq_before else sq_before + 1
+                continue
+            dest, next_pos = _read_sql_single_quoted_literal_at(after_copy, m_to.end())
+            if dest is None:
                 raise EnclaveSecurityError(
                     "Enclave SQL guard requires COPY ... TO target to be a single-quoted string literal"
                 )
-            dest = m_sq.group(1).replace("''", "'").strip()
-            targets.append(dest)
+            targets.append(dest.strip())
+            pos = next_pos
     return has_from, targets
 
 
@@ -2755,6 +2808,30 @@ def build_bounded_response(
     def _byte_len(obj: dict[str, Any]) -> int:
         return len(json.dumps(obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8")) + 1
 
+    def _trim_list_binary(container: dict[str, Any], key: str, omitted_key: str) -> None:
+        items = container.get(key)
+        if not isinstance(items, list) or not items or _byte_len(summary) <= cap:
+            return
+        orig = list(items)
+        orig_len = len(orig)
+        lo, hi = 0, orig_len - 1
+        best = 0
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            container[key] = orig[:mid]
+            container[omitted_key] = orig_len - mid
+            if _byte_len(summary) <= cap:
+                best = mid
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        container[key] = orig[:best]
+        omitted = orig_len - best
+        if omitted:
+            container[omitted_key] = omitted
+        else:
+            container.pop(omitted_key, None)
+
     result = summary.get("result")
     if isinstance(result, dict):
         trimmable_lists = (
@@ -2766,24 +2843,9 @@ def build_bounded_response(
             "by_tool_model",
         )
         for key in trimmable_lists:
-            items = result.get(key)
-            if not isinstance(items, list):
-                continue
-            omitted = 0
-            while _byte_len(summary) > cap and items:
-                items.pop()
-                omitted += 1
-            if omitted:
-                result[f"{key}_omitted_for_budget"] = omitted
+            _trim_list_binary(result, key, f"{key}_omitted_for_budget")
 
-    warnings = summary.get("warnings")
-    if isinstance(warnings, list):
-        w_omitted = 0
-        while _byte_len(summary) > cap and warnings:
-            warnings.pop()
-            w_omitted += 1
-        if w_omitted:
-            summary["warnings_omitted_for_budget"] = w_omitted
+    _trim_list_binary(summary, "warnings", "warnings_omitted_for_budget")
 
     if _byte_len(summary) > cap:
         for drop_key in ("out_path", "db_path", "duckdb_version", "verification", "table_counts"):
