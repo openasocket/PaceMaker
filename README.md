@@ -33,6 +33,10 @@
   Every claim traces back to 4 SHA-deduplicated telemetry layers, a <code>1.0×</code> self-baseline (or honest <code>baseline_only</code>), and a 6-signal Crew Quality Radar.
 </p>
 
+| Default Persona: **Cadence Carl** (`/pacemaker persona carl`) | Companion Persona: **Cadence Clara** (`/pacemaker persona clara`) |
+| :---: | :---: |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="assets/seal-dark.png"><source media="(prefers-color-scheme: light)" srcset="assets/seal.png"><img src="assets/seal.png" width="210" height="210" alt="PaceMaker Cadence Carl 4-Gate Verification Seal"></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="assets/seal-clara-dark.png"><source media="(prefers-color-scheme: light)" srcset="assets/seal-clara.png"><img src="assets/seal-clara.png" width="210" height="210" alt="PaceMaker Cadence Clara 4-Gate Verification Seal"></picture> |
+
 ---
 
 ## How It Works: Step 0 Intake & 4 Non-Negotiable Gates
@@ -233,7 +237,7 @@ Supported video formats: `landscape` (`1920×1080`, default 16:9 zero-black-bars
 ## Verification, Testing & Safety Guarantees
 
 ```bash
-# Full Node test suite (16 tests in test/pacemaker.test.js)
+# Full Node test suite (17 tests in test/pacemaker.test.js)
 npm test
 
 # Python engine self-tests
@@ -257,8 +261,10 @@ All on-disk visual assets in `assets/` (plus root [`favicon.ico`](favicon.ico)) 
 | **Dual Persona Hero** | — | [`assets/hero-dual-dark.png`](assets/hero-dual-dark.png) | `1376×768` PNG (HiDPI) |
 | **Single Hero Banner** | — | [`assets/hero-dark.png`](assets/hero-dark.png) | `1376×768` PNG (HiDPI) |
 | **Alter Ego Portraits** | — | [`assets/carl-dark.png`](assets/carl-dark.png) · [`assets/clara-dark.png`](assets/clara-dark.png) | `1024×1024` PNG (HiDPI) each |
+| **Die-Cut Sticker Portraits** | [`assets/carl-sticker.png`](assets/carl-sticker.png) · [`assets/clara-sticker.png`](assets/clara-sticker.png) | *(transparent RGBA universal)* | `1024×1024` transparent RGBA PNG each |
 | **Verified Badge** | [`assets/badge.svg`](assets/badge.svg) | [`assets/badge-dark.svg`](assets/badge-dark.svg) | `468×32` SVG (adaptive `<picture>`) |
-| **Built with Crew Seal** | [`assets/seal.svg`](assets/seal.svg) | [`assets/seal-dark.svg`](assets/seal-dark.svg) | `160×160` SVG |
+| **4-Gate Verification Seal (Default / Carl)** | [`assets/seal.png`](assets/seal.png) · [`assets/seal.svg`](assets/seal.svg) · [`assets/seal-light.png`](assets/seal-light.png) · [`assets/seal-light.svg`](assets/seal-light.svg) · [`assets/seal-carl.png`](assets/seal-carl.png) · [`assets/seal-carl.svg`](assets/seal-carl.svg) · [`assets/seal-carl-light.png`](assets/seal-carl-light.png) · [`assets/seal-carl-light.svg`](assets/seal-carl-light.svg) | [`assets/seal-dark.png`](assets/seal-dark.png) · [`assets/seal-dark.svg`](assets/seal-dark.svg) · [`assets/seal-carl-dark.png`](assets/seal-carl-dark.png) · [`assets/seal-carl-dark.svg`](assets/seal-carl-dark.svg) | `512×512` serrated tax-stamp medallion PNG &amp; SVG (exact parity; light-identity default; rebuilt via [`scripts/build-assets.py`](scripts/build-assets.py)) |
+| **4-Gate Verification Seal (Clara)** | [`assets/seal-clara.png`](assets/seal-clara.png) · [`assets/seal-clara.svg`](assets/seal-clara.svg) · [`assets/seal-clara-light.png`](assets/seal-clara-light.png) · [`assets/seal-clara-light.svg`](assets/seal-clara-light.svg) | [`assets/seal-clara-dark.png`](assets/seal-clara-dark.png) · [`assets/seal-clara-dark.svg`](assets/seal-clara-dark.svg) | `512×512` serrated tax-stamp medallion PNG &amp; SVG (exact parity; light-identity default) |
 | **App Icon & Favicons** | [`assets/icon.svg`](assets/icon.svg) | [`assets/favicon.ico`](assets/favicon.ico) · [`favicon.ico`](favicon.ico) | `128×128` viewBox SVG · `16×16 / 32×32 / 48×48` ICO |
 
 ---

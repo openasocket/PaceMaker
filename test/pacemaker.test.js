@@ -6,6 +6,7 @@ const { EventEmitter } = require('node:events');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const zlib = require('node:zlib');
 const { execFileSync } = require('node:child_process');
 const { pathToFileURL } = require('node:url');
 
@@ -1832,4 +1833,157 @@ test('persona & agent instruction files enforce Crew git commit trailer, bullete
   assert.ok(activeRules.includes('Crew: PaceMaker <https://thecrewis.here/pacemaker>'));
   assert.ok(activeRules.includes('CREW_GIT_TRAILERS=0'));
   assert.ok(activeRules.includes('--generate-notes'));
+});
+
+function decodeRgbaPng(buf) {
+  const sig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  assert.ok(buf.subarray(0, 8).equals(sig), 'Invalid PNG signature');
+  let offset = 8;
+  let width = 0;
+  let height = 0;
+  let bitDepth = 0;
+  let colorType = 0;
+  const idatChunks = [];
+  while (offset + 12 <= buf.length) {
+    const length = buf.readUInt32BE(offset);
+    const type = buf.subarray(offset + 4, offset + 8).toString('ascii');
+    const data = buf.subarray(offset + 8, offset + 8 + length);
+    offset += 12 + length;
+    if (type === 'IHDR') {
+      width = data.readUInt32BE(0);
+      height = data.readUInt32BE(4);
+      bitDepth = data[8];
+      colorType = data[9];
+    } else if (type === 'IDAT') {
+      idatChunks.push(data);
+    } else if (type === 'IEND') {
+      break;
+    }
+  }
+  assert.equal(bitDepth, 8, 'Expected 8-bit PNG');
+  assert.equal(colorType, 6, 'Expected RGBA (colorType 6) PNG');
+  const raw = zlib.inflateSync(Buffer.concat(idatChunks));
+  const bpp = 4;
+  const stride = width * bpp;
+  const pixels = Buffer.alloc(height * stride);
+  const paeth = (a, b, c) => {
+    const p = a + b - c;
+    const pa = Math.abs(p - a);
+    const pb = Math.abs(p - b);
+    const pc = Math.abs(p - c);
+    return pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+  };
+  for (let y = 0; y < height; y++) {
+    const filter = raw[y * (stride + 1)];
+    const rowIn = y * (stride + 1) + 1;
+    const rowOut = y * stride;
+    for (let x = 0; x < stride; x++) {
+      const val = raw[rowIn + x];
+      const a = x >= bpp ? pixels[rowOut + x - bpp] : 0;
+      const b = y > 0 ? pixels[rowOut - stride + x] : 0;
+      const c = x >= bpp && y > 0 ? pixels[rowOut - stride + x - bpp] : 0;
+      let recon = val;
+      if (filter === 1) recon = (val + a) & 0xff;
+      else if (filter === 2) recon = (val + b) & 0xff;
+      else if (filter === 3) recon = (val + ((a + b) >> 1)) & 0xff;
+      else if (filter === 4) recon = (val + paeth(a, b, c)) & 0xff;
+      pixels[rowOut + x] = recon;
+    }
+  }
+  const pixelAt = (x, y) => {
+    const i = (y * width + x) * 4;
+    return [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]];
+  };
+  return { width, height, pixelAt };
+}
+
+test('canonical 512x512 serrated tax-stamp verification seals: Light-identity polarity, dual-variant twins, PNG/SVG parity & README links', () => {
+  const assetsDir = path.join(ROOT, 'assets');
+  assert.ok(fs.existsSync(path.join(ROOT, 'scripts', 'build-assets.py')), 'Missing scripts/build-assets.py');
+
+  // Canonical die-cut sticker portraits exist with transparent corners
+  for (const stickerName of ['carl-sticker.png', 'clara-sticker.png']) {
+    const stickerPath = path.join(assetsDir, stickerName);
+    assert.ok(fs.existsSync(stickerPath), `Missing ${stickerName}`);
+    const decoded = decodeRgbaPng(fs.readFileSync(stickerPath));
+    assert.equal(decoded.width, 1024, `${stickerName} width must be 1024`);
+    assert.equal(decoded.height, 1024, `${stickerName} height must be 1024`);
+    assert.equal(decoded.pixelAt(0, 0)[3], 0, `${stickerName} outer background must be transparent`);
+  }
+
+  const sealStems = [
+    'seal',
+    'seal-light',
+    'seal-dark',
+    'seal-carl',
+    'seal-carl-light',
+    'seal-carl-dark',
+    'seal-clara',
+    'seal-clara-light',
+    'seal-clara-dark',
+  ];
+
+  const pngBytes = {};
+  const svgTexts = {};
+
+  for (const stem of sealStems) {
+    const pngPath = path.join(assetsDir, `${stem}.png`);
+    const svgPath = path.join(assetsDir, `${stem}.svg`);
+    assert.ok(fs.existsSync(pngPath), `Missing assets/${stem}.png`);
+    assert.ok(fs.existsSync(svgPath), `Missing assets/${stem}.svg`);
+
+    const pBuf = fs.readFileSync(pngPath);
+    const sTxt = fs.readFileSync(svgPath, 'utf8');
+    pngBytes[stem] = pBuf;
+    svgTexts[stem] = sTxt;
+
+    // 1. Exact 512x512 RGBA PNG + transparent outer canvas outside serrated rosette
+    const decoded = decodeRgbaPng(pBuf);
+    assert.equal(decoded.width, 512, `${stem}.png must be 512px wide`);
+    assert.equal(decoded.height, 512, `${stem}.png must be 512px tall`);
+    for (const [cx, cy] of [[0, 0], [511, 0], [0, 511], [511, 511]]) {
+      assert.equal(decoded.pixelAt(cx, cy)[3], 0, `${stem}.png corner (${cx},${cy}) must be transparent`);
+    }
+
+    // 2. Polarity-matched centerpiece medallion surface backdrop
+    const [sr, sg, sb, sa] = decoded.pixelAt(140, 256);
+    assert.equal(sa, 255, `${stem}.png medallion surface must be opaque`);
+    const luma = 0.2126 * sr + 0.7152 * sg + 0.0722 * sb;
+    if (stem.endsWith('-dark')) {
+      assert.ok(luma < 60, `${stem}.png dark medallion surface should be dark (got luma ${luma.toFixed(1)})`);
+    } else {
+      assert.ok(luma > 200, `${stem}.png light medallion surface should be warm light parchment (got luma ${luma.toFixed(1)})`);
+    }
+
+    // 3. Exact PNG/SVG parity (viewBox 0 0 512 512, embedded PNG matches disk PNG byte-for-byte)
+    assert.match(sTxt, /viewBox="0 0 512 512"/, `${stem}.svg must declare viewBox="0 0 512 512"`);
+    assert.match(sTxt, /width="512"/, `${stem}.svg must declare width="512"`);
+    assert.match(sTxt, /height="512"/, `${stem}.svg must declare height="512"`);
+    const dataMatch = sTxt.match(/href="data:image\/png;base64,([A-Za-z0-9+/=]+)"/);
+    assert.ok(dataMatch, `${stem}.svg must embed lossless PNG artwork`);
+    const embedded = Buffer.from(dataMatch[1], 'base64');
+    assert.ok(embedded.equals(pBuf), `${stem}.svg embedded PNG must match ${stem}.png byte-for-byte`);
+  }
+
+  // 4. Light-identity + Dual-variant polarity contract
+  assert.ok(pngBytes['seal'].equals(pngBytes['seal-light']), 'seal.png must equal seal-light.png (Light-identity default)');
+  assert.ok(pngBytes['seal'].equals(pngBytes['seal-carl']), 'seal.png must equal seal-carl.png (Carl default)');
+  assert.ok(pngBytes['seal'].equals(pngBytes['seal-carl-light']), 'seal.png must equal seal-carl-light.png');
+  assert.ok(pngBytes['seal-dark'].equals(pngBytes['seal-carl-dark']), 'seal-dark.png must equal seal-carl-dark.png');
+  assert.ok(pngBytes['seal-clara'].equals(pngBytes['seal-clara-light']), 'seal-clara.png must equal seal-clara-light.png');
+  assert.equal(svgTexts['seal'], svgTexts['seal-light'], 'seal.svg must equal seal-light.svg');
+  assert.equal(svgTexts['seal'], svgTexts['seal-carl'], 'seal.svg must equal seal-carl.svg');
+  assert.equal(svgTexts['seal-dark'], svgTexts['seal-carl-dark'], 'seal-dark.svg must equal seal-carl-dark.svg');
+  assert.equal(svgTexts['seal-clara'], svgTexts['seal-clara-light'], 'seal-clara.svg must equal seal-clara-light.svg');
+  assert.ok(!pngBytes['seal'].equals(pngBytes['seal-dark']), 'Light and dark seals must be distinct');
+  assert.ok(!pngBytes['seal'].equals(pngBytes['seal-clara']), 'Carl and Clara seals must be distinct');
+
+  // 5. README.md references adaptive <picture> dark/light 210x210 seals and updated 512x512 dimensions
+  const readme = fs.readFileSync(path.join(ROOT, 'README.md'), 'utf8');
+  assert.ok(readme.includes('srcset="assets/seal-dark.png"'), 'README must wire dark seal in <picture>');
+  assert.ok(readme.includes('srcset="assets/seal.png"'), 'README must wire light default seal in <picture>');
+  assert.ok(readme.includes('srcset="assets/seal-clara-dark.png"'), 'README must wire dark Clara seal in <picture>');
+  assert.ok(readme.includes('srcset="assets/seal-clara.png"'), 'README must wire light Clara seal in <picture>');
+  assert.ok(readme.includes('width="210" height="210"'), 'README seals must render at square 210x210');
+  assert.ok(!readme.includes('`160×160` SVG'), 'README must not retain stale 160x160 seal dimensions');
 });

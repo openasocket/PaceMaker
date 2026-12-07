@@ -25,6 +25,7 @@
     ".opencode/",
     "agents/",
     "assets/*.svg",
+    "assets/seal*.png",
     "engine/",
     "hooks/",
     "pi-extension/",
@@ -44,6 +45,7 @@
   "scripts": {
     "test": "node --test test/*.test.js",
     "sync": "node scripts/install-all.js",
+    "assets:build": "uv run --with pillow python3 scripts/build-assets.py",
     "check:tools": "node scripts/install-tools.js --check",
     "install:tools": "node scripts/install-tools.js"
   }
