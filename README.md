@@ -259,7 +259,7 @@ All on-disk visual assets in `assets/` (plus root [`favicon.ico`](favicon.ico)) 
 | **Alter Ego Portraits** | — | [`assets/carl-dark.png`](assets/carl-dark.png) · [`assets/clara-dark.png`](assets/clara-dark.png) | `1024×1024` PNG (HiDPI) each |
 | **Verified Badge** | [`assets/badge.svg`](assets/badge.svg) | [`assets/badge-dark.svg`](assets/badge-dark.svg) | `468×32` SVG (adaptive `<picture>`) |
 | **Built with Crew Seal** | [`assets/seal.svg`](assets/seal.svg) | [`assets/seal-dark.svg`](assets/seal-dark.svg) | `160×160` SVG |
-| **App Icon & Favicons** | [`assets/icon.svg`](assets/icon.svg) | [`assets/favicon.ico`](assets/favicon.ico) · [`favicon.ico`](favicon.ico) | `128×128` viewBox SVG · `64×64` ICO |
+| **App Icon & Favicons** | [`assets/icon.svg`](assets/icon.svg) | [`assets/favicon.ico`](assets/favicon.ico) · [`favicon.ico`](favicon.ico) | `128×128` viewBox SVG · `16×16 / 32×32 / 48×48` ICO |
 
 ---
 
