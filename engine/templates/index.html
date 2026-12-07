@@ -180,7 +180,63 @@
           <p class="section-desc" id="inflection-desc"></p>
         </div>
         <div class="chart-box" id="monthly-chart-mount"></div>
+        <div class="metric-grid" id="statistical-confidence-panel" style="margin-block-start: 20px;" hidden></div>
         <div class="metric-grid" id="signature-metrics-grid" style="margin-block-start: 24px;"></div>
+      </div>
+    </section>
+
+    <!-- DORA Delivery & CI Reliability (shown when dora_metrics is present) -->
+    <section class="report-section" id="dora-metrics-section" hidden>
+      <div class="wrap">
+        <div class="section-header">
+          <div>
+            <p class="eyebrow" id="dora-eyebrow">DORA Delivery &amp; CI Reliability</p>
+            <h2 id="dora-heading">PR Turnaround, Lead Time, Deployment Frequency &amp; CI Stability</h2>
+          </div>
+          <p class="section-desc" id="dora-desc">Read-only DORA and CI reliability telemetry correlated strictly within the active review window.</p>
+        </div>
+        <div class="metric-grid metric-grid--4" id="dora-metrics-grid"></div>
+      </div>
+    </section>
+
+    <!-- VIBES AI-vs-Human Provenance & Rework (shown when vibes_correlation is correlated) -->
+    <section class="report-section report-section--alt" id="vibes-correlation-section" hidden>
+      <div class="wrap">
+        <div class="section-header">
+          <div>
+            <p class="eyebrow" id="vibes-eyebrow">VIBES Provenance &amp; Rework Correlation</p>
+            <h2 id="vibes-heading">AI-Attested vs. Human Craft &amp; Rework Churn</h2>
+          </div>
+          <p class="section-desc" id="vibes-desc">Line-level .ai-audit/ provenance correlated against 7d/14d/30d rework churn and test co-commit discipline (zero blob reads).</p>
+        </div>
+        <div class="metric-grid metric-grid--4" id="vibes-metrics-grid"></div>
+      </div>
+    </section>
+
+    <!-- Bus Factor, Knowledge Silos & Churn x Complexity Hotspots (shown when bus_factor_and_hotspots is present) -->
+    <section class="report-section" id="bus-factor-section" hidden>
+      <div class="wrap">
+        <div class="section-header">
+          <div>
+            <p class="eyebrow" id="bus-factor-eyebrow">Ownership Resilience &amp; Code Hotspots</p>
+            <h2 id="bus-factor-heading">Bus Factor, Knowledge Silos &amp; Churn × Complexity Hotspots</h2>
+          </div>
+          <p class="section-desc" id="bus-factor-desc">Deterministic subsystem bus-factor analysis (honest solo_mode_na in solo audits) paired with high-churn complexity hotspot detection.</p>
+        </div>
+        <div class="metric-grid" id="bus-factor-summary-grid" style="margin-block-end: 20px;"></div>
+        <div class="table-scroll" id="bus-factor-table-wrap" hidden>
+          <table>
+            <thead>
+              <tr>
+                <th>Type</th>
+                <th>Target</th>
+                <th>Metrics</th>
+                <th>Severity</th>
+              </tr>
+            </thead>
+            <tbody id="bus-factor-table-body"></tbody>
+          </table>
+        </div>
       </div>
     </section>
 
@@ -201,6 +257,7 @@
           <span id="radar-scope-meta" class="mono" style="font-size:0.78rem;color:var(--ink-muted)"></span>
         </div>
         <div id="radar-alerts-box" class="radar-alerts-box" hidden></div>
+        <div id="radar-advisories-box" class="radar-alerts-box" hidden></div>
         <div class="metric-grid" id="quality-radar-grid" style="margin-block-end: 28px;"></div>
         <div class="table-scroll">
           <table>

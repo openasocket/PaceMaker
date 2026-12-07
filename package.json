@@ -38,10 +38,13 @@
     ]
   },
   "bin": {
-    "pacemaker-sync": "./scripts/install-all.js"
+    "pacemaker-sync": "./scripts/install-all.js",
+    "pacemaker-install-tools": "./scripts/install-tools.js"
   },
   "scripts": {
     "test": "node --test test/*.test.js",
-    "sync": "node scripts/install-all.js"
+    "sync": "node scripts/install-all.js",
+    "check:tools": "node scripts/install-tools.js --check",
+    "install:tools": "node scripts/install-tools.js"
   }
 }

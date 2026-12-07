@@ -1,0 +1,1442 @@
+#!/usr/bin/env node
+'use strict';
+/**
+ * PaceMaker Cross-Platform Local Toolchain Installer (macOS / Linux / Windows).
+ *
+ * Explicit, user-invoked installer for PaceMaker's optional local toolchain:
+ *   duckdb, python3, uv, gh, chromium (playwright), and ffmpeg.
+ *
+ * Never invoked automatically by PaceMaker's engine or hooks during agent turns or audits.
+ *
+ * Security invariants:
+ *   - Uses spawnSync with shell: false and strict argv arrays everywhere.
+ *   - Zero piped remote shell installers and zero command-shell string execution.
+ *   - Scrubbed child environment stripping dangerous loader, shell, and git hooks.
+ *   - Reuses scripts/fs-safe.js symlink refusal primitives on inspected filesystem paths.
+ *   - Enforces headless Chromium keychain-safe flags (--use-mock-keychain, --password-store=basic).
+ *   - Compact <= 8192 UTF-8 byte JSON reports with optional --redact-home scrubbing.
+ */
+
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { spawnSync } = require('node:child_process');
+const {
+  assertNotSymlinkIfExists,
+  assertNoAncestorSymlinks,
+  readRegularFileBounded,
+} = require('./fs-safe');
+
+const REPO_ROOT = path.resolve(__dirname, '..');
+const MAX_JSON_REPORT_BYTES = 8192;
+const MAX_RENDER_EXPORTS_READ_BYTES = 512 * 1024;
+
+const REQUIRED_CHROMIUM_FLAGS = Object.freeze([
+  '--use-mock-keychain',
+  '--password-store=basic',
+]);
+
+const VALID_CATEGORIES = Object.freeze(new Set([
+  'analytics',
+  'runtime',
+  'dora',
+  'exports',
+  'video',
+  'all',
+]));
+
+const TOOL_ALIASES = Object.freeze({
+  playwright: 'chromium',
+  chrome: 'chromium',
+});
+
+const ALLOWED_WIN_PATHEXT = Object.freeze(['.exe', '.cmd', '.bat', '.com']);
+const ALLOWED_WIN_PATHEXT_SET = new Set(ALLOWED_WIN_PATHEXT);
+
+const SCRUBBED_ENV_KEYS = Object.freeze(new Set([
+  'NODE_OPTIONS',
+  'LD_PRELOAD',
+  'LD_LIBRARY_PATH',
+  'DYLD_INSERT_LIBRARIES',
+  'DYLD_LIBRARY_PATH',
+  'GIT_SSH_COMMAND',
+  'GIT_EXEC_PATH',
+  'BASH_ENV',
+  'ENV',
+  'PROMPT_COMMAND',
+]));
+
+const SECRET_SCRUB_PATTERNS = Object.freeze([
+  /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{20,}\b/g,
+  /\bgithub_pat_[A-Za-z0-9_]{20,}\b/g,
+  /\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{16,}\b/g,
+  /\bAKIA[0-9A-Z]{16}\b/g,
+  /\bBearer\s+[A-Za-z0-9._~+/=-]{16,}\b/gi,
+]);
+
+const TOOL_CATALOG = Object.freeze({
+  duckdb: Object.freeze({
+    id: 'duckdb',
+    category: 'analytics',
+    binaries: Object.freeze(['duckdb']),
+    optional: true,
+    purpose: '100+ repo local SQL analytics backend (engine/duckdb_store.py)',
+  }),
+  python3: Object.freeze({
+    id: 'python3',
+    category: 'runtime',
+    binaries: Object.freeze(['python3', 'python']),
+    optional: false,
+    purpose: 'Deterministic git telemetry, metrics, VIBES, DORA & bus-factor runtime',
+  }),
+  uv: Object.freeze({
+    id: 'uv',
+    category: 'runtime',
+    binaries: Object.freeze(['uv']),
+    optional: true,
+    purpose: 'Fast Python toolchain & optional local duckdb environment manager',
+  }),
+  gh: Object.freeze({
+    id: 'gh',
+    category: 'dora',
+    binaries: Object.freeze(['gh']),
+    optional: true,
+    purpose: 'GitHub CLI for read-only DORA deployment/CI ingestion (engine/dora_ingest.py)',
+  }),
+  chromium: Object.freeze({
+    id: 'chromium',
+    category: 'exports',
+    aliases: Object.freeze(['playwright', 'chrome']),
+    binaries: Object.freeze(['chromium', 'chromium-browser', 'google-chrome', 'google-chrome-stable', 'chrome']),
+    optional: true,
+    requiredFlags: REQUIRED_CHROMIUM_FLAGS,
+    purpose: 'Headless Chrome/Playwright Chromium for PDF, slide deck & PNG card exports',
+  }),
+  ffmpeg: Object.freeze({
+    id: 'ffmpeg',
+    category: 'video',
+    binaries: Object.freeze(['ffmpeg']),
+    optional: true,
+    purpose: 'MP4/WebM video transcoding & poster frame export (--include-video)',
+  }),
+});
+
+const TOOL_INSTALL_RECIPES = Object.freeze({
+  duckdb: Object.freeze({
+    homepage: 'https://duckdb.org/docs/installation/',
+    darwin: Object.freeze([
+      Object.freeze({ manager: 'brew', args: Object.freeze(['install', 'duckdb']) }),
+    ]),
+    linux: Object.freeze([
+      Object.freeze({ manager: 'brew', args: Object.freeze(['install', 'duckdb']) }),
+      Object.freeze({ manager: 'apt', args: Object.freeze(['install', '-y', 'duckdb']), needsRoot: true }),
+      Object.freeze({ manager: 'pacman', args: Object.freeze(['-S', '--noconfirm', 'duckdb']), needsRoot: true }),
+    ]),
+    win32: Object.freeze([
+      Object.freeze({
+        manager: 'winget',
+        args: Object.freeze(['install', '--id', 'DuckDB.cli', '-e', '--accept-package-agreements', '--accept-source-agreements']),
+      }),
+      Object.freeze({ manager: 'scoop', args: Object.freeze(['install', 'duckdb']) }),
+    ]),
+  }),
+  python3: Object.freeze({
+    homepage: 'https://www.python.org/downloads/',
+    darwin: Object.freeze([
+      Object.freeze({ manager: 'brew', args: Object.freeze(['install', 'python']) }),
+    ]),
+    linux: Object.freeze([
+      Object.freeze({ manager: 'apt', args: Object.freeze(['install', '-y', 'python3']), needsRoot: true }),
+      Object.freeze({ manager: 'dnf', args: Object.freeze(['install', '-y', 'python3']), needsRoot: true }),
+      Object.freeze({ manager: 'pacman', args: Object.freeze(['-S', '--noconfirm', 'python']), needsRoot: true }),
+      Object.freeze({ manager: 'brew', args: Object.freeze(['install', 'python']) }),
+    ]),
+    win32: Object.freeze([
+      Object.freeze({
+        manager: 'winget',
+        args: Object.freeze(['install', '--id', 'Python.Python.3.12', '-e', '--accept-package-agreements', '--accept-source-agreements']),
+      }),
+      Object.freeze({ manager: 'scoop', args: Object.freeze(['install', 'python']) }),
+    ]),
+  }),
+  uv: Object.freeze({
+    homepage: 'https://docs.astral.sh/uv/getting-started/installation/',
+    darwin: Object.freeze([
+      Object.freeze({ manager: 'brew', args: Object.freeze(['install', 'uv']) }),
+      Object.freeze({ manager: 'pipx', args: Object.freeze(['install', 'uv']) }),
+    ]),
+    linux: Object.freeze([
+      Object.freeze({ manager: 'brew', args: Object.freeze(['install', 'uv']) }),
+      Object.freeze({ manager: 'pipx', args: Object.freeze(['install', 'uv']) }),
+      Object.freeze({ manager: 'cargo', args: Object.freeze(['install', 'uv']) }),
+    ]),
+    win32: Object.freeze([
+      Object.freeze({
+        manager: 'winget',
+        args: Object.freeze(['install', '--id', 'astral-sh.uv', '-e', '--accept-package-agreements', '--accept-source-agreements']),
+      }),
+      Object.freeze({ manager: 'scoop', args: Object.freeze(['install', 'uv']) }),
+      Object.freeze({ manager: 'pipx', args: Object.freeze(['install', 'uv']) }),
+    ]),
+  }),
+  gh: Object.freeze({
+    homepage: 'https://cli.github.com/',
+    darwin: Object.freeze([
+      Object.freeze({ manager: 'brew', args: Object.freeze(['install', 'gh']) }),
+    ]),
+    linux: Object.freeze([
+      Object.freeze({ manager: 'brew', args: Object.freeze(['install', 'gh']) }),
+      Object.freeze({ manager: 'apt', args: Object.freeze(['install', '-y', 'gh']), needsRoot: true }),
+      Object.freeze({ manager: 'dnf', args: Object.freeze(['install', '-y', 'gh']), needsRoot: true }),
+      Object.freeze({ manager: 'pacman', args: Object.freeze(['-S', '--noconfirm', 'github-cli']), needsRoot: true }),
+    ]),
+    win32: Object.freeze([
+      Object.freeze({
+        manager: 'winget',
+        args: Object.freeze(['install', '--id', 'GitHub.cli', '-e', '--accept-package-agreements', '--accept-source-agreements']),
+      }),
+      Object.freeze({ manager: 'scoop', args: Object.freeze(['install', 'gh']) }),
+      Object.freeze({ manager: 'choco', args: Object.freeze(['install', 'gh', '-y']) }),
+    ]),
+  }),
+  chromium: Object.freeze({
+    homepage: 'https://playwright.dev/docs/browsers',
+    darwin: Object.freeze([
+      Object.freeze({
+        manager: 'npx',
+        args: Object.freeze(['playwright', 'install', 'chromium']),
+        note: 'Playwright Chromium; launch with --use-mock-keychain --password-store=basic.',
+      }),
+      Object.freeze({
+        manager: 'brew',
+        args: Object.freeze(['install', '--cask', 'chromium']),
+        note: 'System Chromium; launch with --use-mock-keychain --password-store=basic.',
+      }),
+    ]),
+    linux: Object.freeze([
+      Object.freeze({
+        manager: 'npx',
+        args: Object.freeze(['playwright', 'install', 'chromium']),
+        note: 'Playwright Chromium; launch with --use-mock-keychain --password-store=basic.',
+      }),
+      Object.freeze({
+        manager: 'apt',
+        args: Object.freeze(['install', '-y', 'chromium']),
+        needsRoot: true,
+        note: 'System Chromium; launch with --use-mock-keychain --password-store=basic.',
+      }),
+      Object.freeze({
+        manager: 'dnf',
+        args: Object.freeze(['install', '-y', 'chromium']),
+        needsRoot: true,
+        note: 'System Chromium; launch with --use-mock-keychain --password-store=basic.',
+      }),
+      Object.freeze({
+        manager: 'pacman',
+        args: Object.freeze(['-S', '--noconfirm', 'chromium']),
+        needsRoot: true,
+        note: 'System Chromium; launch with --use-mock-keychain --password-store=basic.',
+      }),
+      Object.freeze({
+        manager: 'brew',
+        args: Object.freeze(['install', '--cask', 'chromium']),
+        note: 'Homebrew Chromium; launch with --use-mock-keychain --password-store=basic.',
+      }),
+    ]),
+    win32: Object.freeze([
+      Object.freeze({
+        manager: 'npx',
+        args: Object.freeze(['playwright', 'install', 'chromium']),
+        note: 'Playwright Chromium; launch with --use-mock-keychain --password-store=basic.',
+      }),
+      Object.freeze({
+        manager: 'winget',
+        args: Object.freeze(['install', '--id', 'Hibbiki.Chromium', '-e', '--accept-package-agreements', '--accept-source-agreements']),
+        note: 'System Chromium; launch with --use-mock-keychain --password-store=basic.',
+      }),
+      Object.freeze({
+        manager: 'scoop',
+        args: Object.freeze(['install', 'extras/chromium']),
+        note: 'Scoop Chromium; launch with --use-mock-keychain --password-store=basic.',
+      }),
+    ]),
+  }),
+  ffmpeg: Object.freeze({
+    homepage: 'https://ffmpeg.org/download.html',
+    darwin: Object.freeze([
+      Object.freeze({ manager: 'brew', args: Object.freeze(['install', 'ffmpeg']) }),
+    ]),
+    linux: Object.freeze([
+      Object.freeze({ manager: 'apt', args: Object.freeze(['install', '-y', 'ffmpeg']), needsRoot: true }),
+      Object.freeze({ manager: 'dnf', args: Object.freeze(['install', '-y', 'ffmpeg']), needsRoot: true }),
+      Object.freeze({ manager: 'pacman', args: Object.freeze(['-S', '--noconfirm', 'ffmpeg']), needsRoot: true }),
+      Object.freeze({ manager: 'brew', args: Object.freeze(['install', 'ffmpeg']) }),
+    ]),
+    win32: Object.freeze([
+      Object.freeze({
+        manager: 'winget',
+        args: Object.freeze(['install', '--id', 'Gyan.FFmpeg', '-e', '--accept-package-agreements', '--accept-source-agreements']),
+      }),
+      Object.freeze({ manager: 'scoop', args: Object.freeze(['install', 'ffmpeg']) }),
+      Object.freeze({ manager: 'choco', args: Object.freeze(['install', 'ffmpeg', '-y']) }),
+    ]),
+  }),
+});
+
+const PACKAGE_MANAGER_BINARIES = Object.freeze({
+  brew: Object.freeze(['brew']),
+  apt: Object.freeze(['apt-get']),
+  dnf: Object.freeze(['dnf']),
+  pacman: Object.freeze(['pacman']),
+  winget: Object.freeze(['winget']),
+  scoop: Object.freeze(['scoop']),
+  choco: Object.freeze(['choco']),
+  pipx: Object.freeze(['pipx']),
+  cargo: Object.freeze(['cargo']),
+  npx: Object.freeze(['npx']),
+  sudo: Object.freeze(['sudo']),
+});
+
+function createUsageError(message) {
+  const err = new Error(message);
+  err.exitCode = 2;
+  return err;
+}
+
+function getEnvCaseInsensitive(env, name) {
+  if (!env || typeof env !== 'object') return undefined;
+  if (Object.prototype.hasOwnProperty.call(env, name)) return env[name];
+  const upper = String(name || '').toUpperCase();
+  for (const [k, v] of Object.entries(env)) {
+    if (k.toUpperCase() === upper) return v;
+  }
+  return undefined;
+}
+
+function getHomeDir(env = process.env) {
+  const safeEnv = env || process.env;
+  const fromHome = getEnvCaseInsensitive(safeEnv, 'HOME');
+  if (typeof fromHome === 'string' && fromHome.trim() && !fromHome.includes('\0')) {
+    return fromHome.trim();
+  }
+  const fromProfile = getEnvCaseInsensitive(safeEnv, 'USERPROFILE');
+  if (typeof fromProfile === 'string' && fromProfile.trim() && !fromProfile.includes('\0')) {
+    return fromProfile.trim();
+  }
+  try {
+    const osHome = os.homedir();
+    if (typeof osHome === 'string' && osHome.trim()) return osHome.trim();
+  } catch {
+    // ignore if os.homedir unavailable
+  }
+  return '';
+}
+
+function collectHomeDirs(env = process.env) {
+  const homes = new Set();
+  const addHome = (candidate) => {
+    if (typeof candidate !== 'string') return;
+    const trimmed = candidate.trim().replace(/[\\/]+$/, '');
+    if (trimmed.length >= 2) homes.add(trimmed);
+  };
+  addHome(getEnvCaseInsensitive(env, 'HOME'));
+  addHome(getEnvCaseInsensitive(env, 'USERPROFILE'));
+  try {
+    addHome(os.homedir());
+  } catch {
+    // ignore
+  }
+  try {
+    addHome(os.userInfo().homedir);
+  } catch {
+    // ignore
+  }
+  return [...homes].sort((a, b) => b.length - a.length);
+}
+
+function scrubSecrets(text) {
+  if (typeof text !== 'string' || !text) return text;
+  let cleaned = text;
+  for (const re of SECRET_SCRUB_PATTERNS) {
+    cleaned = cleaned.replace(re, '<redacted-secret>');
+  }
+  return cleaned;
+}
+
+function redactHomeString(text, homeDirs = []) {
+  if (typeof text !== 'string' || !text) return text;
+  let out = scrubSecrets(text);
+  for (const home of homeDirs) {
+    if (!home) continue;
+    const escaped = home.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    out = out.replace(new RegExp(`${escaped}(?=$|[\\\\/\\s:'"\\])},])`, 'g'), '~');
+  }
+  return out;
+}
+
+function redactHomeInValue(value, homeDirs) {
+  if (typeof value === 'string') return redactHomeString(value, homeDirs);
+  if (Array.isArray(value)) return value.map((entry) => redactHomeInValue(entry, homeDirs));
+  if (value && typeof value === 'object') {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      out[k] = redactHomeInValue(v, homeDirs);
+    }
+    return out;
+  }
+  return value;
+}
+
+function filterWindowsPathext(pathextEnv) {
+  if (typeof pathextEnv !== 'string' || pathextEnv.trim().length === 0) {
+    return [...ALLOWED_WIN_PATHEXT];
+  }
+  const seen = new Set();
+  const filtered = [];
+  for (const raw of pathextEnv.split(';')) {
+    const ext = raw.trim().toLowerCase();
+    if (!ext || seen.has(ext)) continue;
+    if (ALLOWED_WIN_PATHEXT_SET.has(ext)) {
+      seen.add(ext);
+      filtered.push(ext);
+    }
+  }
+  return filtered.length > 0 ? filtered : [...ALLOWED_WIN_PATHEXT];
+}
+
+function scrubChildEnv(env = process.env) {
+  const clean = {};
+  for (const [k, v] of Object.entries(env || {})) {
+    if (!SCRUBBED_ENV_KEYS.has(k.toUpperCase())) {
+      clean[k] = v;
+    }
+  }
+  return clean;
+}
+
+function normalizePlatform(rawPlatform) {
+  const p = String(rawPlatform || process.platform).trim().toLowerCase();
+  if (p === 'darwin' || p === 'macos' || p === 'mac' || p === 'osx') return 'darwin';
+  if (p === 'linux') return 'linux';
+  if (p === 'win32' || p === 'windows' || p === 'win') return 'win32';
+  throw createUsageError(`Unsupported platform "${rawPlatform}". Expected darwin, linux, or win32.`);
+}
+
+function normalizeToolId(rawId) {
+  const normalized = String(rawId || '').trim().toLowerCase();
+  return TOOL_ALIASES[normalized] || normalized;
+}
+
+function assertRegularNonSymlinkFile(candidate, label = 'file') {
+  const st = assertNotSymlinkIfExists(candidate, label);
+  if (!st) return null;
+  if (!st.isFile()) {
+    throw new Error(`Refused non-regular file at ${label}: ${candidate}`);
+  }
+  return st;
+}
+
+function isExecutableFile(candidate, isWin, { refuseSymlink = false } = {}) {
+  try {
+    if (refuseSymlink) {
+      const lst = fs.lstatSync(candidate);
+      if (lst.isSymbolicLink() || !lst.isFile()) return false;
+    } else {
+      const st = fs.statSync(candidate);
+      if (!st.isFile()) return false;
+    }
+    if (!isWin) fs.accessSync(candidate, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function findExecutable(binName, env = process.env, options = {}) {
+  if (typeof binName !== 'string' || !binName.trim() || binName.includes('\0')) return null;
+  const platform = normalizePlatform(options.platform || process.platform);
+  const isWin = platform === 'win32';
+  const home = getHomeDir(env);
+  const pathSep = isWin ? ';' : ':';
+  const rawPathVal = getEnvCaseInsensitive(env, 'PATH');
+  const rawDirs = String(rawPathVal || '').split(pathSep).filter(Boolean);
+
+  let extraDirs = [];
+  if (options.includeDefaultDirs !== false) {
+    if (isWin) {
+      extraDirs = home
+        ? [
+          path.join(home, 'scoop', 'shims'),
+          path.join(home, '.local', 'bin'),
+          path.join(home, '.cargo', 'bin'),
+        ]
+        : [];
+    } else if (platform === 'darwin') {
+      extraDirs = [
+        '/opt/homebrew/bin',
+        '/usr/local/bin',
+        ...(home ? [path.join(home, '.local', 'bin'), path.join(home, '.cargo', 'bin')] : []),
+      ];
+    } else {
+      const linuxbrewBin = path.posix.join('/', 'home', 'linuxbrew', '.linuxbrew', 'bin');
+      extraDirs = [
+        linuxbrewBin,
+        '/usr/local/bin',
+        '/usr/bin',
+        ...(home ? [path.join(home, '.local', 'bin'), path.join(home, '.cargo', 'bin')] : []),
+      ];
+    }
+  }
+
+  const dirs = [...new Set([...rawDirs, ...extraDirs])];
+  const hasKnownWinExt = isWin && ALLOWED_WIN_PATHEXT.some((ext) => binName.toLowerCase().endsWith(ext));
+  const exts = isWin
+    ? (hasKnownWinExt ? [''] : filterWindowsPathext(getEnvCaseInsensitive(env, 'PATHEXT')))
+    : [''];
+
+  for (const dir of dirs) {
+    for (const ext of exts) {
+      const candidate = path.join(dir, isWin ? `${binName}${ext}` : binName);
+      if (isExecutableFile(candidate, isWin, { refuseSymlink: Boolean(options.refuseSymlink) })) {
+        return candidate;
+      }
+    }
+  }
+  return null;
+}
+
+function detectPackageManagers(env = process.env, options = {}) {
+  const platform = normalizePlatform(options.platform || process.platform);
+  const detected = {};
+  for (const [mgr, bins] of Object.entries(PACKAGE_MANAGER_BINARIES)) {
+    for (const bin of bins) {
+      const found = findExecutable(bin, env, {
+        platform,
+        includeDefaultDirs: options.includeDefaultDirs,
+      });
+      if (found) {
+        detected[mgr] = found;
+        break;
+      }
+    }
+  }
+  return detected;
+}
+
+function findPlaywrightBinaries(env = process.env, options = {}) {
+  const platform = normalizePlatform(options.platform || process.platform);
+  const isWin = platform === 'win32';
+  const home = getHomeDir(env);
+  const explicitCache = getEnvCaseInsensitive(env, 'PLAYWRIGHT_BROWSERS_PATH');
+
+  const cacheDirs = [];
+  if (typeof explicitCache === 'string' && explicitCache.trim() && explicitCache.trim() !== '0') {
+    cacheDirs.push(explicitCache.trim());
+  }
+
+  if (options.includeDefaultDirs !== false) {
+    if (platform === 'darwin' && home) {
+      cacheDirs.push(
+        path.join(home, 'Library', 'Caches', 'ms-playwright'),
+        path.join(home, '.cache', 'ms-playwright'),
+      );
+    } else if (platform === 'linux' && home) {
+      cacheDirs.push(path.join(home, '.cache', 'ms-playwright'));
+    } else if (platform === 'win32') {
+      const localAppData = getEnvCaseInsensitive(env, 'LOCALAPPDATA');
+      if (typeof localAppData === 'string' && localAppData.trim()) {
+        cacheDirs.push(path.join(localAppData.trim(), 'ms-playwright'));
+      }
+      if (home) {
+        cacheDirs.push(path.join(home, 'AppData', 'Local', 'ms-playwright'));
+      }
+    }
+  }
+
+  const headlessRelPaths = platform === 'darwin'
+    ? [
+      'chrome-headless-shell-mac-arm64/chrome-headless-shell',
+      'chrome-headless-shell-mac-x64/chrome-headless-shell',
+    ]
+    : (platform === 'linux'
+      ? [
+        'chrome-headless-shell-linux64/chrome-headless-shell',
+        'chrome-linux/headless_shell',
+      ]
+      : [
+        'chrome-headless-shell-win64/chrome-headless-shell.exe',
+        'chrome-win/headless_shell.exe',
+      ]);
+
+  const fullRelPaths = platform === 'darwin'
+    ? [
+      'chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing',
+      'chrome-mac-x64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing',
+      'chrome-mac/Chromium.app/Contents/MacOS/Chromium',
+    ]
+    : (platform === 'linux'
+      ? [
+        'chrome-linux64/chrome',
+        'chrome-linux/chrome',
+      ]
+      : [
+        'chrome-win64/chrome.exe',
+        'chrome-win/chrome.exe',
+      ]);
+
+  const candidates = [];
+  for (const cacheDir of [...new Set(cacheDirs)]) {
+    let dirStat;
+    try {
+      const stopDir = home && path.resolve(cacheDir).startsWith(path.resolve(home) + path.sep) ? home : path.dirname(path.resolve(cacheDir));
+      assertNoAncestorSymlinks(cacheDir, 'Playwright cache directory', stopDir);
+      dirStat = assertNotSymlinkIfExists(cacheDir, 'Playwright cache directory');
+    } catch {
+      continue;
+    }
+    if (!dirStat || !dirStat.isDirectory()) continue;
+
+    let entries = [];
+    try {
+      entries = fs.readdirSync(cacheDir);
+    } catch {
+      continue;
+    }
+
+    const headlessDirs = entries
+      .filter((e) => e.startsWith('chromium_headless_shell-'))
+      .sort((a, b) => Number(b.split('-')[1] || 0) - Number(a.split('-')[1] || 0));
+
+    for (const dir of headlessDirs) {
+      for (const rel of headlessRelPaths) {
+        const full = path.join(cacheDir, dir, rel);
+        try {
+          assertNoAncestorSymlinks(full, 'Playwright headless shell binary', cacheDir);
+          const st = assertNotSymlinkIfExists(full, 'Playwright headless shell binary');
+          if (st && st.isFile() && isExecutableFile(full, isWin)) {
+            candidates.push({ path: full, source: 'playwright-cache', isHeadlessShell: true });
+          }
+        } catch {
+          // Refuse symlinked cache binary or intermediate cache directory
+        }
+      }
+    }
+
+    const chromiumDirs = entries
+      .filter((e) => e.startsWith('chromium-'))
+      .sort((a, b) => Number(b.split('-')[1] || 0) - Number(a.split('-')[1] || 0));
+
+    for (const dir of chromiumDirs) {
+      for (const rel of fullRelPaths) {
+        const full = path.join(cacheDir, dir, rel);
+        try {
+          assertNoAncestorSymlinks(full, 'Playwright Chromium binary', cacheDir);
+          const st = assertNotSymlinkIfExists(full, 'Playwright Chromium binary');
+          if (st && st.isFile() && isExecutableFile(full, isWin)) {
+            candidates.push({ path: full, source: 'playwright-cache', isHeadlessShell: false });
+          }
+        } catch {
+          // Refuse symlinked cache binary or intermediate cache directory
+        }
+      }
+    }
+  }
+
+  return candidates;
+}
+
+function detectChromiumBinary(env = process.env, options = {}) {
+  const platform = normalizePlatform(options.platform || process.platform);
+  const isWin = platform === 'win32';
+  const explicit = getEnvCaseInsensitive(env, 'CHROME_BIN');
+  if (typeof explicit === 'string' && explicit.trim() && !explicit.includes('\0')) {
+    const trimmed = explicit.trim();
+    const lst = assertNotSymlinkIfExists(trimmed, 'CHROME_BIN');
+    if (lst && lst.isFile() && isExecutableFile(trimmed, isWin, { refuseSymlink: true })) {
+      return {
+        path: trimmed,
+        source: 'env',
+        isHeadlessShell: path.basename(trimmed).toLowerCase().includes('headless-shell'),
+      };
+    }
+  }
+
+  const pwBins = findPlaywrightBinaries(env, {
+    platform,
+    includeDefaultDirs: options.includeDefaultDirs,
+  });
+  if (pwBins.length > 0) {
+    return pwBins[0];
+  }
+
+  for (const bin of TOOL_CATALOG.chromium.binaries) {
+    const onPath = findExecutable(bin, env, {
+      platform,
+      includeDefaultDirs: options.includeDefaultDirs,
+    });
+    if (onPath) {
+      return {
+        path: onPath,
+        source: 'path',
+        isHeadlessShell: path.basename(onPath).toLowerCase().includes('headless-shell'),
+      };
+    }
+  }
+
+  if (options.includeDefaultDirs !== false) {
+    const home = getHomeDir(env);
+    const localAppData = getEnvCaseInsensitive(env, 'LOCALAPPDATA') || (home ? path.join(home, 'AppData', 'Local') : '');
+    const systemCandidates = platform === 'darwin'
+      ? [
+        '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+        '/Applications/Chromium.app/Contents/MacOS/Chromium',
+      ]
+      : (platform === 'linux'
+        ? [
+          '/usr/bin/google-chrome',
+          '/usr/bin/google-chrome-stable',
+          '/usr/bin/chromium',
+          '/usr/bin/chromium-browser',
+        ]
+        : [
+          'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+          'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+          ...(localAppData
+            ? [
+              path.join(localAppData, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+              path.join(localAppData, 'Chromium', 'Application', 'chrome.exe'),
+            ]
+            : []),
+        ]);
+
+    for (const cand of systemCandidates) {
+      if (isExecutableFile(cand, isWin)) {
+        return {
+          path: cand,
+          source: 'system',
+          isHeadlessShell: false,
+        };
+      }
+    }
+  }
+
+  return null;
+}
+
+function detectToolBinary(toolId, env = process.env, options = {}) {
+  const canonical = normalizeToolId(toolId);
+  const spec = TOOL_CATALOG[canonical];
+  if (!spec) return null;
+
+  const platform = normalizePlatform(options.platform || process.platform);
+  if (canonical === 'chromium') {
+    const hit = detectChromiumBinary(env, {
+      platform,
+      includeDefaultDirs: options.includeDefaultDirs,
+    });
+    return hit ? hit.path : null;
+  }
+
+  const bins = canonical === 'python3' && platform === 'win32'
+    ? [...spec.binaries, 'py']
+    : spec.binaries;
+
+  for (const bin of bins) {
+    const found = findExecutable(bin, env, {
+      platform,
+      includeDefaultDirs: options.includeDefaultDirs,
+    });
+    if (found) return found;
+  }
+  return null;
+}
+
+function buildChromiumLaunchArgs(extraArgs = []) {
+  const args = ['--headless=new', ...REQUIRED_CHROMIUM_FLAGS];
+  for (const flag of Array.isArray(extraArgs) ? extraArgs : []) {
+    if (typeof flag === 'string' && flag.length > 0 && !args.includes(flag)) {
+      args.push(flag);
+    }
+  }
+  return args;
+}
+
+function verifyChromiumLaunchFlags(options = {}) {
+  const repoRoot = options.repoRoot ? path.resolve(options.repoRoot) : REPO_ROOT;
+  const renderExportsPath = path.join(repoRoot, 'engine', 'render_exports.mjs');
+  const helperArgs = buildChromiumLaunchArgs();
+  const helperMissing = REQUIRED_CHROMIUM_FLAGS.filter((flag) => !helperArgs.includes(flag));
+
+  let renderExportsChecked = false;
+  let renderExportsMissing = [...REQUIRED_CHROMIUM_FLAGS];
+  let error = null;
+
+  try {
+    const st = assertNotSymlinkIfExists(renderExportsPath, 'engine/render_exports.mjs');
+    if (st && st.isFile()) {
+      const content = readRegularFileBounded(
+        renderExportsPath,
+        MAX_RENDER_EXPORTS_READ_BYTES,
+        'engine/render_exports.mjs',
+        repoRoot,
+      );
+      renderExportsChecked = true;
+      const fnMatch = content.match(/export\s+function\s+buildBrowserArgs\b[\s\S]*?\n\}/);
+      const inspectText = fnMatch ? fnMatch[0] : content;
+      renderExportsMissing = REQUIRED_CHROMIUM_FLAGS.filter((flag) => !inspectText.includes(flag));
+    } else {
+      error = 'engine/render_exports.mjs not found';
+    }
+  } catch (err) {
+    error = err ? err.message : 'Unable to inspect engine/render_exports.mjs';
+  }
+
+  const missingFlags = [...new Set([...helperMissing, ...(renderExportsChecked ? renderExportsMissing : [])])];
+  const ok = helperMissing.length === 0 && (!renderExportsChecked || renderExportsMissing.length === 0);
+
+  return {
+    requiredFlags: [...REQUIRED_CHROMIUM_FLAGS],
+    renderExportsChecked,
+    renderExportsHasFlags: renderExportsChecked && renderExportsMissing.length === 0,
+    missingFlags,
+    ok,
+    ...(error ? { note: scrubSecrets(error).slice(0, 140) } : {}),
+  };
+}
+
+function selectTargetTools({ tools = [], categories = [] } = {}) {
+  const allIds = Object.keys(TOOL_CATALOG);
+  const validCategoriesList = [...VALID_CATEGORIES].join(', ');
+  const validIdsList = `${allIds.join(', ')} (alias: playwright)`;
+
+  let wantedCategories = null;
+  if (Array.isArray(categories) && categories.length > 0) {
+    const unknownCats = categories.filter((c) => !VALID_CATEGORIES.has(c));
+    if (unknownCats.length > 0) {
+      throw createUsageError(
+        `Unknown category "${unknownCats.join(', ')}". Valid categories: ${validCategoriesList}`
+      );
+    }
+    if (!categories.includes('all')) {
+      wantedCategories = new Set(categories);
+    }
+  }
+
+  let normalizedTools = null;
+  if (Array.isArray(tools) && tools.length > 0) {
+    const unknownTools = [];
+    const resolved = [];
+    for (const raw of tools) {
+      const canonical = normalizeToolId(raw);
+      if (!TOOL_CATALOG[canonical]) {
+        unknownTools.push(raw);
+      } else if (!resolved.includes(canonical)) {
+        resolved.push(canonical);
+      }
+    }
+    if (unknownTools.length > 0) {
+      throw createUsageError(
+        `Unknown tool ID(s): ${unknownTools.join(', ')}. Valid IDs: ${validIdsList}`
+      );
+    }
+    normalizedTools = resolved;
+  }
+
+  if (normalizedTools && wantedCategories) {
+    return normalizedTools.filter((id) => wantedCategories.has(TOOL_CATALOG[id].category));
+  }
+  if (normalizedTools) {
+    return normalizedTools;
+  }
+  if (wantedCategories) {
+    return allIds.filter((id) => wantedCategories.has(TOOL_CATALOG[id].category));
+  }
+  return allIds;
+}
+
+function resolveInstallCommand(toolId, {
+  platform = process.platform,
+  managers = {},
+  noSudo = false,
+  isRoot = (typeof process.getuid === 'function' ? process.getuid() === 0 : false),
+} = {}) {
+  const canonical = normalizeToolId(toolId);
+  const plat = normalizePlatform(platform);
+  const recipe = TOOL_INSTALL_RECIPES[canonical];
+  if (!recipe) return null;
+  const strategies = recipe[plat] || [];
+
+  for (const strat of strategies) {
+    const mgrBin = managers[strat.manager];
+    if (!mgrBin) continue;
+
+    if (strat.needsRoot && plat === 'linux' && !isRoot) {
+      if (noSudo || !managers.sudo) continue;
+      return {
+        manager: strat.manager,
+        binary: managers.sudo,
+        args: [mgrBin, ...strat.args],
+        display: `sudo ${path.basename(mgrBin)} ${strat.args.join(' ')}`,
+        note: strat.note || null,
+        homepage: recipe.homepage,
+      };
+    }
+
+    return {
+      manager: strat.manager,
+      binary: mgrBin,
+      args: [...strat.args],
+      display: `${path.basename(mgrBin)} ${strat.args.join(' ')}`,
+      note: strat.note || null,
+      homepage: recipe.homepage,
+    };
+  }
+
+  return {
+    manager: null,
+    binary: null,
+    args: [],
+    display: null,
+    note: `No supported package manager found on PATH for ${canonical} on ${plat}. Install manually: ${recipe.homepage}`,
+    homepage: recipe.homepage,
+    suggestedManagers: [...new Set(strategies.map((s) => s.manager))],
+  };
+}
+
+function resolveWindowsSafeInvocation(binary, args, env = process.env, options = {}) {
+  const platform = normalizePlatform(options.platform || process.platform);
+  if (platform !== 'win32' || typeof binary !== 'string') {
+    return { binary, args: Array.isArray(args) ? [...args] : [] };
+  }
+  const lower = binary.toLowerCase();
+  if (!lower.endsWith('.cmd') && !lower.endsWith('.bat')) {
+    return { binary, args: Array.isArray(args) ? [...args] : [] };
+  }
+
+  // Prefer regular, non-symlink sibling .ps1 executed directly by pwsh/powershell with shell: false
+  const siblingPs1 = `${binary.slice(0, -4)}.ps1`;
+  try {
+    const st = assertNotSymlinkIfExists(siblingPs1, 'Windows PowerShell shim');
+    if (st && st.isFile()) {
+      const pwsh = findExecutable('pwsh', env, { platform, includeDefaultDirs: options.includeDefaultDirs })
+        || findExecutable('powershell', env, { platform, includeDefaultDirs: options.includeDefaultDirs })
+        || 'powershell.exe';
+      return {
+        binary: pwsh,
+        args: ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', siblingPs1, ...(Array.isArray(args) ? args : [])],
+      };
+    }
+  } catch {
+    // Refuse symlinked or inaccessible sibling .ps1
+  }
+
+  return { binary, args: Array.isArray(args) ? [...args] : [] };
+}
+
+function buildInstallPlan(options = {}) {
+  const env = options.env || process.env;
+  const platform = normalizePlatform(options.platform || process.platform);
+  const managers = options.managers || detectPackageManagers(env, {
+    platform,
+    includeDefaultDirs: options.includeDefaultDirs,
+  });
+  const selectedIds = selectTargetTools({
+    tools: options.tools || [],
+    categories: options.categories || [],
+  });
+  const noSudo = Boolean(options.noSudo);
+  const enclave = Boolean(options.enclave);
+  const isRoot = typeof options.isRoot === 'boolean'
+    ? options.isRoot
+    : (typeof process.getuid === 'function' ? process.getuid() === 0 : false);
+
+  const chromiumFlags = verifyChromiumLaunchFlags({ repoRoot: options.repoRoot });
+
+  const items = selectedIds.map((id) => {
+    const spec = TOOL_CATALOG[id];
+    let installedPath = null;
+    let chromiumSource = null;
+
+    if (!options.skipDetectInstalled) {
+      if (id === 'chromium') {
+        const hit = detectChromiumBinary(env, {
+          platform,
+          includeDefaultDirs: options.includeDefaultDirs,
+        });
+        installedPath = hit ? hit.path : null;
+        chromiumSource = hit ? hit.source : null;
+      } else {
+        installedPath = detectToolBinary(id, env, {
+          platform,
+          includeDefaultDirs: options.includeDefaultDirs,
+        });
+      }
+    }
+
+    const plan = resolveInstallCommand(id, { platform, managers, noSudo, isRoot });
+    const action = installedPath
+      ? 'already-installed'
+      : (enclave ? 'enclave-blocked' : (plan && plan.binary ? 'install' : 'manual-required'));
+    const note = (!installedPath && enclave)
+      ? `Enclave mode blocks outbound package-manager installation for ${id}; pre-provision offline binary manually.`
+      : (plan ? plan.note : null);
+    return {
+      id,
+      category: spec.category,
+      binaries: [...spec.binaries],
+      optional: spec.optional,
+      installed: Boolean(installedPath),
+      installedPath: installedPath || null,
+      ...(id === 'chromium'
+        ? {
+          chromiumSource,
+          requiredFlags: [...REQUIRED_CHROMIUM_FLAGS],
+          headlessFlagsVerified: chromiumFlags.ok,
+        }
+        : {}),
+      action,
+      manager: enclave ? null : (plan ? plan.manager : null),
+      binary: enclave ? null : (plan ? plan.binary : null),
+      args: enclave ? [] : (plan ? plan.args : []),
+      command: enclave ? null : (plan ? plan.display : null),
+      note,
+      homepage: plan ? plan.homepage : null,
+      suggestedManagers: (plan && plan.suggestedManagers) || [],
+    };
+  });
+
+  return {
+    platform,
+    enclave,
+    managers: Object.keys(managers).sort(),
+    chromiumFlags,
+    totalSelected: items.length,
+    alreadyInstalled: items.filter((i) => i.installed).length,
+    toInstall: items.filter((i) => i.action === 'install').length,
+    enclaveBlocked: items.filter((i) => i.action === 'enclave-blocked').length,
+    manualRequired: items.filter((i) => i.action === 'manual-required').length,
+    items,
+  };
+}
+
+function executeInstallPlan(plan, options = {}) {
+  const dryRun = Boolean(options.dryRun);
+  const enclave = Boolean(options.enclave || (plan && plan.enclave));
+  const env = scrubChildEnv(options.env || process.env);
+  const spawnFn = options.spawnFn || spawnSync;
+  const failFast = Boolean(options.failFast);
+  const timeoutMs = Math.max(10000, Number(options.timeoutMs) || 300000);
+  const onProgress = typeof options.onProgress === 'function' ? options.onProgress : null;
+
+  const results = [];
+  for (const item of plan.items || []) {
+    if (item.action === 'already-installed') {
+      const rec = { ...item, status: 'skipped-installed', ok: true };
+      results.push(rec);
+      if (onProgress) onProgress(rec);
+      continue;
+    }
+    if (enclave || item.action === 'enclave-blocked') {
+      const rec = {
+        ...item,
+        action: 'enclave-blocked',
+        manager: null,
+        binary: null,
+        args: [],
+        command: null,
+        status: 'enclave-blocked',
+        ok: false,
+        note: item.note || `Enclave mode blocks outbound package-manager installation for ${item.id}.`,
+      };
+      results.push(rec);
+      if (onProgress) onProgress(rec);
+      continue;
+    }
+    if (item.action === 'manual-required' || !item.binary) {
+      const rec = { ...item, status: 'manual-required', ok: false };
+      results.push(rec);
+      if (onProgress) onProgress(rec);
+      continue;
+    }
+    if (dryRun) {
+      const rec = { ...item, status: 'would-install', ok: true };
+      results.push(rec);
+      if (onProgress) onProgress(rec);
+      continue;
+    }
+
+    const inv = resolveWindowsSafeInvocation(item.binary, item.args, env, {
+      platform: plan.platform,
+      includeDefaultDirs: options.includeDefaultDirs,
+    });
+    const res = spawnFn(inv.binary, inv.args, {
+      env,
+      encoding: 'utf8',
+      timeout: timeoutMs,
+      shell: false,
+      stdio: options.inheritStdio ? 'inherit' : ['ignore', 'pipe', 'pipe'],
+    });
+    const ok = Boolean(res) && !res.error && res.status === 0;
+    const rawError = res && res.error
+      ? res.error.message
+      : (!ok ? String((res && (res.stderr || res.stdout)) || '').trim() : null);
+    const rec = {
+      ...item,
+      status: ok ? 'installed' : 'failed',
+      ok,
+      exitCode: res && typeof res.status === 'number' ? res.status : -1,
+      error: rawError ? scrubSecrets(rawError).slice(0, 400) : null,
+    };
+    results.push(rec);
+    if (onProgress) onProgress(rec);
+    if (!ok && failFast) {
+      break;
+    }
+  }
+
+  const installedCount = results.filter((r) => r.status === 'installed').length;
+  const failedCount = results.filter((r) => r.status === 'failed').length;
+  const enclaveBlockedCount = results.filter((r) => r.status === 'enclave-blocked').length;
+  const manualCount = results.filter((r) => r.status === 'manual-required').length;
+
+  return {
+    platform: plan.platform,
+    dryRun,
+    enclave,
+    managers: plan.managers,
+    chromiumFlags: plan.chromiumFlags,
+    summary: {
+      total: plan.totalSelected,
+      alreadyInstalled: plan.alreadyInstalled,
+      installed: installedCount,
+      wouldInstall: results.filter((r) => r.status === 'would-install').length,
+      enclaveBlocked: enclaveBlockedCount,
+      failed: failedCount,
+      manualRequired: manualCount,
+    },
+    results,
+  };
+}
+
+function formatJsonReport(report, options = {}) {
+  const maxBytes = Math.max(512, Number(options.maxBytes) || MAX_JSON_REPORT_BYTES);
+  const byteLen = (str) => Buffer.byteLength(str, 'utf8');
+  const homeDirs = options.redactHome ? collectHomeDirs(options.env || process.env) : [];
+  const payload = options.redactHome ? redactHomeInValue(report, homeDirs) : report;
+
+  const pretty = `${JSON.stringify(payload, null, 2)}\n`;
+  if (byteLen(pretty) <= maxBytes) return pretty;
+
+  const compactFull = `${JSON.stringify(payload)}\n`;
+  if (byteLen(compactFull) <= maxBytes) return compactFull;
+
+  // Step 1: Slim verbose per-tool fields while preserving core status and Chromium flag audit
+  const slim = {
+    platform: payload.platform,
+    dryRun: payload.dryRun,
+    enclave: Boolean(payload.enclave),
+    managers: payload.managers,
+    chromiumFlags: payload.chromiumFlags,
+    summary: payload.summary,
+    results: (payload.results || []).map((r) => ({
+      id: r.id,
+      category: r.category,
+      installed: r.installed,
+      action: r.action,
+      status: r.status,
+      ok: r.ok,
+      ...(r.installedPath ? { installedPath: path.basename(r.installedPath) } : {}),
+      ...(r.manager ? { manager: r.manager } : {}),
+      ...(r.command && !r.installed ? { command: r.command } : {}),
+      ...(r.requiredFlags ? { requiredFlags: r.requiredFlags } : {}),
+      ...(r.error ? { error: String(r.error).slice(0, 120) } : {}),
+    })),
+  };
+
+  let out = `${JSON.stringify(slim)}\n`;
+  if (byteLen(out) <= maxBytes) return out;
+
+  // Step 2: Further slim results while preserving summary & chromiumFlags
+  slim.results = (payload.results || []).map((r) => ({
+    id: r.id,
+    category: r.category,
+    installed: r.installed,
+    status: r.status,
+    ok: r.ok,
+  }));
+  out = `${JSON.stringify(slim)}\n`;
+  if (byteLen(out) <= maxBytes) return out;
+
+  // Step 3: Defensive hard-cap trim preserving summary & chromiumFlags
+  slim.truncated = true;
+  while (slim.results.length > 0 && byteLen(`${JSON.stringify(slim)}\n`) > maxBytes) {
+    slim.results.pop();
+  }
+  out = `${JSON.stringify(slim)}\n`;
+  if (byteLen(out) <= maxBytes) return out;
+
+  // Step 4: Guaranteed minimal fallback strictly <= maxBytes
+  const minimal = {
+    platform: slim.platform,
+    dryRun: slim.dryRun,
+    summary: slim.summary,
+    chromiumFlagsOk: Boolean(slim.chromiumFlags && slim.chromiumFlags.ok),
+    truncated: true,
+  };
+  out = `${JSON.stringify(minimal)}\n`;
+  if (byteLen(out) <= maxBytes) return out;
+
+  const tiny = { truncated: true, ok: Boolean(payload.summary && payload.summary.failed === 0) };
+  out = `${JSON.stringify(tiny)}\n`;
+  return byteLen(out) <= maxBytes ? out : '{}\n';
+}
+
+function parseCsvArg(rawValue, flagName) {
+  if (typeof rawValue !== 'string' || !rawValue.trim()) {
+    throw createUsageError(`Option ${flagName} requires a non-empty comma-separated value.`);
+  }
+  const values = rawValue
+    .split(',')
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  if (values.length === 0) {
+    throw createUsageError(`Option ${flagName} requires a non-empty comma-separated value.`);
+  }
+  return values;
+}
+
+function parseCliArgs(argv = []) {
+  const opts = {
+    dryRun: false,
+    checkOnly: false,
+    listOnly: false,
+    enclave: false,
+    json: false,
+    noSudo: false,
+    failFast: false,
+    redactHome: false,
+    help: false,
+    platform: null,
+    categories: [],
+    tools: [],
+  };
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const a = argv[i];
+    if (a === '--dry-run') {
+      opts.dryRun = true;
+    } else if (a === '--check') {
+      opts.checkOnly = true;
+      opts.dryRun = true;
+    } else if (a === '--list') {
+      opts.listOnly = true;
+      opts.checkOnly = true;
+      opts.dryRun = true;
+    } else if (a === '--enclave') {
+      opts.enclave = true;
+    } else if (a === '--json') {
+      opts.json = true;
+    } else if (a === '--no-sudo') {
+      opts.noSudo = true;
+    } else if (a === '--fail-fast') {
+      opts.failFast = true;
+    } else if (a === '--redact-home') {
+      opts.redactHome = true;
+    } else if (a === '-h' || a === '--help') {
+      opts.help = true;
+    } else if (a === '--platform') {
+      const next = argv[i + 1];
+      if (!next || next.startsWith('-')) {
+        throw createUsageError('Option --platform requires a value (darwin, linux, or win32).');
+      }
+      opts.platform = argv[++i];
+    } else if (a.startsWith('--platform=')) {
+      const val = a.slice('--platform='.length);
+      if (!val.trim()) {
+        throw createUsageError('Option --platform requires a value (darwin, linux, or win32).');
+      }
+      opts.platform = val;
+    } else if (a === '--category' || a === '--categories') {
+      const next = argv[i + 1];
+      if (!next || next.startsWith('-')) {
+        throw createUsageError(`Option ${a} requires a comma-separated value.`);
+      }
+      opts.categories.push(...parseCsvArg(argv[++i], a));
+    } else if (a.startsWith('--category=') || a.startsWith('--categories=')) {
+      opts.categories.push(...parseCsvArg(a.slice(a.indexOf('=') + 1), '--category'));
+    } else if (a === '--tool' || a === '--tools') {
+      const next = argv[i + 1];
+      if (!next || next.startsWith('-')) {
+        throw createUsageError(`Option ${a} requires a comma-separated value.`);
+      }
+      opts.tools.push(...parseCsvArg(argv[++i], a));
+    } else if (a.startsWith('--tool=') || a.startsWith('--tools=')) {
+      opts.tools.push(...parseCsvArg(a.slice(a.indexOf('=') + 1), '--tools'));
+    } else {
+      throw createUsageError(`Unknown option: ${a}`);
+    }
+  }
+  return opts;
+}
+
+function printUsage() {
+  console.log([
+    'PaceMaker Cross-Platform Local Toolchain Installer (macOS / Linux / Windows)',
+    '',
+    'Usage: node scripts/install-tools.js [options]',
+    '',
+    'Options:',
+    '  --check                         Inspect installed status & Chromium keychain flags (no installs)',
+    '  --list                          List PaceMaker optional tools, categories & install status',
+    '  --dry-run                       Preview exact install plan without executing subprocesses',
+    '  --enclave                       Air-gapped enclave mode: zero outbound installs (fail-closed if missing)',
+    '  --category <csv>                Filter by category: analytics,runtime,dora,exports,video,all',
+    '  --tools <csv>                   Filter by tool IDs: duckdb,python3,uv,gh,chromium (playwright),ffmpeg',
+    '  --platform <darwin|linux|win32> Override OS target for --dry-run / --check inspection',
+    '  --no-sudo                       Skip Linux root package managers (use user-space managers only)',
+    '  --fail-fast                     Stop on first install failure (default: continue remaining)',
+    '  --redact-home                   Redact local home directory paths to ~ in output',
+    '  --json                          Output compact machine-readable JSON summary (<= 8 KiB)',
+    '  -h, --help                      Show this help text',
+    '',
+    'Supported tools (6):',
+    `  ${Object.keys(TOOL_CATALOG).join(', ')} (alias: playwright -> chromium)`,
+    '',
+    'Security:',
+    '  - Strictly opt-in: PaceMaker NEVER auto-installs tools during agent turns or audits.',
+    '  - Runs all package managers with shell: false, strict argv arrays, and scrubbed environment.',
+    `  - Enforces headless Chromium flags: ${REQUIRED_CHROMIUM_FLAGS.join(' ')}`,
+  ].join('\n'));
+}
+
+function main(argv = process.argv.slice(2)) {
+  let opts;
+  try {
+    opts = parseCliArgs(argv);
+  } catch (err) {
+    console.error(`[pacemaker-install-tools] ${err.message}`);
+    process.exit(err.exitCode || 2);
+  }
+
+  if (opts.help) {
+    printUsage();
+    process.exit(0);
+  }
+
+  let plan;
+  try {
+    plan = buildInstallPlan({
+      platform: opts.platform || process.platform,
+      categories: opts.categories,
+      tools: opts.tools,
+      noSudo: opts.noSudo,
+      enclave: opts.enclave,
+    });
+  } catch (err) {
+    console.error(`[pacemaker-install-tools] ${err.message}`);
+    process.exit(err.exitCode || 2);
+  }
+
+  const homeDirs = opts.redactHome ? collectHomeDirs(process.env) : [];
+  const fmtText = (str) => (opts.redactHome ? redactHomeString(str, homeDirs) : scrubSecrets(str));
+
+  if (!opts.json) {
+    console.log(
+      `PaceMaker Toolchain Installer (${plan.platform}${plan.enclave ? ', enclave' : ''}) — detected package managers: ${plan.managers.join(', ') || 'none'}`
+    );
+  }
+
+  const report = executeInstallPlan(plan, {
+    dryRun: opts.dryRun,
+    enclave: opts.enclave,
+    failFast: opts.failFast,
+    inheritStdio: !opts.json && !opts.dryRun && !opts.enclave,
+    onProgress: (rec) => {
+      if (opts.json) return;
+      if (rec.status === 'skipped-installed') {
+        const extra = rec.id === 'chromium'
+          ? ` [flags=${rec.headlessFlagsVerified ? 'ok' : 'check'}]`
+          : '';
+        console.log(`  [ok]     ${rec.id.padEnd(10)} (${rec.category.padEnd(9)}) installed at ${fmtText(rec.installedPath)}${extra}`);
+      } else if (rec.status === 'would-install') {
+        console.log(`  [plan]   ${rec.id.padEnd(10)} (${rec.category.padEnd(9)}) -> ${fmtText(rec.command)}`);
+      } else if (rec.status === 'enclave-blocked') {
+        console.log(`  [enclave] ${rec.id.padEnd(9)} (${rec.category.padEnd(9)}) ${fmtText(rec.note || '')}`);
+      } else if (rec.status === 'installed') {
+        console.log(`  [added]  ${rec.id.padEnd(10)} (${rec.category.padEnd(9)}) installed via ${rec.manager}`);
+      } else if (rec.status === 'manual-required') {
+        console.log(`  [manual] ${rec.id.padEnd(10)} (${rec.category.padEnd(9)}) ${fmtText(rec.note || '')}`);
+      } else {
+        console.log(`  [failed] ${rec.id.padEnd(10)} (${rec.category.padEnd(9)}) ${fmtText(rec.command || '')} -> ${fmtText(rec.error || `exit ${rec.exitCode}`)}`);
+      }
+    },
+  });
+
+  if (opts.json) {
+    process.stdout.write(formatJsonReport(report, {
+      maxBytes: MAX_JSON_REPORT_BYTES,
+      redactHome: opts.redactHome,
+      env: process.env,
+    }));
+  } else {
+    const s = report.summary;
+    const cf = report.chromiumFlags;
+    console.log('');
+    console.log(
+      `Chromium flags (${REQUIRED_CHROMIUM_FLAGS.join(' ')}): ${cf && cf.ok ? 'verified' : 'MISSING'}`
+    );
+    console.log(
+      `Summary: total=${s.total} installed=${s.alreadyInstalled + s.installed} `
+      + (opts.dryRun ? `wouldInstall=${s.wouldInstall} ` : `newlyInstalled=${s.installed} failed=${s.failed} `)
+      + (s.enclaveBlocked > 0 ? `enclaveBlocked=${s.enclaveBlocked} ` : '')
+      + `manualRequired=${s.manualRequired}`
+    );
+  }
+
+  if (!opts.dryRun && opts.enclave && report.summary.enclaveBlocked > 0) {
+    process.exit(2);
+  }
+  if (!opts.dryRun && report.summary.failed > 0) {
+    process.exit(1);
+  }
+}
+
+if (require.main === module) {
+  main();
+}
+
+module.exports = {
+  TOOL_CATALOG,
+  TOOL_INSTALL_RECIPES,
+  TOOL_ALIASES,
+  PACKAGE_MANAGER_BINARIES,
+  VALID_CATEGORIES,
+  REQUIRED_CHROMIUM_FLAGS,
+  SCRUBBED_ENV_KEYS,
+  ALLOWED_WIN_PATHEXT,
+  MAX_JSON_REPORT_BYTES,
+  scrubChildEnv,
+  scrubSecrets,
+  getHomeDir,
+  filterWindowsPathext,
+  redactHomeString,
+  assertRegularNonSymlinkFile,
+  isExecutableFile,
+  findExecutable,
+  detectPackageManagers,
+  findPlaywrightBinaries,
+  detectChromiumBinary,
+  detectToolBinary,
+  buildChromiumLaunchArgs,
+  verifyChromiumLaunchFlags,
+  normalizePlatform,
+  normalizeToolId,
+  selectTargetTools,
+  resolveInstallCommand,
+  resolveWindowsSafeInvocation,
+  buildInstallPlan,
+  executeInstallPlan,
+  formatJsonReport,
+  parseCliArgs,
+  printUsage,
+};

@@ -536,6 +536,23 @@ def write_text_atomic(
 # ---------------------------------------------------------------------------
 
 
+_SQL_COMMENT_LEX_RE = re.compile(
+    r"'[^']*(?:''[^']*)*'|\"[^\"]*(?:\"\"[^\"]*)*\"|--[^\n]*|/\*|\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$|['\"]"
+)
+_SQL_QUOTE_LEX_RE = re.compile(
+    r"'[^']*(?:''[^']*)*'|\"[^\"]*(?:\"\"[^\"]*)*\"|['\"]"
+)
+
+
+def _check_pg_escape_prefix(sql: str, quote_start: int) -> None:
+    if (
+        quote_start > 0
+        and sql[quote_start - 1] in ("e", "E")
+        and (quote_start == 1 or not (sql[quote_start - 2].isalnum() or sql[quote_start - 2] == "_"))
+    ):
+        raise EnclaveSecurityError("Enclave SQL guard blocked PostgreSQL E'...' escape-string literal")
+
+
 def _strip_sql_comments_quote_aware(sql: str, *, block_replacement: str) -> str:
     """
     Single-pass quote-aware SQL comment stripper.
@@ -544,133 +561,86 @@ def _strip_sql_comments_quote_aware(sql: str, *, block_replacement: str) -> str:
     ONLY outside quotes, and rejects unclosed quotes/comments and dollar-quoted literals.
     """
     out: list[str] = []
-    i = 0
+    pos = 0
     n = len(sql)
-    while i < n:
-        ch = sql[i]
-        if (
-            ch in ("e", "E")
-            and i + 1 < n
-            and sql[i + 1] == "'"
-            and (i == 0 or not (sql[i - 1].isalnum() or sql[i - 1] == "_"))
-        ):
-            raise EnclaveSecurityError("Enclave SQL guard blocked PostgreSQL E'...' escape-string literal")
+    while pos < n:
+        m = _SQL_COMMENT_LEX_RE.search(sql, pos)
+        if m is None:
+            out.append(sql[pos:])
+            break
+        start, end = m.span()
+        tok = m.group(0)
+        if start > pos:
+            out.append(sql[pos:start])
+        ch = tok[0]
         if ch == "'":
-            out.append("'")
-            i += 1
-            closed = False
-            while i < n:
-                if sql[i] == "'":
-                    if i + 1 < n and sql[i + 1] == "'":
-                        out.append("''")
-                        i += 2
-                        continue
-                    out.append("'")
-                    i += 1
-                    closed = True
-                    break
-                out.append(sql[i])
-                i += 1
-            if not closed:
+            _check_pg_escape_prefix(sql, start)
+            if len(tok) == 1:
                 raise EnclaveSecurityError("Enclave SQL guard blocked unclosed single-quoted literal")
+            out.append(tok)
+            pos = end
         elif ch == '"':
-            out.append('"')
-            i += 1
-            closed = False
-            while i < n:
-                if sql[i] == '"':
-                    if i + 1 < n and sql[i + 1] == '"':
-                        out.append('""')
-                        i += 2
-                        continue
-                    out.append('"')
-                    i += 1
-                    closed = True
-                    break
-                out.append(sql[i])
-                i += 1
-            if not closed:
+            if len(tok) == 1:
                 raise EnclaveSecurityError("Enclave SQL guard blocked unclosed double-quoted identifier")
-        elif ch == "-" and i + 1 < n and sql[i + 1] == "-":
-            i += 2
-            while i < n and sql[i] != "\n":
-                i += 1
-            if i < n and sql[i] == "\n":
-                out.append("\n")
-                i += 1
-        elif ch == "/" and i + 1 < n and sql[i + 1] == "*":
+            out.append(tok)
+            pos = end
+        elif ch == "-":
+            # Line comment: strip comment body (newline preserved on next slice)
+            pos = end
+        elif ch == "/":
+            # Nested /* ... */ block comment
             depth = 1
-            i += 2
+            i = end
             while i < n and depth > 0:
-                if sql[i] == "/" and i + 1 < n and sql[i + 1] == "*":
+                next_open = sql.find("/*", i)
+                next_close = sql.find("*/", i)
+                if next_close == -1:
+                    raise EnclaveSecurityError("Enclave SQL guard blocked unclosed block comment")
+                if next_open != -1 and next_open < next_close:
                     depth += 1
-                    i += 2
-                elif sql[i] == "*" and i + 1 < n and sql[i + 1] == "/":
-                    depth -= 1
-                    i += 2
+                    i = next_open + 2
                 else:
-                    i += 1
+                    depth -= 1
+                    i = next_close + 2
             if depth != 0:
                 raise EnclaveSecurityError("Enclave SQL guard blocked unclosed block comment")
             if block_replacement:
                 out.append(block_replacement)
-        elif ch == "$" and DOLLAR_QUOTE_AT_RE.match(sql, i):
+            pos = i
+        elif ch == "$":
             raise EnclaveSecurityError("Enclave SQL guard blocked dollar-quoted SQL literal")
         else:
-            out.append(ch)
-            i += 1
+            out.append(tok)
+            pos = end
     return "".join(out)
 
 
 def _strip_single_quoted_literals(sql: str) -> str:
     """Replace single-quoted string literals with '' and double-quoted identifiers with \"\" for keyword/statement checks."""
     out: list[str] = []
-    i = 0
+    pos = 0
     n = len(sql)
-    while i < n:
-        ch = sql[i]
-        if (
-            ch in ("e", "E")
-            and i + 1 < n
-            and sql[i + 1] == "'"
-            and (i == 0 or not (sql[i - 1].isalnum() or sql[i - 1] == "_"))
-        ):
-            raise EnclaveSecurityError("Enclave SQL guard blocked PostgreSQL E'...' escape-string literal")
+    while pos < n:
+        m = _SQL_QUOTE_LEX_RE.search(sql, pos)
+        if m is None:
+            out.append(sql[pos:])
+            break
+        start, end = m.span()
+        tok = m.group(0)
+        if start > pos:
+            out.append(sql[pos:start])
+        ch = tok[0]
         if ch == "'":
-            out.append("'")
-            i += 1
-            closed = False
-            while i < n:
-                if sql[i] == "'":
-                    if i + 1 < n and sql[i + 1] == "'":
-                        i += 2
-                        continue
-                    out.append("'")
-                    i += 1
-                    closed = True
-                    break
-                i += 1
-            if not closed:
+            _check_pg_escape_prefix(sql, start)
+            if len(tok) == 1:
                 raise EnclaveSecurityError("Enclave SQL guard blocked unclosed single-quoted literal")
-        elif ch == '"':
-            out.append('"')
-            i += 1
-            closed = False
-            while i < n:
-                if sql[i] == '"':
-                    if i + 1 < n and sql[i + 1] == '"':
-                        i += 2
-                        continue
-                    out.append('"')
-                    i += 1
-                    closed = True
-                    break
-                i += 1
-            if not closed:
-                raise EnclaveSecurityError("Enclave SQL guard blocked unclosed double-quoted identifier")
+            out.append("''")
+            pos = end
         else:
-            out.append(ch)
-            i += 1
+            if len(tok) == 1:
+                raise EnclaveSecurityError("Enclave SQL guard blocked unclosed double-quoted identifier")
+            out.append('""')
+            pos = end
     return "".join(out)
 
 
@@ -798,24 +768,27 @@ def validate_sql_enclave(
     # 2) spaced (" ") catches COPY/*x*/TO obfuscation
     # Also rejects unclosed quotes/comments and dollar-quoted literals ($tag$...$tag$).
     collapsed = _strip_sql_comments_quote_aware(sql, block_replacement="")
-    spaced = _strip_sql_comments_quote_aware(sql, block_replacement=" ")
+    spaced = _strip_sql_comments_quote_aware(sql, block_replacement=" ") if "/*" in sql else collapsed
 
-    if CLI_DOT_CMD_RE.search(collapsed) or CLI_DOT_CMD_RE.search(spaced):
+    if CLI_DOT_CMD_RE.search(collapsed) or (spaced is not collapsed and CLI_DOT_CMD_RE.search(spaced)):
         raise EnclaveSecurityError("Enclave SQL guard blocked comment-obfuscated DuckDB CLI dot-command")
 
     # Check remote URI schemes everywhere (including raw string literals!)
-    for variant in (sql, collapsed, spaced):
-        m_uri = REMOTE_SCHEME_RE.search(variant)
-        if m_uri:
-            raise EnclaveSecurityError(
-                f"Enclave SQL guard blocked forbidden remote URI scheme: {m_uri.group(0)!r}"
-            )
+    uri_variants = (sql,) if (collapsed == sql and spaced == sql) else ((sql, collapsed) if spaced == collapsed else (sql, collapsed, spaced))
+    for variant in uri_variants:
+        if "://" in variant or "md:" in variant or "MD:" in variant or "Md:" in variant or "mD:" in variant:
+            m_uri = REMOTE_SCHEME_RE.search(variant)
+            if m_uri:
+                raise EnclaveSecurityError(
+                    f"Enclave SQL guard blocked forbidden remote URI scheme: {m_uri.group(0)!r}"
+                )
 
     # Strip single-quoted string literals BEFORE keyword matching on valid SQL,
     # while STILL checking collapsed/spaced unquoted structures so string data
     # like a repo named 'loader' doesn't false-positive, yet INSTALL/LOAD/COPY
     # statements are always caught.
-    for variant in (collapsed, spaced):
+    check_variants = (collapsed,) if spaced == collapsed else (collapsed, spaced)
+    for variant in check_variants:
         unquoted = _strip_single_quoted_literals(variant)
         m_kw = FORBIDDEN_SQL_KEYWORD_RE.search(unquoted)
         if m_kw:
@@ -827,7 +800,7 @@ def validate_sql_enclave(
             raise EnclaveSecurityError(
                 f"Enclave SQL guard blocked forbidden external function: {m_fn.group(0).strip()!r}"
             )
-        m_rscan = FORBIDDEN_REPLACEMENT_SCAN_RE.search(variant)
+        m_rscan = FORBIDDEN_REPLACEMENT_SCAN_RE.search(unquoted)
         if m_rscan:
             raise EnclaveSecurityError(
                 "Enclave SQL guard blocked string-literal replacement scan in FROM/JOIN"
@@ -1962,8 +1935,59 @@ def _parse_multi_json_arrays(stdout: str) -> list[list[dict[str, Any]]]:
     return results
 
 
+TABLE_COLUMN_TYPES: dict[str, dict[str, str]] = {
+    "repos": {
+        "repo_name": "VARCHAR", "visibility": "VARCHAR", "is_owned": "BOOLEAN",
+        "commits": "BIGINT", "prog_ins": "BIGINT", "prog_del": "BIGINT",
+        "code_ins": "BIGINT", "ai_co_authored": "BIGINT", "orch_commits": "BIGINT",
+        "test_commits": "BIGINT", "is_harness_repo": "BOOLEAN",
+        "first_date": "VARCHAR", "last_date": "VARCHAR",
+    },
+    "commits": {
+        "commit_idx": "BIGINT", "commit_date": "VARCHAR", "week": "VARCHAR",
+        "month": "VARCHAR", "quarter": "VARCHAR", "year": "INTEGER",
+        "repo_name": "VARCHAR", "is_owned": "BOOLEAN", "is_merge": "BOOLEAN",
+        "has_ai": "BOOLEAN", "has_orch": "BOOLEAN", "orch_markers": "VARCHAR",
+        "prog_ins": "BIGINT", "prog_del": "BIGINT", "diff_lines": "BIGINT",
+        "files_touched": "BIGINT", "distinct_dirs": "BIGINT", "subsystems_count": "BIGINT",
+        "is_vertical_slice": "BOOLEAN", "touches_test": "BOOLEAN",
+        "touches_doc": "BOOLEAN", "is_revert": "BOOLEAN",
+    },
+    "daily_activity": {
+        "activity_date": "VARCHAR", "week": "VARCHAR", "month": "VARCHAR",
+        "quarter": "VARCHAR", "year": "INTEGER", "commits": "BIGINT",
+        "prog_ins": "BIGINT", "prog_del": "BIGINT", "code_ins": "BIGINT",
+        "ai_co_authored": "BIGINT", "orch_commits": "BIGINT", "test_commits": "BIGINT",
+        "doc_commits": "BIGINT", "reverts": "BIGINT", "active_repos_count": "BIGINT",
+        "active_subsystems_count": "BIGINT", "median_diff_lines": "DOUBLE",
+    },
+    "vibes_provenance": {
+        "row_id": "BIGINT", "repo_name": "VARCHAR", "status": "VARCHAR",
+        "total_commits": "BIGINT", "vibes_attested_commits": "BIGINT",
+        "trailer_only_commits": "BIGINT", "human_only_commits": "BIGINT",
+        "vibes_attested_line_spans": "BIGINT", "vibes_attested_unique_lines": "BIGINT",
+        "vibes_rework_7d_pct": "DOUBLE", "human_rework_7d_pct": "DOUBLE",
+        "vibes_rework_14d_pct": "DOUBLE", "human_rework_14d_pct": "DOUBLE",
+        "vibes_rework_30d_pct": "DOUBLE", "human_rework_30d_pct": "DOUBLE",
+        "vibes_test_co_commit_pct": "DOUBLE", "human_test_co_commit_pct": "DOUBLE",
+        "primary_tool": "VARCHAR", "primary_model": "VARCHAR", "sessions": "BIGINT",
+    },
+    "dora_runs": {
+        "row_id": "BIGINT", "repo_name": "VARCHAR", "provider": "VARCHAR",
+        "status": "VARCHAR", "dora_band": "VARCHAR", "total_deployments": "BIGINT",
+        "deployments_per_active_week": "DOUBLE", "failed_incidents": "BIGINT",
+        "cfr_pct": "DOUBLE", "pr_count": "BIGINT",
+        "review_turnaround_median_h": "DOUBLE", "time_to_merge_median_h": "DOUBLE",
+        "lead_time_median_h": "DOUBLE", "ci_runs_total": "BIGINT",
+        "retried_runs": "BIGINT", "flake_rate_pct": "DOUBLE", "rerun_rate_pct": "DOUBLE",
+    },
+}
+
+CLI_JSON_BATCH_SIZE = 10000
+
+
 def _build_ingest_sql_script(dataset: dict[str, list[dict[str, Any]]]) -> str:
-    """Build deterministic DDL + batched INSERT SQL script for DuckDB CLI."""
+    """Build deterministic DDL + vectorized batched INSERT SQL script for DuckDB CLI."""
     parts: list[str] = [ENCLAVE_SESSION_PREAMBLE, "BEGIN TRANSACTION;\n"]
     for ddl in SCHEMA_DDL_STATEMENTS:
         parts.append(ddl + "\n")
@@ -1973,13 +1997,36 @@ def _build_ingest_sql_script(dataset: dict[str, list[dict[str, Any]]]) -> str:
         if not rows:
             continue
         col_list = ", ".join(cols)
-        for start in range(0, len(rows), CLI_INSERT_BATCH_SIZE):
-            batch = rows[start : start + CLI_INSERT_BATCH_SIZE]
+        if len(rows) <= CLI_INSERT_BATCH_SIZE:
             values_sql = ",\n".join(
                 "(" + ", ".join(_sql_literal(row.get(c)) for c in cols) + ")"
-                for row in batch
+                for row in rows
             )
             parts.append(f"INSERT INTO {table} ({col_list}) VALUES\n{values_sql};\n")
+        else:
+            schema_json = json.dumps(
+                {c: TABLE_COLUMN_TYPES[table][c] for c in cols},
+                separators=(",", ":"),
+            )
+            for start in range(0, len(rows), CLI_JSON_BATCH_SIZE):
+                batch = rows[start : start + CLI_JSON_BATCH_SIZE]
+                clean_batch = [
+                    {
+                        c: (
+                            row.get(c).replace("\r", " ").replace("\n", " ").replace("\x00", "")
+                            if isinstance(row.get(c), str)
+                            else row.get(c)
+                        )
+                        for c in cols
+                    }
+                    for row in batch
+                ]
+                json_lit = json.dumps(clean_batch, separators=(",", ":"), ensure_ascii=False).replace("'", "''")
+                parts.append(
+                    f"INSERT INTO {table} ({col_list}) "
+                    f"SELECT {', '.join('r.' + c for c in cols)} "
+                    f"FROM (SELECT UNNEST(from_json('{json_lit}', '[{schema_json}]')) AS r);\n"
+                )
     parts.append("COMMIT;\n")
     return "".join(parts)
 

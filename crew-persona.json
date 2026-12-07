@@ -88,5 +88,49 @@
       "opencode",
       "cursor"
     ]
+  },
+  "tooling": {
+    "schemaVersion": 1,
+    "installer": "scripts/install-tools.js",
+    "probeHook": "hooks/tooling.js",
+    "autoInstall": false,
+    "enclaveSupported": true,
+    "maxSummaryBytes": 8192,
+    "tools": [
+      {
+        "id": "python3",
+        "category": "runtime",
+        "optional": false
+      },
+      {
+        "id": "duckdb",
+        "category": "analytics",
+        "optional": true
+      },
+      {
+        "id": "uv",
+        "category": "runtime",
+        "optional": true
+      },
+      {
+        "id": "gh",
+        "category": "dora",
+        "optional": true
+      },
+      {
+        "id": "chromium",
+        "category": "exports",
+        "optional": true,
+        "requiredFlags": [
+          "--use-mock-keychain",
+          "--password-store=basic"
+        ]
+      },
+      {
+        "id": "ffmpeg",
+        "category": "video",
+        "optional": true
+      }
+    ]
   }
 }

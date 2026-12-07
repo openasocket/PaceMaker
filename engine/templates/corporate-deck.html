@@ -420,6 +420,9 @@
       const liveCx = DATA.complexity_vector?.code_structural_live || {};
       const commitCx = DATA.complexity_vector?.commit_structural_post || DATA.complexity_vector?.commit_structural_overall || {};
       const pulse = DATA.crew_pulse || {};
+      const dora = DATA.dora_metrics && typeof DATA.dora_metrics === 'object' ? DATA.dora_metrics : null;
+      const vibes = DATA.vibes_correlation && typeof DATA.vibes_correlation === 'object' ? DATA.vibes_correlation : null;
+      const busFactor = DATA.bus_factor_and_hotspots && typeof DATA.bus_factor_and_hotspots === 'object' ? DATA.bus_factor_and_hotspots : null;
 
       const windowLabel = DATA.meta?.window_label || corp.window_label || 'All-Time';
       const dateRange = `${DATA.meta?.date_range?.start || ''} → ${DATA.meta?.date_range?.end || ''}`;
@@ -441,6 +444,27 @@
         if (v >= 1_000) return `${(v / 1_000).toFixed(1)}k`;
         return String(Math.round(v));
       };
+
+      const statSrc = (pc.has_comparison && pc.ci_95_low != null && pc.ci_95_high != null) ? pc : inf;
+      const statBadgeText = (statSrc.ci_95_low != null && statSrc.ci_95_high != null)
+        ? `95% CI [${Number(statSrc.ci_95_low).toFixed(2)}×, ${Number(statSrc.ci_95_high).toFixed(2)}×] · Cliff's δ=${statSrc.cliffs_delta != null ? Number(statSrc.cliffs_delta).toFixed(2) : 'N/A'} (${statSrc.effect_magnitude || 'negligible'})`
+        : `Confidence: ${statSrc.confidence_verdict || 'baseline_only'}`;
+
+      const doraPort = dora?.portfolio || null;
+      const doraBadgeText = doraPort
+        ? `DORA: Lead ${doraPort.pr_metrics?.lead_time_for_changes_hours?.median != null ? `${Number(doraPort.pr_metrics.lead_time_for_changes_hours.median).toFixed(1)}h` : 'N/A'} (${doraPort.pr_metrics?.lead_time_for_changes_hours?.dora_band || 'insufficient_data'}) · Deploys ${doraPort.deployment_frequency?.deployments_per_active_week != null ? `${Number(doraPort.deployment_frequency.deployments_per_active_week).toFixed(1)}/wk` : 'N/A'} · CFR ${doraPort.change_failure_rate?.cfr_pct != null ? `${Number(doraPort.change_failure_rate.cfr_pct).toFixed(1)}%` : 'N/A'} · CI Flake ${doraPort.ci_reliability?.flake_rate_pct != null ? `${Number(doraPort.ci_reliability.flake_rate_pct).toFixed(1)}%` : 'N/A'}`
+        : '';
+
+      const vibesCorrelated = vibes && vibes.status === 'correlated' && vibes.portfolio;
+      const vibesBadgeText = vibesCorrelated
+        ? `VIBES: ${Number(vibes.portfolio.ai_vs_human_split?.vibes_attested_commit_pct || 0).toFixed(1)}% attested · 14d rework ${vibes.portfolio.rework_churn?.['14d']?.vibes_attested?.rework_rate_pct != null ? `${Number(vibes.portfolio.rework_churn['14d'].vibes_attested.rework_rate_pct).toFixed(1)}%` : 'N/A'} vs human ${vibes.portfolio.rework_churn?.['14d']?.human_only?.rework_rate_pct != null ? `${Number(vibes.portfolio.rework_churn['14d'].human_only.rework_rate_pct).toFixed(1)}%` : 'N/A'}`
+        : '';
+
+      const bfBadgeText = busFactor
+        ? (busFactor.bus_factor?.status === 'analyzed'
+          ? `Bus Factor: min=${fmtInt(busFactor.bus_factor.min_bus_factor ?? 1)} · ${fmtInt(busFactor.bus_factor.silo_subsystems_count || 0)} silo(s) · ${fmtInt(busFactor.hotspots?.burning_files_count || 0)} burning file(s)`
+          : `Bus Factor: ${busFactor.bus_factor?.status || busFactor.status || 'solo_mode_na'} · ${fmtInt(busFactor.hotspots?.burning_files_count || 0)} burning file(s)`)
+        : '';
 
       const ragClass = (st) => {
         const s = String(st || '').toLowerCase();
@@ -538,10 +562,10 @@
                 </article>
               </div>
 
-              <div class="board-card" style="background:var(--paper-alt);display:flex;justify-content:space-between;align-items:center;gap:24px">
+                <div class="board-card" style="background:var(--paper-alt);display:flex;justify-content:space-between;align-items:center;gap:24px">
                 <div>
-                  <p class="board-kicker" style="margin-bottom:6px">Governance &amp; Telemetry Integrity</p>
-                  <p class="board-sub" style="color:var(--ink);font-size:19px">4-layer SHA-deduplicated audit (${esc(dateRange)}) · Scope: ${esc(DATA.meta?.scope_profile || 'portfolio')} · Author mode: ${esc(DATA.meta?.author_mode || 'solo')} · ${esc(DATA.meta?.privacy_policy?.private_repos_redacted ?? 0)} private repo(s) redacted fail-closed.</p>
+                  <p class="board-kicker" style="margin-bottom:6px">Governance, Confidence &amp; Telemetry Integrity</p>
+                  <p class="board-sub" style="color:var(--ink);font-size:18px">4-layer SHA-deduplicated audit (${esc(dateRange)}) · ${esc(statBadgeText)}${doraBadgeText ? ` · ${esc(doraBadgeText)}` : ''}${bfBadgeText ? ` · ${esc(bfBadgeText)}` : ''}</p>
                 </div>
                 <span class="rag-pill ${ragClass(roi.verdict)}">${esc(roi.label || 'Verified')}</span>
               </div>
@@ -673,9 +697,9 @@
               <div class="roi-split">
                 <div class="roi-grid-2x2">
                   <article class="board-card">
-                    <p class="board-kicker">Velocity Multiplier</p>
+                    <p class="board-kicker">Velocity Multiplier &amp; 95% CI</p>
                     <p class="board-val" style="color:var(--accent)">${Number(roi.velocity_multiplier || 1).toFixed(2)}×</p>
-                    <p class="board-sub">Post-inflection active-day pace vs. 1.0× self-baseline</p>
+                    <p class="board-sub">${esc(statBadgeText)}</p>
                   </article>
                   <article class="board-card">
                     <p class="board-kicker">Period Pace Ratio</p>
@@ -683,14 +707,14 @@
                     <p class="board-sub">${esc(corp.period_label || 'Intra-Window')} active-day ratio</p>
                   </article>
                   <article class="board-card">
-                    <p class="board-kicker">AI Co-Authored (LB)</p>
-                    <p class="board-val" style="color:var(--teal)">${Number(roi.ai_co_authored_pct || 0).toFixed(1)}%</p>
-                    <p class="board-sub">Verified lower bound from explicit git trailers</p>
+                    <p class="board-kicker">${vibesCorrelated ? 'VIBES AI Provenance &amp; Rework' : 'AI Co-Authored (LB)'}</p>
+                    <p class="board-val" style="color:var(--teal)">${vibesCorrelated ? `${Number(vibes.portfolio.ai_vs_human_split?.vibes_attested_commit_pct || 0).toFixed(1)}%` : `${Number(roi.ai_co_authored_pct || 0).toFixed(1)}%`}</p>
+                    <p class="board-sub">${vibesCorrelated ? esc(vibesBadgeText) : 'Verified lower bound from explicit git trailers'}</p>
                   </article>
                   <article class="board-card">
-                    <p class="board-kicker">Orchestration / Flywheel</p>
-                    <p class="board-val">${Number(roi.orchestration_pct || 0).toFixed(1)}%</p>
-                    <p class="board-sub">Flywheel ratio: ${DATA.flywheel?.post_harness_commits > 0 ? `${Number(DATA.flywheel.downstream_per_harness_ratio || 0).toFixed(1)}:1` : 'N/A'}</p>
+                    <p class="board-kicker">${doraPort ? 'DORA Lead Time &amp; CFR' : 'Orchestration / Flywheel'}</p>
+                    <p class="board-val">${doraPort && doraPort.pr_metrics?.lead_time_for_changes_hours?.median != null ? `${Number(doraPort.pr_metrics.lead_time_for_changes_hours.median).toFixed(1)}h` : `${Number(roi.orchestration_pct || 0).toFixed(1)}%`}</p>
+                    <p class="board-sub">${doraPort ? esc(doraBadgeText) : `Flywheel ratio: ${DATA.flywheel?.post_harness_commits > 0 ? `${Number(DATA.flywheel.downstream_per_harness_ratio || 0).toFixed(1)}:1` : 'N/A'}`}</p>
                   </article>
                 </div>
 
@@ -776,7 +800,7 @@
                    </table>`}
 
               <div class="board-card" style="background:var(--paper-alt);padding:20px 26px">
-                <p class="board-kicker" style="margin-bottom:8px">Recommended Next-Cycle Routing</p>
+                <p class="board-kicker" style="margin-bottom:8px">Recommended Next-Cycle Routing${bfBadgeText ? ` · ${esc(bfBadgeText)}` : ''}</p>
                 <div style="display:flex;flex-wrap:wrap;gap:14px">
                   ${(handoffs.length > 0 ? handoffs.slice(0, 4) : [{ persona: 'Engineering Leadership', reason: 'Maintain current verification & vertical-slice cadence.' }]).map((h) => `
                     <div style="flex:1 1 360px;background:var(--card);border:1px solid var(--line);border-radius:6px;padding:12px 16px">

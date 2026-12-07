@@ -1876,16 +1876,44 @@ def build_quality_radar(
         cx_status = "healthy"
         cx_msg = f"Healthy modularity: deep-nesting {deep_nest:.1f}%, avg function {avg_fn:.1f} LOC ({dec_density:.1f} branches/kLOC)."
 
-    # 6. Empirical Harness / Tool ROI Verdict
+    # 6. Empirical Harness / Tool ROI Verdict (with Commit-Splitting Vanity-Spike Guard)
+    pre_loc_day = float(pre_summary.get("prog_loc_per_active_day", 0.0))
+    post_loc_day = float(post_summary.get("prog_loc_per_active_day", 0.0))
+    pre_med_diff = float(pre_summary.get("median_diff_lines", 0.0))
+    loc_day_ratio = round(post_loc_day / pre_loc_day, 2) if pre_loc_day > 0.0 else None
+    commit_splitting_suspected = bool(
+        not is_baseline_only
+        and headline_multiplier >= 1.5
+        and pre_med_diff >= 25.0
+        and med_diff <= max(20.0, pre_med_diff * 0.40)
+        and loc_day_ratio is not None
+        and loc_day_ratio < min(1.25, headline_multiplier * 0.50)
+    )
+    if commit_splitting_suspected:
+        split_alert_msg = (
+            f"Commit-splitting vanity spike detected: commits/active-day rose {headline_multiplier:.1f}x "
+            f"while median diff shrank {pre_med_diff:.0f} -> {med_diff:.0f} LOC and strict LOC/day moved "
+            f"{loc_day_ratio:.2f}x — do not mistake fragmented commits for genuine throughput lift."
+        )
+        alerts.append(split_alert_msg)
+
     quality_regressed = (
         test_status == "alert"
         or bloat_status == "alert"
+        or vslice_status == "alert"
         or revert_status == "alert"
         or cx_status == "alert"
+        or commit_splitting_suspected
     )
     if is_baseline_only:
         roi_status = "baseline_only"
         roi_msg = "Baseline profile established (<10 commits or <4 active days); collect more history to measure tool/harness ROI."
+    elif commit_splitting_suspected:
+        roi_status = "speed_at_quality_cost"
+        roi_msg = (
+            f"Vanity commit-splitting warning: commits/day rose {headline_multiplier:.1f}x while median diff "
+            f"shrank {pre_med_diff:.0f} -> {med_diff:.0f} LOC and strict LOC/day moved only {loc_day_ratio:.2f}x."
+        )
     elif headline_multiplier >= 1.25:
         if not quality_regressed:
             roi_status = "positive_both"
@@ -1943,6 +1971,8 @@ def build_quality_radar(
             "label": "Tool & Harness ROI Verdict",
             "status": roi_status,
             "velocity_multiplier": headline_multiplier,
+            "loc_per_day_ratio": loc_day_ratio,
+            "commit_splitting_suspected": commit_splitting_suspected,
             "quality_preserved": not quality_regressed,
             "summary": roi_msg,
         },
@@ -2037,8 +2067,19 @@ def build_quality_radar(
         signals["dora_ci_flake_rate"] = ci_signal
         dora_advisories.append({"id": "dora_ci_flake_rate", **ci_signal})
 
-    # Advisory notes (VIBES 14d AI-vs-Human rework delta + team Bus-Factor silos + Churn x Complexity burning files)
+    # Advisory notes (vanity commit-splitting + VIBES 14d AI-vs-Human rework delta + team Bus-Factor silos + Churn x Complexity burning files)
     advisory_notes: list[dict[str, Any]] = []
+    if commit_splitting_suspected:
+        advisory_notes.append({
+            "id": "vanity_commit_splitting",
+            "severity": "HIGH",
+            "category": "Commit-Splitting / Vanity Metric Guard",
+            "commits_multiplier": headline_multiplier,
+            "loc_per_day_ratio": loc_day_ratio,
+            "pre_median_diff_lines": pre_med_diff,
+            "post_median_diff_lines": med_diff,
+            "summary": roi_msg,
+        })
 
     # VIBES 14d rework advisory signal (added ONLY when VIBES is correlated; zero verdict change when absent!)
     if isinstance(vibes_correlation, dict) and vibes_correlation.get("status") == "correlated":
@@ -3328,6 +3369,17 @@ def build_corporate_kpi(
 
     # Tool & Orchestrator ROI Summary (honest empirical verdict)
     roi_sig = signals["harness_roi_verdict"]
+    commit_splitting_suspected = bool(roi_sig.get("commit_splitting_suspected", False))
+    if commit_splitting_suspected:
+        register.append({
+            "severity": "HIGH",
+            "category": "Commit-Splitting / Vanity Metric Guard",
+            "finding": str(roi_sig.get("summary") or "Commit count surged while median diff collapsed and strict LOC/day stayed flat."),
+            "target": f"Window: {window_label}",
+            "recommended_action": "Evaluate delivery on surviving vertical slices, strict LOC, and DORA lead time rather than raw commit counts.",
+        })
+        register.sort(key=lambda r: (sev_rank.get(r["severity"], 9), r["category"], r["target"]))
+
     ai_pct = round(float(l3.get("co_authored_by_ai_pct", 0.0)), 1)
     orch_commits = int(l3.get("orchestration_marked_commits", 0))
     orch_pct = round(100.0 * orch_commits / max(1, cur_w["commits"]), 1) if cur_w["commits"] > 0 else 0.0
@@ -3336,10 +3388,16 @@ def build_corporate_kpi(
         or (not is_baseline_only and float(inflection.get("headline_multiplier", 1.0)) >= 1.25)
     )
     warning_flags: list[str] = []
+    if commit_splitting_suspected:
+        warning_flags.append(
+            f"Commit-splitting vanity spike flagged: {roi_sig.get('summary') or 'commits surged while diff size collapsed and LOC/day stayed flat.'}"
+        )
     if pace_rose and test_status == "ALERT":
         warning_flags.append("Velocity rose while test-touching coverage dropped — speed-at-quality-cost detected.")
     if pace_rose and diff_status == "ALERT":
         warning_flags.append("Velocity rose alongside mega-diff bloat — tighten review & vertical-slice gates.")
+    if pace_rose and vs_status == "ALERT":
+        warning_flags.append("Velocity rose while vertical-slice test pairing stayed below threshold — pair tests with source edits.")
     if pace_rose and rev_status == "ALERT":
         warning_flags.append("Velocity rose alongside elevated revert rate — strengthen pre-merge verification.")
     if pace_rose and cx_status == "ALERT":
@@ -4397,8 +4455,19 @@ def build_social_story(
     cleanup_del = int(cleanup.get("lines_deleted") or 0)
     cleanup_date = str(cleanup.get("date") or "N/A")
 
-    # Headline & subtitle (celebrating achievements, growth, and milestones — zero status words)
-    if has_comp and cpad_ratio is not None and cpad_ratio >= 1.15:
+    # Headline & subtitle (celebrating genuine growth; staying candid when quality guardrails or commit-splitting flag!)
+    roi_sig_social = (quality_radar.get("signals") or {}).get("harness_roi_verdict") or {}
+    vanity_or_quality_caution = (
+        roi_sig_social.get("status") == "speed_at_quality_cost"
+        or bool(roi_sig_social.get("commit_splitting_suspected", False))
+    )
+    if vanity_or_quality_caution:
+        headline = f"{window_label}: Pace vs. Craft Reality Check"
+        subtitle = (
+            f"{fmt_int(l3['commits'])} verified updates logged ({cur_pace:.1f}/active day), "
+            f"with commit-sizing or guardrail review recommended before celebrating raw pace."
+        )
+    elif has_comp and cpad_ratio is not None and cpad_ratio >= 1.15:
         headline = f"{window_label}: {cpad_ratio:.1f}× Faster Delivery Pace {period_label}"
         subtitle = (
             f"{fmt_int(l3['commits'])} verified milestones shipped at {clean_landing_pct:.2f}% clean-landing reliability "
@@ -4422,7 +4491,14 @@ def build_social_story(
     inf_month = str(inflection.get("date") or "")[:7] if not is_baseline_only else ""
     month_points = _build_month_points(monthly_series, inf_month)
 
-    if has_comp and cpad_ratio is not None:
+    if vanity_or_quality_caution:
+        s1_stat = f"{mult:.1f}× Raw Pace"
+        s1_delta = "Guardrail Review"
+        s1_copy = (
+            f"Daily updates shifted from {pri_pace:.1f} to {cur_pace:.1f}/day, "
+            f"but commit-sizing or quality guardrails flagged trade-offs to fix before claiming net lift."
+        )
+    elif has_comp and cpad_ratio is not None:
         s1_stat = f"{cpad_ratio:.1f}× {period_label}"
         s1_delta = fmt_signed_pct(period_comparison.get("commits_per_active_day_delta_pct"))
         s1_copy = (
@@ -4454,8 +4530,8 @@ def build_social_story(
     slide_1 = {
         "slide": 1,
         "id": "hook_inflection",
-        "eyebrow": f"{window_label} · Breakthrough Year",
-        "title": "A Step-Change Worth Celebrating",
+        "eyebrow": f"{window_label} · Guardrail Check" if vanity_or_quality_caution else f"{window_label} · Breakthrough Year",
+        "title": "Pace vs. Craft Reality Check" if vanity_or_quality_caution else "A Step-Change Worth Celebrating",
         "stat": s1_stat,
         "copy": s1_copy,
         "kpis": [
@@ -7375,13 +7451,25 @@ def render_personal_journal_markdown(story: dict[str, Any]) -> str:
             f"vs. {pc['prior_window']['commits_per_active_day']:.1f} prior ({fmt_signed_pct(pc['commits_per_active_day_delta_pct'])}, {fmt_ratio(pc['commits_per_active_day_ratio'])})."
         )
     elif story["inflection"]["status"] != "baseline_only":
+        inf_j = story["inflection"]
         lines.append(
-            f"- **Inflection Trajectory:** {story['inflection']['headline_multiplier']:.1f}× over your 1.0× self-baseline "
-            f"({story['inflection']['pre_window']['commits_per_active_day']:.1f} -> {story['inflection']['post_window']['commits_per_active_day']:.1f} commits/active-day)."
+            f"- **Inflection Trajectory:** {inf_j['headline_multiplier']:.1f}× over your 1.0× self-baseline "
+            f"({inf_j['pre_window']['commits_per_active_day']:.1f} -> {inf_j['post_window']['commits_per_active_day']:.1f} commits/active-day)."
         )
     else:
         lines.append(
             f"- **Baseline Cadence:** {story['baseline']['rate_commits_per_active_day']:.1f} commits/active-day established cleanly."
+        )
+
+    inf_stat = story.get("inflection") or {}
+    stat_src = pc if (pc.get("has_comparison") and pc.get("ci_95_low") is not None) else inf_stat
+    if stat_src.get("ci_95_low") is not None and stat_src.get("ci_95_high") is not None:
+        ci_n = int(stat_src.get("n_resamples") or BOOTSTRAP_N_RESAMPLES)
+        cd_val = stat_src.get("cliffs_delta")
+        cd_str = f"{float(cd_val):+.4f} ({stat_src.get('effect_magnitude') or 'negligible'})" if cd_val is not None else "N/A"
+        lines.append(
+            f"- **Statistical Confidence:** Bootstrap 95% CI `[{float(stat_src['ci_95_low']):.2f}×, {float(stat_src['ci_95_high']):.2f}×]` "
+            f"({ci_n} resamples) · Cliff's Delta `{cd_str}` · Verdict `{stat_src.get('confidence_verdict') or 'inconclusive_variance'}`."
         )
 
     if bests.get("busiest_day"):
@@ -7441,6 +7529,60 @@ def render_personal_journal_markdown(story: dict[str, Any]) -> str:
             lines.append(f"- **Test Co-Commit Rate:** VIBES-attested {vt} vs. human baseline {ht}.")
         if v_sum.get("primary_tool") or v_sum.get("primary_model"):
             lines.append(f"- **Primary Tool / Model:** `{v_sum.get('primary_tool') or 'unknown'}` · `{v_sum.get('primary_model') or 'unknown'}`.")
+        lines.append("")
+
+    dora_j = story.get("dora_metrics")
+    if isinstance(dora_j, dict) and isinstance(dora_j.get("portfolio"), dict):
+        dp = dora_j["portfolio"]
+        pr_m = dp.get("pr_metrics") or {}
+        lt_b = pr_m.get("lead_time_for_changes_hours") or {}
+        rt_b = pr_m.get("review_turnaround_hours") or {}
+        dep_b = dp.get("deployment_frequency") or {}
+        cfr_b = dp.get("change_failure_rate") or {}
+        ci_b = dp.get("ci_reliability") or {}
+        lt_s = f"{float(lt_b['median']):.2f}h" if lt_b.get("median") is not None else "N/A"
+        rt_s = f"{float(rt_b['median']):.2f}h" if rt_b.get("median") is not None else "N/A"
+        dep_s = f"{float(dep_b['deployments_per_active_week']):.2f}/wk" if dep_b.get("deployments_per_active_week") is not None else "N/A"
+        cfr_s = f"{float(cfr_b['cfr_pct']):.2f}%" if cfr_b.get("cfr_pct") is not None else "N/A"
+        flk_s = f"{float(ci_b['flake_rate_pct']):.2f}%" if ci_b.get("flake_rate_pct") is not None else "N/A"
+        lines.extend([
+            "## DORA Delivery & CI Reliability",
+            "",
+            f"- **PR Review Turnaround / Lead Time:** {rt_s} review median · {lt_s} lead time (`{lt_b.get('dora_band') or 'insufficient_data'}`).",
+            f"- **Deployment Frequency / CFR:** {dep_s} (`{dep_b.get('dora_band') or 'insufficient_data'}`) · Change Failure Rate {cfr_s} (`{cfr_b.get('dora_band') or 'insufficient_data'}`).",
+            f"- **CI Reliability:** {flk_s} flaky SHAs across {int(ci_b.get('total_runs') or 0)} run(s).",
+            "",
+        ])
+
+    bf_j = story.get("bus_factor_and_hotspots")
+    if isinstance(bf_j, dict):
+        bf_in = bf_j.get("bus_factor") or {}
+        hs_in = bf_j.get("hotspots") or {}
+        lines.extend([
+            "## Bus Factor & Churn × Complexity Hotspots",
+            "",
+        ])
+        if bf_in.get("status") == "analyzed":
+            silo_cnt = int(bf_in.get("silo_subsystems_count") or 0)
+            silo_pct = bf_in.get("knowledge_silo_pct")
+            silo_pct_s = f"{float(silo_pct):.1f}%" if silo_pct is not None else "N/A"
+            lines.append(
+                f"- **Team Bus Factor:** min bus factor `{bf_in.get('min_bus_factor')}` · "
+                f"{silo_cnt} single-contributor silo subsystem(s) ({silo_pct_s} of active subsystems)."
+            )
+        else:
+            lines.append(
+                f"- **Bus Factor Mode:** `{bf_in.get('status') or bf_j.get('status') or 'solo_mode_na'}` "
+                f"(solo mode — team knowledge silos are not fabricated for a single-author audit)."
+            )
+        burn_cnt = int(hs_in.get("burning_files_count") or 0)
+        lines.append(f"- **Churn × Complexity Burning Files:** {burn_cnt} burning file(s) flagged.")
+        for hs_item in (hs_in.get("top_files") or [])[:3]:
+            lines.append(
+                f"  - `{hs_item.get('repo_display', 'Repository')}: {hs_item.get('file', 'Hotspot')}` — "
+                f"score {float(hs_item.get('hotspot_score') or 0.0):.1f}/100 "
+                f"({int(hs_item.get('touch_commits') or 0)} touches, {int(hs_item.get('prod_lines') or 0)} prod LOC)."
+            )
         lines.append("")
 
     lines.extend([
@@ -7768,6 +7910,83 @@ def render_social_copy_markdown(story: dict[str, Any]) -> str:
     if attribution_line:
         lines.extend(["", f"*{attribution_line}*"])
 
+    # Optional Statistical Confidence, DORA, VIBES, and Bus-Factor receipts for First Comment A (100% public-safe)
+    fc_extra: list[str] = []
+    fc_stat = pc if (pc.get("has_comparison") and pc.get("ci_95_low") is not None) else inf
+    if fc_stat.get("ci_95_low") is not None and fc_stat.get("ci_95_high") is not None:
+        fc_cd = fc_stat.get("cliffs_delta")
+        fc_cd_s = f"{float(fc_cd):+.4f} ({fc_stat.get('effect_magnitude') or 'negligible'})" if fc_cd is not None else "N/A"
+        fc_extra.append(
+            f"- **Statistical Confidence (Bootstrap 95% CI & Cliff's Delta):** "
+            f"`[{float(fc_stat['ci_95_low']):.2f}×, {float(fc_stat['ci_95_high']):.2f}×]` "
+            f"({int(fc_stat.get('n_resamples') or BOOTSTRAP_N_RESAMPLES)} resamples) · "
+            f"Cliff's Delta `{fc_cd_s}` · Verdict `{fc_stat.get('confidence_verdict') or 'inconclusive_variance'}`."
+        )
+    elif fc_stat.get("confidence_verdict"):
+        fc_extra.append(
+            f"- **Statistical Confidence:** Verdict `{fc_stat.get('confidence_verdict')}` (baseline / insufficient paired variance)."
+        )
+
+    fc_dora = story.get("dora_metrics")
+    if isinstance(fc_dora, dict) and isinstance(fc_dora.get("portfolio"), dict):
+        dp = fc_dora["portfolio"]
+        pr_m = dp.get("pr_metrics") or {}
+        lt_b = pr_m.get("lead_time_for_changes_hours") or {}
+        dep_b = dp.get("deployment_frequency") or {}
+        cfr_b = dp.get("change_failure_rate") or {}
+        ci_b = dp.get("ci_reliability") or {}
+        lt_s = f"{float(lt_b['median']):.2f}h" if lt_b.get("median") is not None else "N/A"
+        dep_s = f"{float(dep_b['deployments_per_active_week']):.2f}/wk" if dep_b.get("deployments_per_active_week") is not None else "N/A"
+        cfr_s = f"{float(cfr_b['cfr_pct']):.2f}%" if cfr_b.get("cfr_pct") is not None else "N/A"
+        flk_s = f"{float(ci_b['flake_rate_pct']):.2f}%" if ci_b.get("flake_rate_pct") is not None else "N/A"
+        fc_extra.append(
+            f"- **DORA Delivery & CI Reliability:** Lead time {lt_s} (`{lt_b.get('dora_band') or 'insufficient_data'}`), "
+            f"deploys {dep_s} (`{dep_b.get('dora_band') or 'insufficient_data'}`), "
+            f"CFR {cfr_s} (`{cfr_b.get('dora_band') or 'insufficient_data'}`), CI flake {flk_s}."
+        )
+
+    fc_vibes = story.get("vibes_correlation")
+    if isinstance(fc_vibes, dict) and fc_vibes.get("status") == "correlated":
+        vp = fc_vibes.get("portfolio") or {}
+        vsp = vp.get("ai_vs_human_split") or {}
+        vrw14 = (vp.get("rework_churn") or {}).get("14d") or {}
+        v14_p = (vrw14.get("vibes_attested") or {}).get("rework_rate_pct")
+        h14_p = (vrw14.get("human_only") or {}).get("rework_rate_pct")
+        d14_p = vrw14.get("delta_rework_pct")
+        rw_s = (
+            f"14d rework VIBES {float(v14_p):.1f}% vs human {float(h14_p):.1f}% ({float(d14_p):+.1f} pp)"
+            if (v14_p is not None and h14_p is not None and d14_p is not None)
+            else "14d rework baseline recorded"
+        )
+        fc_extra.append(
+            f"- **VIBES Provenance & Rework:** {int(vsp.get('vibes_attested_commits') or 0)} attested commits "
+            f"({float(vsp.get('vibes_attested_commit_pct') or 0.0):.1f}%) · {rw_s}."
+        )
+
+    fc_bf = story.get("bus_factor_and_hotspots")
+    if isinstance(fc_bf, dict):
+        bf_in = fc_bf.get("bus_factor") or {}
+        hs_in = fc_bf.get("hotspots") or {}
+        if bf_in.get("status") == "analyzed":
+            fc_extra.append(
+                f"- **Bus Factor & Hotspots:** min bus factor `{bf_in.get('min_bus_factor')}`, "
+                f"{int(bf_in.get('silo_subsystems_count') or 0)} knowledge-silo subsystem(s), "
+                f"{int(hs_in.get('burning_files_count') or 0)} burning churn × complexity hotspot(s)."
+            )
+        else:
+            fc_extra.append(
+                f"- **Bus Factor & Hotspots:** `{bf_in.get('status') or fc_bf.get('status') or 'solo_mode_na'}` · "
+                f"{int(hs_in.get('burning_files_count') or 0)} burning churn × complexity hotspot(s)."
+            )
+
+    fc_sha_extra: list[str] = []
+    if isinstance(fc_dora, dict) and (fc_dora.get("verification") or {}).get("source_dora_sha256"):
+        fc_sha_extra.append(f"  - `dora_sha256`: `{(fc_dora.get('verification') or {}).get('source_dora_sha256')}`")
+    if isinstance(fc_vibes, dict):
+        fc_v_sha = (fc_vibes.get("verification") or {}).get("source_vibes_sha256") or (fc_vibes.get("verification") or {}).get("vibes_sha256")
+        if fc_v_sha:
+            fc_sha_extra.append(f"  - `vibes_sha256`: `{fc_v_sha}`")
+
     lines.extend([
         "",
         "---",
@@ -7779,11 +7998,13 @@ def render_social_copy_markdown(story: dict[str, Any]) -> str:
         f"- **4-Layer Reconciliation:** {fmt_int(l1['commits'])} raw workspace commits ({l1['discovered_checkouts']} checkouts) → {fmt_int(l2['commits'])} canonical commits ({l2['canonical_repos']} unique repos) → **{fmt_int(l3['commits'])} primary verified commits** ({fmt_int(l4['solo_in_owned_repos']['commits'])} owned + {fmt_int(l4['solo_in_upstream_oss_forks']['commits'])} upstream forks).",
         f"- **Strict vs. Broad Code Split:** Headline source-code figures use strict programming languages only — **{fmt_int(l3['programming_code_insertions'])}** committed lines added and **{fmt_int(live['programming_code_lines'])}** surviving live lines (strictly separated from **{fmt_int(live['code_lines'])}** broad lines that include docs/JSON/YAML/HTML).",
         f"- **AI Attribution Note:** {l3.get('co_authored_by_ai_pct', 0.0):.2f}% reflects commits carrying explicit `Co-Authored-By:` trailers (a conservative lower bound, since not every AI tool emits trailers).",
+        *fc_extra,
         f"- **Privacy Posture:** Fail-closed strict mode — {privacy_policy.get('private_repos_redacted', 0)} private repository name(s) redacted.",
         "- **Cryptographic Verification Stamps:**",
         f"  - `telemetry_sha256`: `{meta.get('source_telemetry_sha256', '')}`",
         f"  - `manifest_sha256`: `{meta.get('source_manifest_sha256', '')}`",
         f"  - `metrics_story_sha256`: `{meta.get('metrics_story_sha256', '')}`",
+        *fc_sha_extra,
         "- **Technical Appendix:** See `data/methodology.md` and the interactive Technical Appendix in `index.html`.",
         "",
     ])
@@ -7827,29 +8048,162 @@ def render_methodology_markdown(story: dict[str, Any]) -> str:
     if pc.get("has_comparison"):
         cw = pc["current_window"]
         pw = pc["prior_window"]
+        pc_ci_lo = pc.get("ci_95_low")
+        pc_ci_hi = pc.get("ci_95_high")
+        pc_ci_str = f"[{float(pc_ci_lo):.2f}x, {float(pc_ci_hi):.2f}x]" if (pc_ci_lo is not None and pc_ci_hi is not None) else "N/A"
+        pc_cd = pc.get("cliffs_delta")
+        pc_cd_str = f"{float(pc_cd):+.4f} ({pc.get('effect_magnitude') or 'negligible'})" if pc_cd is not None else "N/A"
         lines.extend([
             f"## Period-over-Period Comparison ({pc.get('period_label')})",
             "",
             f"- **Current Window:** `{cw.get('since')}` to `{cw.get('until')}` ({cw.get('commits')} commits, {cw.get('commits_per_active_day'):.2f}/active-day)",
             f"- **Prior Window:** `{pw.get('since')}` to `{pw.get('until')}` ({pw.get('commits')} commits, {pw.get('commits_per_active_day'):.2f}/active-day)",
             f"- **Pace Ratio / Delta:** {fmt_ratio(pc.get('commits_per_active_day_ratio'))} ({fmt_signed_pct(pc.get('commits_per_active_day_delta_pct'))})",
+            f"- **Bootstrap 95% CI ({int(pc.get('n_resamples') or BOOTSTRAP_N_RESAMPLES)} resamples):** `{pc_ci_str}` · **Cliff's Delta:** `{pc_cd_str}` · **Confidence Verdict:** `{pc.get('confidence_verdict') or 'inconclusive_variance'}`",
             f"- **Test-Touching Delta:** {fmt_signed_pts(pc.get('test_touching_delta_pts'))} · **Vertical Slice Delta:** {fmt_signed_pts(pc.get('vertical_slice_delta_pts'))}",
             f"- **Median Diff Delta:** {fmt_signed_pct(pc.get('median_diff_delta_pct'))} · **Revert Rate Delta:** {fmt_signed_pts(pc.get('revert_rate_delta_pts'), decimals=2)}",
             "",
         ])
 
+    inf_ci_lo = inf.get("ci_95_low")
+    inf_ci_hi = inf.get("ci_95_high")
+    inf_ci_str = f"[{float(inf_ci_lo):.2f}x, {float(inf_ci_hi):.2f}x]" if (inf_ci_lo is not None and inf_ci_hi is not None) else "N/A"
+    inf_cd = inf.get("cliffs_delta")
+    inf_cd_str = f"{float(inf_cd):+.4f} ({inf.get('effect_magnitude') or 'negligible'})" if inf_cd is not None else "N/A"
+    loc_stat = (inf.get("statistical_confidence") or {}).get("prog_loc_per_active_day") or {}
+    loc_ci_str = (
+        f"[{float(loc_stat['ci_95_low']):.2f}x, {float(loc_stat['ci_95_high']):.2f}x]"
+        if (loc_stat.get("ci_95_low") is not None and loc_stat.get("ci_95_high") is not None)
+        else "N/A"
+    )
+    loc_cd_str = (
+        f"{float(loc_stat['cliffs_delta']):+.4f} ({loc_stat.get('effect_magnitude') or 'negligible'})"
+        if loc_stat.get("cliffs_delta") is not None
+        else "N/A"
+    )
+
     lines.extend([
-        "## Inflection & Quality Guardrails",
+        "## Inflection, Statistical Confidence & Quality Guardrails",
         "",
         f"- **Inflection Status:** `{inf.get('status')}` · **Detected Changepoint Date:** `{inf.get('date')}` (`{inf.get('method')}`)",
         f"- **Baseline Rate (`1.0x`):** {story['baseline']['rate_commits_per_active_day']:.2f} commits/active-day",
         f"- **Post-Inflection Rate:** {post['commits_per_active_day']:.2f} commits/active-day (**{inf['headline_multiplier']:.2f}x**)",
+        f"- **Bootstrap 95% CI (Commits/Active-Day, {int(inf.get('n_resamples') or BOOTSTRAP_N_RESAMPLES)} resamples):** `{inf_ci_str}` · **Cliff's Delta:** `{inf_cd_str}` · **Confidence Verdict:** `{inf.get('confidence_verdict') or 'baseline_only'}`",
+        f"- **Bootstrap 95% CI (Strict LOC/Active-Day):** `{loc_ci_str}` · **Cliff's Delta:** `{loc_cd_str}` · **Verdict:** `{loc_stat.get('confidence_verdict') or 'baseline_only'}`",
         f"- **Test-Touching %:** {pre['test_touching_pct']:.1f}% -> {post['test_touching_pct']:.1f}%",
         f"- **Median Diff Size:** {pre['median_diff_lines']:.1f} -> {post['median_diff_lines']:.1f} LOC",
         f"- **Doc-Touching %:** {pre['doc_touching_pct']:.1f}% -> {post['doc_touching_pct']:.1f}%",
         f"- **Deletion/Refactor Ratio:** {pre['deletion_refactor_ratio']:.3f} -> {post['deletion_refactor_ratio']:.3f}",
         f"- **Revert Rate:** {pre['revert_rate_pct']:.2f}% -> {post['revert_rate_pct']:.2f}%",
         "",
+    ])
+
+    dora_m = story.get("dora_metrics")
+    if isinstance(dora_m, dict) and isinstance(dora_m.get("portfolio"), dict):
+        dp = dora_m["portfolio"]
+        pr_m = dp.get("pr_metrics") or {}
+        rt_b = pr_m.get("review_turnaround_hours") or {}
+        ttm_b = pr_m.get("time_to_merge_hours") or {}
+        lt_b = pr_m.get("lead_time_for_changes_hours") or {}
+        dep_b = dp.get("deployment_frequency") or {}
+        cfr_b = dp.get("change_failure_rate") or {}
+        ci_b = dp.get("ci_reliability") or {}
+        rt_med = f"{float(rt_b['median']):.2f}h" if rt_b.get("median") is not None else "N/A"
+        rt_p90 = f"{float(rt_b['p90']):.2f}h" if rt_b.get("p90") is not None else "N/A"
+        ttm_med = f"{float(ttm_b['median']):.2f}h" if ttm_b.get("median") is not None else "N/A"
+        lt_med = f"{float(lt_b['median']):.2f}h" if lt_b.get("median") is not None else "N/A"
+        dep_wk = f"{float(dep_b['deployments_per_active_week']):.2f}/active-week" if dep_b.get("deployments_per_active_week") is not None else "N/A"
+        cfr_s = f"{float(cfr_b['cfr_pct']):.2f}%" if cfr_b.get("cfr_pct") is not None else "N/A"
+        flk_s = f"{float(ci_b['flake_rate_pct']):.2f}%" if ci_b.get("flake_rate_pct") is not None else "N/A"
+        rer_s = f"{float(ci_b['rerun_rate_pct']):.2f}%" if ci_b.get("rerun_rate_pct") is not None else "N/A"
+        dora_sha = (dora_m.get("verification") or {}).get("source_dora_sha256") or ""
+        lines.extend([
+            "## DORA Delivery & CI Reliability",
+            "",
+            f"- **DORA Status / Mode:** `{dora_m.get('status')}` (`{dora_m.get('mode')}`) · **Repos Analyzed:** {int(dp.get('repos_analyzed') or 0)}/{int(dp.get('repos_total') or 0)}",
+            f"- **PR Review Turnaround:** median `{rt_med}` (p90 `{rt_p90}`) · **Time to Merge:** median `{ttm_med}`",
+            f"- **Lead Time for Changes:** median `{lt_med}` · **DORA Band:** `{lt_b.get('dora_band') or 'insufficient_data'}`",
+            f"- **Deployment Frequency:** `{dep_wk}` ({int(dep_b.get('total_deployments') or 0)} deployments) · **DORA Band:** `{dep_b.get('dora_band') or 'insufficient_data'}`",
+            f"- **Change Failure Rate (CFR):** `{cfr_s}` ({int(cfr_b.get('failed_incidents') or 0)}/{int(cfr_b.get('total_deployments') or 0)} failed) · **DORA Band:** `{cfr_b.get('dora_band') or 'insufficient_data'}`",
+            f"- **CI Reliability:** `{flk_s}` flaky SHAs ({int(ci_b.get('flaky_sha_count') or 0)}/{int(ci_b.get('evaluated_sha_count') or 0)}) · `{rer_s}` rerun rate ({int(ci_b.get('retried_runs') or 0)}/{int(ci_b.get('total_runs') or 0)} runs)",
+            *([f"- **Source DORA SHA-256:** `{dora_sha}`"] if dora_sha else []),
+            "",
+        ])
+
+    vibes_m = story.get("vibes_correlation")
+    if isinstance(vibes_m, dict) and vibes_m.get("status") == "correlated":
+        vp = vibes_m.get("portfolio") or {}
+        vsp = vp.get("ai_vs_human_split") or {}
+        vrw = vp.get("rework_churn") or {}
+        vvc = vp.get("velocity_and_craft") or {}
+        v14 = vrw.get("14d") or {}
+        v7 = vrw.get("7d") or {}
+        v30 = vrw.get("30d") or {}
+        def _fmt_rw_pair(wb: dict[str, Any]) -> str:
+            vr = (wb.get("vibes_attested") or {}).get("rework_rate_pct")
+            hr = (wb.get("human_only") or {}).get("rework_rate_pct")
+            dp_v = wb.get("delta_rework_pct")
+            vs = f"{float(vr):.1f}%" if vr is not None else "N/A"
+            hs = f"{float(hr):.1f}%" if hr is not None else "N/A"
+            ds = f" ({float(dp_v):+.1f} pp)" if dp_v is not None else ""
+            return f"VIBES {vs} vs human {hs}{ds}"
+        v_tc = (vvc.get("vibes_attested") or {}).get("test_co_commit_pct")
+        h_tc = (vvc.get("human_only") or {}).get("test_co_commit_pct")
+        v_tc_s = f"{float(v_tc):.1f}%" if v_tc is not None else "N/A"
+        h_tc_s = f"{float(h_tc):.1f}%" if h_tc is not None else "N/A"
+        models_list = [
+            f"`{m.get('tool_name') or 'unknown'}/{m.get('model_name') or 'unknown'}` ({int(m.get('attested_commits') or 0)})"
+            for m in (vp.get("model_tool_breakdown") or [])[:5]
+        ]
+        vibes_sha = (vibes_m.get("verification") or {}).get("source_vibes_sha256") or (vibes_m.get("verification") or {}).get("vibes_sha256") or ""
+        lines.extend([
+            "## VIBES AI-vs-Human Provenance & Rework",
+            "",
+            f"- **VIBES Status:** `{vibes_m.get('status')}` · **Repos With VIBES:** {int(vp.get('repos_with_vibes') or 0)}",
+            f"- **AI vs. Human Split:** {int(vsp.get('vibes_attested_commits') or 0)} VIBES-attested commits ({float(vsp.get('vibes_attested_commit_pct') or 0.0):.1f}%) · {int(vsp.get('human_only_commits') or 0)} human-only commits · {fmt_int(vsp.get('vibes_attested_unique_lines') or 0)} attested unique lines",
+            f"- **Rework / Churn Rates:** 7d {_fmt_rw_pair(v7)} · 14d {_fmt_rw_pair(v14)} · 30d {_fmt_rw_pair(v30)}",
+            f"- **Test Co-Commit Rate:** VIBES-attested `{v_tc_s}` vs. human-only `{h_tc_s}`",
+            *([f"- **Top Tool / Model Breakdown:** {', '.join(models_list)}"] if models_list else []),
+            *([f"- **VIBES Provenance SHA-256:** `{vibes_sha}`"] if vibes_sha else []),
+            "",
+        ])
+
+    bf_m = story.get("bus_factor_and_hotspots")
+    if isinstance(bf_m, dict):
+        bf_in = bf_m.get("bus_factor") or {}
+        hs_in = bf_m.get("hotspots") or {}
+        lines.extend([
+            "## Bus Factor, Knowledge Silos & Churn × Complexity Hotspots",
+            "",
+            f"- **Bus Factor Status:** `{bf_in.get('status') or bf_m.get('status') or 'solo_mode_na'}` · **Author Mode:** `{bf_m.get('author_mode', meta.get('author_mode', 'solo'))}`",
+        ])
+        if bf_in.get("status") == "analyzed":
+            silo_pct = bf_in.get("knowledge_silo_pct")
+            silo_pct_s = f"{float(silo_pct):.1f}%" if silo_pct is not None else "N/A"
+            lines.append(
+                f"- **Knowledge Silos (`bus_factor == 1`):** {int(bf_in.get('silo_subsystems_count') or 0)} subsystem(s) "
+                f"({silo_pct_s} of active subsystems) · **Min Bus Factor:** `{bf_in.get('min_bus_factor')}`"
+            )
+            for silo in (bf_in.get("silo_subsystems") or [])[:5]:
+                lines.append(
+                    f"  - Silo `{silo.get('repo_display', 'Repository')}: {silo.get('subsystem', 'Subsystem')}` — "
+                    f"bus_factor={int(silo.get('bus_factor') or 1)}, {int(silo.get('commits') or 0)} commits, "
+                    f"{float(silo.get('top_contributor_share_pct') or 100.0):.1f}% top share (`{silo.get('risk_level') or 'MEDIUM'}`)"
+                )
+        else:
+            lines.append("- **Knowledge Silos:** Honest `solo_mode_na` — single-contributor silos are evaluated only in `--all-authors` / `--team` mode.")
+        burn_cnt = int(hs_in.get("burning_files_count") or 0)
+        lines.append(f"- **Churn × Complexity Hotspots:** {burn_cnt} burning file(s) flagged")
+        for hs_item in (hs_in.get("top_files") or [])[:5]:
+            lines.append(
+                f"  - Hotspot `{hs_item.get('repo_display', 'Repository')}: {hs_item.get('file', 'Hotspot')}` — "
+                f"score `{float(hs_item.get('hotspot_score') or 0.0):.1f}/100` "
+                f"({int(hs_item.get('touch_commits') or 0)} touches, {int(hs_item.get('prod_lines') or 0)} prod LOC, "
+                f"{float(hs_item.get('deep_nesting_rate_pct') or 0.0):.1f}% deep nesting, `{hs_item.get('severity') or 'LOW'}`)"
+            )
+        lines.append("")
+
+    lines.extend([
         "## Precision Disclosures",
         "",
         *[f"- {d}" for d in meta.get("precision_disclosures", [])],

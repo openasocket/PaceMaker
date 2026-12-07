@@ -86,6 +86,9 @@
   const corp = DATA.corporate_kpi || {};
   const personal = DATA.personal_retro || {};
   const social = DATA.social_story || {};
+  const dora = DATA.dora_metrics && typeof DATA.dora_metrics === 'object' ? DATA.dora_metrics : null;
+  const vibes = DATA.vibes_correlation && typeof DATA.vibes_correlation === 'object' ? DATA.vibes_correlation : null;
+  const busFactor = DATA.bus_factor_and_hotspots && typeof DATA.bus_factor_and_hotspots === 'object' ? DATA.bus_factor_and_hotspots : null;
 
   const audience = DATA.meta?.audience || 'executive';
   const windowLabel = DATA.meta?.window_label || 'All-Time';
@@ -541,7 +544,49 @@
       infDesc.textContent = `Current history (${fmtInt(l3.commits)} commits across ${fmtInt(l3.active_days)} active day(s)) establishes a clean 1.0× baseline (${Number(DATA.baseline?.rate_commits_per_active_day || 0).toFixed(1)}/day) rather than fabricating a synthetic step-change multiplier.`;
     }
   } else if (infDesc) {
-    infDesc.textContent = `Detected changepoint: ${inf.date || 'N/A'} (${Number(DATA.baseline?.rate_commits_per_active_day || 0).toFixed(1)}/day baseline -> ${Number(inf.post_window?.commits_per_active_day || 0).toFixed(1)}/day post-inflection).`;
+    const ciSuffix = (inf.ci_95_low != null && inf.ci_95_high != null)
+      ? ` · Bootstrap 95% CI [${Number(inf.ci_95_low).toFixed(2)}×, ${Number(inf.ci_95_high).toFixed(2)}×] · Cliff's Delta ${inf.cliffs_delta != null ? Number(inf.cliffs_delta).toFixed(4) : 'N/A'} (${inf.effect_magnitude || 'negligible'}) · Verdict: ${inf.confidence_verdict || 'inconclusive_variance'}.`
+      : '.';
+    infDesc.textContent = `Detected changepoint: ${inf.date || 'N/A'} (${Number(DATA.baseline?.rate_commits_per_active_day || 0).toFixed(1)}/day baseline -> ${Number(inf.post_window?.commits_per_active_day || 0).toFixed(1)}/day post-inflection)${ciSuffix}`;
+  }
+
+  // Statistical Confidence Panel (Bootstrap 95% CI & Cliff's Delta for Inflection and/or Period Comparison)
+  const statPanel = document.getElementById('statistical-confidence-panel');
+  if (statPanel) {
+    const statCards = [];
+    const hasInfStat = inf.ci_95_low != null && inf.ci_95_high != null;
+    const hasPcStat = pc.has_comparison && pc.ci_95_low != null && pc.ci_95_high != null;
+    const primaryStat = hasPcStat ? pc : inf;
+    const primaryLabel = hasPcStat ? `${pc.period_label || 'Period'} Pace` : 'Inflection Pace';
+
+    if (hasInfStat || hasPcStat || inf.confidence_verdict) {
+      statCards.push({
+        k: `Bootstrap 95% CI · ${primaryLabel}`,
+        v: (primaryStat.ci_95_low != null && primaryStat.ci_95_high != null)
+          ? `[${Number(primaryStat.ci_95_low).toFixed(2)}×, ${Number(primaryStat.ci_95_high).toFixed(2)}×]`
+          : '1.00× Baseline',
+        s: `${fmtInt(primaryStat.n_resamples || 1000)} deterministic resamples · Verdict: ${primaryStat.confidence_verdict || 'baseline_only'}`,
+      });
+      statCards.push({
+        k: `Cliff's Delta · ${primaryLabel}`,
+        v: primaryStat.cliffs_delta != null
+          ? `${Number(primaryStat.cliffs_delta) >= 0 ? '+' : ''}${Number(primaryStat.cliffs_delta).toFixed(4)}`
+          : 'N/A',
+        s: `Effect magnitude: ${primaryStat.effect_magnitude || 'negligible'} (non-parametric stochastic dominance)`,
+      });
+      const locStat = inf.statistical_confidence?.prog_loc_per_active_day;
+      if (locStat && locStat.ci_95_low != null && locStat.ci_95_high != null) {
+        statCards.push({
+          k: 'Strict LOC/Day 95% CI',
+          v: `[${Number(locStat.ci_95_low).toFixed(2)}×, ${Number(locStat.ci_95_high).toFixed(2)}×]`,
+          s: `Cliff's Delta ${locStat.cliffs_delta != null ? Number(locStat.cliffs_delta).toFixed(4) : 'N/A'} (${locStat.effect_magnitude || 'negligible'}) · ${locStat.confidence_verdict || 'inconclusive_variance'}`,
+        });
+      }
+      statPanel.hidden = false;
+      statPanel.innerHTML = statCards
+        .map((c) => `<article class="card"><p class="card-kicker">${esc(c.k)}</p><p class="card-val" style="font-size:1.45rem">${esc(c.v)}</p><p class="card-sub">${esc(c.s)}</p></article>`)
+        .join('');
+    }
   }
 
   const chartMount = document.getElementById('monthly-chart-mount');
@@ -606,10 +651,153 @@
       .join('');
   }
 
+  // DORA Delivery & CI Reliability Section
+  const doraSection = document.getElementById('dora-metrics-section');
+  const doraGrid = document.getElementById('dora-metrics-grid');
+  if (doraSection && doraGrid && dora && dora.portfolio) {
+    const dp = dora.portfolio;
+    const prm = dp.pr_metrics || {};
+    const rt = prm.review_turnaround_hours || {};
+    const lt = prm.lead_time_for_changes_hours || {};
+    const dep = dp.deployment_frequency || {};
+    const cfr = dp.change_failure_rate || {};
+    const ci = dp.ci_reliability || {};
+    const doraDesc = document.getElementById('dora-desc');
+    if (doraDesc) {
+      doraDesc.textContent = `DORA status: ${dora.status || 'ok'} (${dora.mode || 'offline'}) · ${fmtInt(dp.repos_analyzed || 0)}/${fmtInt(dp.repos_total || 0)} repo(s) analyzed in window.`;
+    }
+    const doraCards = [
+      {
+        k: `Lead Time for Changes · ${lt.dora_band || 'insufficient_data'}`,
+        v: lt.median != null ? `${Number(lt.median).toFixed(2)}h` : 'N/A',
+        s: `PR review median ${rt.median != null ? `${Number(rt.median).toFixed(2)}h` : 'N/A'} · p90 ${lt.p90 != null ? `${Number(lt.p90).toFixed(2)}h` : 'N/A'}`,
+      },
+      {
+        k: `Deployment Frequency · ${dep.dora_band || 'insufficient_data'}`,
+        v: dep.deployments_per_active_week != null ? `${Number(dep.deployments_per_active_week).toFixed(2)}/wk` : 'N/A',
+        s: `${fmtInt(dep.total_deployments || 0)} total deployment(s) recorded`,
+      },
+      {
+        k: `Change Failure Rate · ${cfr.dora_band || 'insufficient_data'}`,
+        v: cfr.cfr_pct != null ? `${Number(cfr.cfr_pct).toFixed(2)}%` : 'N/A',
+        s: `${fmtInt(cfr.failed_incidents || 0)}/${fmtInt(cfr.total_deployments || 0)} failed deployments/incidents`,
+      },
+      {
+        k: 'CI Flake & Re-run Rate',
+        v: ci.flake_rate_pct != null ? `${Number(ci.flake_rate_pct).toFixed(2)}%` : 'N/A',
+        s: `Rerun rate ${ci.rerun_rate_pct != null ? `${Number(ci.rerun_rate_pct).toFixed(2)}%` : 'N/A'} across ${fmtInt(ci.total_runs || 0)} CI run(s)`,
+      },
+    ];
+    doraGrid.innerHTML = doraCards
+      .map((c) => `<article class="card"><p class="card-kicker">${esc(c.k)}</p><p class="card-val" style="font-size:1.5rem">${esc(c.v)}</p><p class="card-sub">${esc(c.s)}</p></article>`)
+      .join('');
+    doraSection.hidden = false;
+  }
+
+  // VIBES AI-vs-Human Provenance & Rework Section
+  const vibesSection = document.getElementById('vibes-correlation-section');
+  const vibesGrid = document.getElementById('vibes-metrics-grid');
+  if (vibesSection && vibesGrid && vibes && vibes.status === 'correlated' && vibes.portfolio) {
+    const vp = vibes.portfolio;
+    const vsp = vp.ai_vs_human_split || {};
+    const vrw14 = vp.rework_churn?.['14d'] || {};
+    const vvc = vp.velocity_and_craft || {};
+    const v14 = vrw14.vibes_attested?.rework_rate_pct;
+    const h14 = vrw14.human_only?.rework_rate_pct;
+    const d14 = vrw14.delta_rework_pct;
+    const vTc = vvc.vibes_attested?.test_co_commit_pct;
+    const hTc = vvc.human_only?.test_co_commit_pct;
+    const topModel = (vp.model_tool_breakdown || [])[0];
+    const vibesCards = [
+      {
+        k: 'VIBES-Attested Share',
+        v: `${Number(vsp.vibes_attested_commit_pct || 0).toFixed(1)}%`,
+        s: `${fmtInt(vsp.vibes_attested_commits || 0)} attested vs. ${fmtInt(vsp.human_only_commits || 0)} human-only commits`,
+      },
+      {
+        k: 'Attested Unique Lines',
+        v: fmtCompact(vsp.vibes_attested_unique_lines || 0),
+        s: `Across ${fmtInt(vp.repos_with_vibes || 0)} repo(s) with .ai-audit/ provenance`,
+      },
+      {
+        k: '14-Day Rework Delta (VIBES vs Human)',
+        v: d14 != null ? `${Number(d14) >= 0 ? '+' : ''}${Number(d14).toFixed(1)} pp` : 'N/A',
+        s: `VIBES ${v14 != null ? `${Number(v14).toFixed(1)}%` : 'N/A'} vs. human ${h14 != null ? `${Number(h14).toFixed(1)}%` : 'N/A'}`,
+      },
+      {
+        k: 'Test Co-Commit & Top Model',
+        v: vTc != null ? `${Number(vTc).toFixed(1)}%` : 'N/A',
+        s: `Human ${hTc != null ? `${Number(hTc).toFixed(1)}%` : 'N/A'}${topModel ? ` · ${topModel.tool_name || 'unknown'}/${topModel.model_name || 'unknown'}` : ''}`,
+      },
+    ];
+    vibesGrid.innerHTML = vibesCards
+      .map((c) => `<article class="card"><p class="card-kicker">${esc(c.k)}</p><p class="card-val" style="font-size:1.5rem">${esc(c.v)}</p><p class="card-sub">${esc(c.s)}</p></article>`)
+      .join('');
+    vibesSection.hidden = false;
+  }
+
+  // Bus Factor, Knowledge Silos & Churn x Complexity Hotspots Section
+  const bfSection = document.getElementById('bus-factor-section');
+  const bfSummaryGrid = document.getElementById('bus-factor-summary-grid');
+  const bfTableWrap = document.getElementById('bus-factor-table-wrap');
+  const bfTableBody = document.getElementById('bus-factor-table-body');
+  if (bfSection && bfSummaryGrid && busFactor) {
+    const bfIn = busFactor.bus_factor || {};
+    const hsIn = busFactor.hotspots || {};
+    const isAnalyzed = bfIn.status === 'analyzed';
+    const bfCards = [
+      {
+        k: `Bus Factor Mode (${busFactor.author_mode || DATA.meta?.author_mode || 'solo'})`,
+        v: isAnalyzed ? `Min ${fmtInt(bfIn.min_bus_factor ?? 1)}` : 'solo_mode_na',
+        s: isAnalyzed
+          ? `${fmtInt(bfIn.silo_subsystems_count || 0)} silo subsystem(s) (${bfIn.knowledge_silo_pct != null ? `${Number(bfIn.knowledge_silo_pct).toFixed(1)}%` : 'N/A'})`
+          : 'Single-author audit — team silos are never fabricated in solo mode.',
+      },
+      {
+        k: 'Churn × Complexity Burning Files',
+        v: `${fmtInt(hsIn.burning_files_count || 0)} Burning`,
+        s: (hsIn.top_files && hsIn.top_files[0])
+          ? `Top score ${Number(hsIn.top_files[0].hotspot_score || 0).toFixed(1)}/100 at ${hsIn.top_files[0].repo_display || 'Repository'}: ${hsIn.top_files[0].file || 'Hotspot'}`
+          : 'Zero burning high-churn complexity files detected.',
+      },
+    ];
+    bfSummaryGrid.innerHTML = bfCards
+      .map((c) => `<article class="card"><p class="card-kicker">${esc(c.k)}</p><p class="card-val" style="font-size:1.5rem">${esc(c.v)}</p><p class="card-sub">${esc(c.s)}</p></article>`)
+      .join('');
+
+    const detailRows = [];
+    if (isAnalyzed) {
+      for (const s of (bfIn.silo_subsystems || []).slice(0, 5)) {
+        detailRows.push({
+          type: 'Knowledge Silo',
+          target: `${s.repo_display || 'Repository'}: ${s.subsystem || 'Subsystem'}`,
+          metrics: `bus_factor=${fmtInt(s.bus_factor ?? 1)} · ${fmtInt(s.commits || 0)} commits · ${Number(s.top_contributor_share_pct ?? 100).toFixed(1)}% top share`,
+          severity: s.risk_level || 'MEDIUM',
+        });
+      }
+    }
+    for (const h of (hsIn.top_files || []).slice(0, 5)) {
+      detailRows.push({
+        type: h.is_burning ? 'Burning Hotspot' : 'Churn Hotspot',
+        target: `${h.repo_display || 'Repository'}: ${h.file || 'Hotspot'}`,
+        metrics: `score ${Number(h.hotspot_score || 0).toFixed(1)}/100 · ${fmtInt(h.touch_commits || 0)} touches · ${fmtInt(h.prod_lines || 0)} LOC · ${Number(h.deep_nesting_rate_pct || 0).toFixed(1)}% deep nesting`,
+        severity: h.severity || 'LOW',
+      });
+    }
+    if (bfTableWrap && bfTableBody && detailRows.length > 0) {
+      bfTableBody.innerHTML = detailRows
+        .map((r) => `<tr><td style="font-weight:600">${esc(r.type)}</td><td class="mono" style="font-size:0.82rem">${esc(r.target)}</td><td class="mono" style="font-size:0.82rem;color:var(--ink-secondary)">${esc(r.metrics)}</td><td><span class="severity-pill ${severityClass(r.severity)}">${esc(r.severity)}</span></td></tr>`)
+        .join('');
+      bfTableWrap.hidden = false;
+    }
+    bfSection.hidden = false;
+  }
+
   // Crew Ops Quality Radar Panel
   const radarBadge = document.getElementById('radar-overall-badge');
   const radarMeta = document.getElementById('radar-scope-meta');
   const radarAlertsBox = document.getElementById('radar-alerts-box');
+  const radarAdvisoriesBox = document.getElementById('radar-advisories-box');
   const radarGrid = document.getElementById('quality-radar-grid');
   if (radarBadge) {
     const overall = radar.overall_status || 'HEALTHY';
@@ -625,6 +813,12 @@
       .map((a) => `<li>${esc(a)}</li>`)
       .join('')}</ul>`;
   }
+  if (radarAdvisoriesBox && Array.isArray(radar.advisory_notes) && radar.advisory_notes.length > 0) {
+    radarAdvisoriesBox.hidden = false;
+    radarAdvisoriesBox.innerHTML = `<strong class="mono" style="color:var(--accent)">Advisory Signals (${radar.advisory_notes.length})</strong><ul>${radar.advisory_notes
+      .map((n) => `<li><strong>${esc(n.category || n.id)}:</strong> ${esc(n.summary || '')}</li>`)
+      .join('')}</ul>`;
+  }
   if (radarGrid && radar.signals) {
     const order = [
       'test_coverage_trend',
@@ -633,6 +827,9 @@
       'revert_rate_signal',
       'complexity_health',
       'harness_roi_verdict',
+      'dora_change_failure_rate',
+      'dora_ci_flake_rate',
+      'vibes_rework_delta',
     ];
     radarGrid.innerHTML = order
       .map((key) => radar.signals[key])
@@ -707,17 +904,30 @@
       ? rawDisclosures.filter((d) => !/FTE delivery throughput/i.test(String(d)))
       : rawDisclosures;
     const disclosures = filteredDisclosures.map((x, i) => `  ${i + 1}. ${x}`).join('\n');
-    receipt.textContent = [
+    const receiptLines = [
       `[PACEMAKER-AUDIT gate=PASS style=${style} window="${windowLabel}" scope=${scopeProfile} audience=${audience} privacy=${DATA.meta?.privacy_policy?.mode || 'auto'} public_safe=${publicShareSafe} health=${radar.overall_status || 'HEALTHY'}]`,
       pulse.envelope || '',
       `Snapshot Cutoff UTC : ${DATA.meta?.snapshot_cutoff_utc || ''}`,
       `Telemetry SHA-256   : ${DATA.meta?.source_telemetry_sha256 || ''}`,
       `Manifest SHA-256    : ${DATA.meta?.source_manifest_sha256 || ''}`,
       `Metrics SHA-256     : ${DATA.meta?.metrics_story_sha256 || ''}`,
+      (inf.ci_95_low != null && inf.ci_95_high != null)
+        ? `Statistical Conf    : Bootstrap 95% CI [${Number(inf.ci_95_low).toFixed(2)}x, ${Number(inf.ci_95_high).toFixed(2)}x] · Cliff's Delta ${inf.cliffs_delta != null ? Number(inf.cliffs_delta).toFixed(4) : 'N/A'} (${inf.effect_magnitude || 'negligible'}) · ${inf.confidence_verdict || 'inconclusive_variance'}`
+        : `Statistical Conf    : ${inf.confidence_verdict || 'baseline_only'}`,
+      (dora && dora.verification?.source_dora_sha256)
+        ? `DORA SHA-256        : ${dora.verification.source_dora_sha256}`
+        : '',
+      (vibes && vibes.status === 'correlated' && (vibes.verification?.source_vibes_sha256 || vibes.verification?.vibes_sha256))
+        ? `VIBES SHA-256       : ${vibes.verification.source_vibes_sha256 || vibes.verification.vibes_sha256}`
+        : '',
+      busFactor
+        ? `Bus Factor / Spots  : ${busFactor.bus_factor?.status || busFactor.status || 'solo_mode_na'} · ${fmtInt(busFactor.bus_factor?.silo_subsystems_count || 0)} silo(s) · ${fmtInt(busFactor.hotspots?.burning_files_count || 0)} burning file(s)`
+        : '',
       `Private Redacted    : ${DATA.meta?.privacy_policy?.private_repos_redacted ?? 0} repo(s) (${publicShareSafe ? 'public-share safe' : 'local-only personal copy'})`,
       '',
       'Precision Disclosures:',
       disclosures,
-    ].filter(Boolean).join('\n');
+    ];
+    receipt.textContent = receiptLines.filter(Boolean).join('\n');
   }
 })();
