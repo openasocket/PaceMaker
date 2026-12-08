@@ -97,8 +97,10 @@ async function main(argv = process.argv.slice(2)) {
         process.stdout.write(formatProbeJson(report, { redactHome: opts.redactHome }));
       } else {
         const s = report.summary;
+        const go = report.graphOwner && report.graphOwner.owner ? report.graphOwner.owner : 'pacemaker';
         console.log(
           `[PACEMAKER-TOOLS] platform=${report.platform} installed=${s.alreadyInstalled}/${s.total} `
+          + `graphOwner=${go} `
           + `chromiumFlags=${report.chromiumFlags && report.chromiumFlags.ok ? 'ok' : 'check'}`
         );
       }

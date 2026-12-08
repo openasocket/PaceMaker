@@ -44,7 +44,7 @@ python3 engine/analyze_velocity.py \
 - Computes **Subsystem / Module Concurrency** (distinct top-level code directories e.g. `src/auth`, `crates/core`, `packages/api` active per week & per day) alongside repo concurrency.
 - Probes **Risk & Technical Debt** signals (`oversized_files` at `> 800` prod-LOC top 10, repositories missing CI configuration, `doc_to_code_sprawl_repos` where `>= 20` `.md` files exceed prod source files, and `shell_true_calls`) plus structural code complexity (deep nesting counts `>= 16` leading spaces OR `>= 4` leading tabs) for corporate QBRs and personal tidy lists.
 - Detects **Maestro** orchestration signals for proof-backed `Built with Crew · PaceMaker + Maestro` (`https://runmaestro.ai`) attribution.
-- Automatically and unconditionally ingests `.neckbeard.json` and `rustygraphify-out/graph.json` artifacts read-only whenever present in a repository.
+- Automatically and unconditionally ingests `.neckbeard.json` and code-graph JSON read-only whenever present in a repository, checking `.crew/graph.json` (`crew.code-graph.v1`, `crew-graph`) → `.propellerhead-graph/graph.json` (`propellerhead.code-graph.v1`) → `rustygraphify-out/graph.json` (read-only legacy fallback). Solo graph builds use `crew-graph build --json --owner pacemaker --respect-owner`; when `$CREW_CONFIG_DIR/graph-owner.json` has `owner: "crew-flashmob"`, yield graph ownership and defer rebuilds to `crew-flashmob graph refresh`.
 
 ## Mandatory 4 Transparency Layers
 

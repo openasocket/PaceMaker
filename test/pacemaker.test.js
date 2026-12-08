@@ -24,6 +24,7 @@ const EXCLUDED_DIRS = new Set([
   '.crew',
   '.grok',
   '.vitest',
+  '.propellerhead-graph',
   'rustygraphify-out',
   'out',
 ]);
@@ -653,10 +654,18 @@ test('v0.3.0 E2E 3-style suite (social, corporate, personal) + non-Maestro brand
       path.join(secretRepo, '.neckbeard.json'),
       JSON.stringify({ trustBoundaries: ['cli-input', 'fs-write'], invariants: ['shell-false', 'no-symlink'] })
     );
-    fs.mkdirSync(path.join(secretRepo, 'rustygraphify-out'), { recursive: true });
+    fs.mkdirSync(path.join(secretRepo, '.crew'), { recursive: true });
     fs.writeFileSync(
-      path.join(secretRepo, 'rustygraphify-out', 'graph.json'),
-      JSON.stringify({ nodes: [{ id: 'a' }, { id: 'b' }], edges: [{ from: 'a', to: 'b' }] })
+      path.join(secretRepo, '.crew', 'graph.json'),
+      JSON.stringify({
+        schema: 'crew.code-graph.v1',
+        owner: 'pacemaker',
+        nodes: [
+          { id: 'src/monolith.py', file: 'src/monolith.py', language: 'python' },
+          { id: 'src/engine.py', file: 'src/engine.py', language: 'python' },
+        ],
+        edges: [{ from: 'src/monolith.py', to: 'src/engine.py', relation: 'imports', weight: 1 }],
+      })
     );
 
     const monolithLines = Array.from({ length: 850 }, (_, i) => `def fn_${i}(x):\n    return x + ${i}`).join('\n') + '\n';
@@ -716,6 +725,9 @@ test('v0.3.0 E2E 3-style suite (social, corporate, personal) + non-Maestro brand
     const trustReuse = socialTel.layers.solo_ownership_split.owned_live_codebase_snapshot.trust_boundary_reuse;
     assert.equal(trustReuse.neckbeard_ledgers_ingested, 1);
     assert.equal(trustReuse.graph_artifacts_ingested, 1);
+    assert.equal(trustReuse.graph_nodes, 2);
+    assert.equal(trustReuse.graph_edges, 1);
+    assert.equal(trustReuse.graph_sources['crew-graph'], 1);
 
     const socialStoryPath = path.join(socialData, 'metrics_story.json');
     const socialCopyPath = path.join(socialData, 'linkedin_post_draft.md');

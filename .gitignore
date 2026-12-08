@@ -8,6 +8,8 @@ dist/
 out/
 coverage/
 tmp/
+.crew/graph.json
+.propellerhead-graph/
 rustygraphify-out/
 .maestro/
 .ai-audit/

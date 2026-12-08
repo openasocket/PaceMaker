@@ -229,7 +229,7 @@ Supported video formats: `landscape` (`1920×1080`, default 16:9 zero-black-bars
 ### 4. Crew Ecosystem Composition (Detect & Reuse)
 
 - **`[PACEMAKER->HIPSTER]` & `[PACEMAKER->NECKBEARD]`:** `detectHipster()` and `detectNeckBeard()` probe the Crew registry (`$CREW_CONFIG_DIR/registry/personas/<id>.json`) plus **9 installed harnesses** (Claude Code, OpenAI Codex, Cursor IDE, Cursor CLI, Antigravity CLI, Gemini CLI, Grok CLI, OpenCode, Pi/OMP).
-- **Read-Only Architecture Reuse:** `engine/analyze_velocity.py` automatically ingests `.neckbeard.json` and `rustygraphify-out/graph.json` read-only when present to enrich trust-boundary and graph metrics without mutating sibling stores.
+- **Read-Only Architecture Reuse (`crew-graph`):** `engine/analyze_velocity.py` automatically ingests `.neckbeard.json` and code-graph JSON read-only in precedence order `.crew/graph.json` (`crew.code-graph.v1`, installed standalone via `scripts/install-tools.js` from `https://github.com/openasocket/crew-graph`) → `.propellerhead-graph/graph.json` → `rustygraphify-out/graph.json` (legacy fallback) without mutating sibling stores. Solo runs invoke `crew-graph build --json --owner pacemaker --respect-owner`; when `$CREW_CONFIG_DIR/graph-owner.json` has `owner: "crew-flashmob"`, PaceMaker yields graph writes to `crew-flashmob graph refresh`.
 - **Maestro & Crew Routing:** Automatically credits **`Built with Crew · PaceMaker + Maestro · thecrewis.here · runmaestro.ai`** when Maestro orchestration is detected, and emits `[PACEMAKER-PULSE]` handoffs for `HeadHoncho`, `NeckBeard`, `MeasureUp`, `PropellerHead`, and `EdgeLord`.
 
 ---

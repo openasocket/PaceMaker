@@ -335,7 +335,7 @@ with tempfile.TemporaryDirectory(prefix="pm-runaway-") as td:
     _, skipped = bus_factor.discover_git_repos([base.resolve()], max_dirs=5)
     assert any(s["reason"] == "scan_dir_limit_reached" for s in skipped)
 
-    # Symlinked .neckbeard.json & rustygraphify-out directory must not be ingested
+    # Symlinked .neckbeard.json, .crew, .propellerhead-graph, rustygraphify-out, and graph-owner.json must not be ingested
     repo = base / "repo"
     repo.mkdir()
     outside = base / "outside.json"
@@ -343,11 +343,76 @@ with tempfile.TemporaryDirectory(prefix="pm-runaway-") as td:
     (repo / ".neckbeard.json").symlink_to(outside)
     outside_dir = base / "outside_graph"
     outside_dir.mkdir()
-    (outside_dir / "graph.json").write_text(json.dumps({"nodes": [1, 2], "edges": [1]}), encoding="utf-8")
+    (outside_dir / "graph.json").write_text(
+        json.dumps({"schema": "crew.code-graph.v1", "nodes": [{"id": "a", "file": "a.py"}], "edges": [{"from": "a", "to": "b"}]}),
+        encoding="utf-8",
+    )
+    (repo / ".crew").symlink_to(outside_dir)
+    (repo / ".propellerhead-graph").symlink_to(outside_dir)
     (repo / "rustygraphify-out").symlink_to(outside_dir)
     trust = analyze_velocity.ingest_existing_trust_artifacts(repo)
     assert trust["neckbeard_ledger_ingested"] is False
     assert trust["graph_artifact_ingested"] is False
+
+    # Symlinked $CREW_CONFIG_DIR/graph-owner.json must fail closed
+    sym_cfg = base / "sym_crew_cfg"
+    sym_cfg.mkdir()
+    outside_owner = base / "outside_owner.json"
+    outside_owner.write_text(json.dumps({"owner": "crew-flashmob"}), encoding="utf-8")
+    (sym_cfg / "graph-owner.json").symlink_to(outside_owner)
+    owner_res = analyze_velocity.read_crew_graph_owner({"CREW_CONFIG_DIR": str(sym_cfg)})
+    assert owner_res["owned_by_flashmob"] is False
+    assert owner_res.get("refused_symlink") is True
+
+    # Real precedence check: .crew/graph.json > .propellerhead-graph/graph.json > rustygraphify-out/graph.json
+    prec_repo = base / "prec_repo"
+    (prec_repo / "rustygraphify-out").mkdir(parents=True)
+    (prec_repo / "rustygraphify-out" / "graph.json").write_text(
+        json.dumps({"nodes": [{"id": "old"}], "edges": []}), encoding="utf-8"
+    )
+    t_legacy = analyze_velocity.ingest_existing_trust_artifacts(prec_repo)
+    assert t_legacy["graph_source"] == "rustygraphify"
+    assert t_legacy["graph_nodes"] == 1
+
+    (prec_repo / ".propellerhead-graph").mkdir(parents=True)
+    (prec_repo / ".propellerhead-graph" / "graph.json").write_text(
+        json.dumps({
+            "schema": "propellerhead.code-graph.v1",
+            "nodes": [{"id": "a.py", "file": "a.py"}, {"id": "b.py", "file": "b.py"}],
+            "edges": [{"from": "a.py", "to": "b.py", "relation": "imports"}],
+        }),
+        encoding="utf-8",
+    )
+    t_prop = analyze_velocity.ingest_existing_trust_artifacts(prec_repo)
+    assert t_prop["graph_source"] == "propeller-graph"
+    assert t_prop["graph_nodes"] == 2
+    assert t_prop["graph_edges"] == 1
+    assert t_prop["graph_directed_edges"] == 1
+
+    (prec_repo / ".crew").mkdir(parents=True)
+    (prec_repo / ".crew" / "graph.json").write_text(
+        json.dumps({
+            "schema": "crew.code-graph.v1",
+            "owner": "crew-flashmob",
+            "nodes": [
+                {"id": "a.py", "file": "a.py"},
+                {"id": "b.py", "file": "b.py"},
+                {"id": "c.py", "file": "c.py"},
+            ],
+            "edges": [
+                {"from": "a.py", "to": "b.py", "relation": "imports"},
+                {"from": "b.py", "to": "c.py", "relation": "imports"},
+            ],
+        }),
+        encoding="utf-8",
+    )
+    t_crew = analyze_velocity.ingest_existing_trust_artifacts(prec_repo)
+    assert t_crew["graph_source"] == "crew-graph"
+    assert t_crew["graph_schema"] == "crew.code-graph.v1"
+    assert t_crew["graph_owner"] == "crew-flashmob"
+    assert t_crew["graph_nodes"] == 3
+    assert t_crew["graph_edges"] == 2
+    assert t_crew["graph_directed_edges"] == 2
 
 print(json.dumps({"ok": True}))
 `);

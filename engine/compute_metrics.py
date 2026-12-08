@@ -7054,6 +7054,7 @@ def compute_metrics_story(
                     "graph_artifacts_ingested": 0,
                     "graph_nodes": 0,
                     "graph_edges": 0,
+                    "graph_sources": {},
                 }),
                 "standalone_proxies": {
                     "shell_false_guards": live_code_cx.get("shell_false_guards", 0),

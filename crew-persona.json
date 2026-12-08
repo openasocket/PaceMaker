@@ -98,6 +98,14 @@
     "maxSummaryBytes": 8192,
     "tools": [
       {
+        "id": "crew-graph",
+        "category": "graph",
+        "optional": true,
+        "owner": "pacemaker",
+        "respectOwner": true,
+        "repo": "https://github.com/openasocket/crew-graph"
+      },
+      {
         "id": "python3",
         "category": "runtime",
         "optional": false

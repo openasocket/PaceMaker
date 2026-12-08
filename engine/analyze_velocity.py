@@ -100,6 +100,8 @@ SUBSYSTEM_CONTAINERS = frozenset({
 SKIP_DIRS = frozenset({
     ".git",
     ".ai-audit",
+    ".propellerhead-graph",
+    "rustygraphify-out",
     "node_modules",
     ".venv",
     "venv",
@@ -1157,8 +1159,76 @@ def _read_bounded_json_file(target: pathlib.Path, max_bytes: int) -> Any | None:
         return None
 
 
+MAX_GRAPH_OWNER_JSON_BYTES = 16 * 1024
+CODE_GRAPH_CANDIDATES = (
+    (".crew", "graph.json", "crew-graph"),
+    (".propellerhead-graph", "graph.json", "propeller-graph"),
+    ("rustygraphify-out", "graph.json", "rustygraphify"),
+)
+GRAPH_OWNER_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+
+
+def read_crew_graph_owner(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Fail-closed reader for $CREW_CONFIG_DIR/graph-owner.json (Option A ownership contract)."""
+    eff_env = env if env is not None else os.environ
+    raw_cfg = (eff_env.get("CREW_CONFIG_DIR") or "").strip()
+    if raw_cfg:
+        cfg_dir = pathlib.Path(raw_cfg)
+    else:
+        home_str = (eff_env.get("HOME") or eff_env.get("USERPROFILE") or "").strip()
+        cfg_dir = (pathlib.Path(home_str) if home_str else pathlib.Path.home()) / ".config" / "crew"
+
+    owner_path = cfg_dir / "graph-owner.json"
+    default_res: dict[str, Any] = {
+        "exists": False,
+        "owner": None,
+        "owned_by_flashmob": False,
+        "owner_file": "$CREW_CONFIG_DIR/graph-owner.json",
+        "delegate_command": "crew-graph build --json --owner pacemaker --respect-owner",
+    }
+
+    # Refuse symlinked config directory or graph-owner.json leaf
+    if cfg_dir.is_symlink() or cfg_dir.parent.is_symlink() or owner_path.is_symlink():
+        return {**default_res, "refused_symlink": True}
+
+    parsed = _read_bounded_json_file(owner_path, MAX_GRAPH_OWNER_JSON_BYTES)
+    if not isinstance(parsed, dict):
+        return default_res
+
+    raw_owner = parsed.get("owner")
+    owner = raw_owner.strip() if isinstance(raw_owner, str) and GRAPH_OWNER_ID_RE.match(raw_owner.strip()) else None
+    owned_by_flashmob = owner == "crew-flashmob"
+    return {
+        "exists": True,
+        "owner": owner,
+        "owned_by_flashmob": owned_by_flashmob,
+        "owner_file": "$CREW_CONFIG_DIR/graph-owner.json",
+        "delegate_command": (
+            "crew-flashmob graph refresh"
+            if owned_by_flashmob
+            else "crew-graph build --json --owner pacemaker --respect-owner"
+        ),
+    }
+
+
+def _safe_int_metric(val: Any) -> int:
+    if isinstance(val, bool):
+        return 0
+    if isinstance(val, int):
+        return max(0, val)
+    if isinstance(val, float) and math.isfinite(val):
+        return max(0, int(val))
+    return 0
+
+
 def ingest_existing_trust_artifacts(repo_path: pathlib.Path) -> dict[str, Any]:
-    """Read-only bounded ingestion of existing .neckbeard.json or rustygraphify-out/graph.json artifacts (never mutates)."""
+    """Read-only bounded ingestion of .neckbeard.json and code-graph JSON artifacts (never mutates).
+
+    Graph discovery precedence (Option A):
+      1. .crew/graph.json                (crew.code-graph.v1)
+      2. .propellerhead-graph/graph.json (propellerhead.code-graph.v1, read-only legacy fallback)
+      3. rustygraphify-out/graph.json    (read-only legacy fallback)
+    """
     result: dict[str, Any] = {
         "neckbeard_ledger_ingested": False,
         "neckbeard_trust_boundaries": 0,
@@ -1166,6 +1236,11 @@ def ingest_existing_trust_artifacts(repo_path: pathlib.Path) -> dict[str, Any]:
         "graph_artifact_ingested": False,
         "graph_nodes": 0,
         "graph_edges": 0,
+        "graph_directed_edges": 0,
+        "graph_source": None,
+        "graph_schema": None,
+        "graph_owner": None,
+        "graph_path_rel": None,
     }
     nb_path = repo_path / ".neckbeard.json"
     nb = _read_bounded_json_file(nb_path, MAX_NECKBEARD_JSON_BYTES)
@@ -1176,16 +1251,84 @@ def ingest_existing_trust_artifacts(repo_path: pathlib.Path) -> dict[str, Any]:
         result["neckbeard_trust_boundaries"] = len(tb) if isinstance(tb, list) else (int(tb) if isinstance(tb, int) else 0)
         result["neckbeard_invariants"] = len(inv) if isinstance(inv, list) else (int(inv) if isinstance(inv, int) else 0)
 
-    g_dir = repo_path / "rustygraphify-out"
-    g_path = g_dir / "graph.json"
-    if not g_dir.is_symlink():
+    for dir_name, file_name, default_source in CODE_GRAPH_CANDIDATES:
+        g_dir = repo_path / dir_name
+        if g_dir.is_symlink():
+            continue
+        g_path = g_dir / file_name
         g = _read_bounded_json_file(g_path, MAX_GRAPH_JSON_BYTES)
-        if isinstance(g, dict):
-            result["graph_artifact_ingested"] = True
-            nodes = g.get("nodes") or []
-            edges = g.get("edges") or g.get("links") or []
-            result["graph_nodes"] = len(nodes) if isinstance(nodes, list) else int(g.get("node_count", 0))
-            result["graph_edges"] = len(edges) if isinstance(edges, list) else int(g.get("edge_count", 0))
+        if not isinstance(g, dict):
+            continue
+
+        schema = g.get("schema") if isinstance(g.get("schema"), str) else None
+        raw_owner = g.get("owner")
+        owner = raw_owner.strip() if isinstance(raw_owner, str) and GRAPH_OWNER_ID_RE.match(raw_owner.strip()) else None
+
+        if (schema and schema.startswith("crew.")) or dir_name == ".crew":
+            source = "crew-graph"
+        elif (schema and schema.startswith("propellerhead.")) or dir_name == ".propellerhead-graph":
+            source = "propeller-graph"
+        else:
+            source = default_source
+
+        nodes = g.get("nodes")
+        edges = g.get("edges") if g.get("edges") is not None else g.get("links")
+        summary = g.get("summary") if isinstance(g.get("summary"), dict) else {}
+        stats = g.get("stats") if isinstance(g.get("stats"), dict) else {}
+
+        if isinstance(nodes, list):
+            node_count = len(nodes)
+        else:
+            node_count = _safe_int_metric(
+                summary.get("nodeCount")
+                if summary.get("nodeCount") is not None
+                else summary.get("node_count")
+                if summary.get("node_count") is not None
+                else stats.get("nodeCount")
+                if stats.get("nodeCount") is not None
+                else stats.get("node_count")
+                if stats.get("node_count") is not None
+                else g.get("nodeCount")
+                if g.get("nodeCount") is not None
+                else g.get("node_count", 0)
+            )
+
+        if isinstance(edges, list):
+            edge_count = len(edges)
+            directed_edges = sum(
+                1
+                for e in edges
+                if isinstance(e, dict)
+                and (
+                    (isinstance(e.get("from"), str) and bool(e.get("from").strip()) and isinstance(e.get("to"), str) and bool(e.get("to").strip()))
+                    or (isinstance(e.get("source"), str) and bool(e.get("source").strip()) and isinstance(e.get("target"), str) and bool(e.get("target").strip()))
+                )
+            )
+        else:
+            edge_count = _safe_int_metric(
+                summary.get("edgeCount")
+                if summary.get("edgeCount") is not None
+                else summary.get("edge_count")
+                if summary.get("edge_count") is not None
+                else stats.get("edgeCount")
+                if stats.get("edgeCount") is not None
+                else stats.get("edge_count")
+                if stats.get("edge_count") is not None
+                else g.get("edgeCount")
+                if g.get("edgeCount") is not None
+                else g.get("edge_count", 0)
+            )
+            directed_edges = 0
+
+        result["graph_artifact_ingested"] = True
+        result["graph_nodes"] = node_count
+        result["graph_edges"] = edge_count
+        result["graph_directed_edges"] = directed_edges
+        result["graph_source"] = source
+        result["graph_schema"] = schema
+        result["graph_owner"] = owner
+        result["graph_path_rel"] = f"{dir_name}/{file_name}"
+        break
 
     return result
 
@@ -2174,6 +2317,7 @@ def analyze_workspace(
         "graph_artifacts_ingested": 0,
         "graph_nodes": 0,
         "graph_edges": 0,
+        "graph_sources": {},
     }
     maestro_live_tracked = False
     all_oversized_files: list[dict[str, Any]] = []
@@ -2226,6 +2370,9 @@ def analyze_workspace(
             trust_reuse["graph_artifacts_ingested"] += 1
             trust_reuse["graph_nodes"] += int(ta.get("graph_nodes", 0))
             trust_reuse["graph_edges"] += int(ta.get("graph_edges", 0))
+            gsrc = ta.get("graph_source")
+            if isinstance(gsrc, str) and gsrc:
+                trust_reuse["graph_sources"][gsrc] = int(trust_reuse["graph_sources"].get(gsrc, 0)) + 1
         for lang, linfo in lv["by_language"].items():
             b = live_by_lang.setdefault(lang, {"files": 0, "code_lines": 0, "programming": linfo["programming"]})
             b["files"] += linfo["files"]

@@ -55,7 +55,7 @@ PaceMaker turns raw git history across **1 repo, explicit repos, multiple folder
    ```
    *(Pass `--window`, `--year`, `--quarter`, `--since`, `--until` ONLY to `engine/analyze_velocity.py`; shorthand `--quarter Q1 --year 2026` is also accepted.)*
    - Deduplicates overlapping roots, linked worktrees, and duplicate clones by canonical SHA; handles empty repos, shallow clones, detached `HEAD`, zero remotes, non-ASCII filenames (`core.quotePath=false`), symlink escapes, and corrupted `.git` checkouts gracefully.
-   - Computes **Subsystem / Module Concurrency** (`src/auth`, `crates/core`, `packages/api` active per week & per day), probes **Risk & Technical Debt** (oversized files, missing CI repos, `doc_to_code_sprawl_repos` `>=20` `.md` > prod files, `shell_true_calls`), detects **Maestro** orchestration signals, and reuses `.neckbeard.json` / `rustygraphify-out/graph.json` read-only.
+   - Computes **Subsystem / Module Concurrency** (`src/auth`, `crates/core`, `packages/api` active per week & per day), probes **Risk & Technical Debt** (oversized files, missing CI repos, `doc_to_code_sprawl_repos` `>=20` `.md` > prod files, `shell_true_calls`), detects **Maestro** orchestration signals, and reuses `.neckbeard.json` / `.crew/graph.json` (with read-only `.propellerhead-graph/graph.json` / `rustygraphify-out/graph.json` fallback) read-only.
 
 2. **Stage 2 — Compute Baseline, Window Deltas, Quality Radar & Crew Pulse (`/pacemaker-inflection` / `/pacemaker-pulse`)**:
    ```bash
@@ -111,7 +111,7 @@ PaceMaker turns raw git history across **1 repo, explicit repos, multiple folder
 
 5. **Stage 5 — Crew Composition & Independent Red-Team Verification**:
    - **`[PACEMAKER->HIPSTER]`**: Auto-detect installed `Hipster` (`detectHipster()`) for visual theme/photography overhauls (`--theme-css` + `--images-dir`) while locking `metrics_story.json` immutable.
-   - **`[PACEMAKER->NECKBEARD]`**: Reuse `.neckbeard.json` / `rustygraphify-out/graph.json` read-only and escalate `complexity_health` decomposition targets.
+   - **`[PACEMAKER->NECKBEARD]`**: Reuse `.neckbeard.json` / `.crew/graph.json` (`crew-graph`, with read-only `.propellerhead-graph/graph.json` / `rustygraphify-out/graph.json` fallback) read-only and escalate `complexity_health` decomposition targets. Solo graph builds use `crew-graph build --json --owner pacemaker --respect-owner`; when `$CREW_CONFIG_DIR/graph-owner.json` sets `owner: "crew-flashmob"`, defer graph rebuilds to `crew-flashmob graph refresh`.
    - **Crew & Maestro Attribution**: All branded outputs link to `https://thecrewis.here`, adding `Built with Crew · PaceMaker + Maestro` linking to `https://runmaestro.ai` when Maestro orchestration is detected in telemetry or `--brand-maestro` is passed (`--no-branding` strips both).
    - Route `quality_radar` alerts to `MeasureUp`, `PropellerHead`, `EdgeLord`, and `HeadHoncho`; run read-only `pacemaker-auditor` verification before sharing.
 

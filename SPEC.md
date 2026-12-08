@@ -31,7 +31,7 @@ Before scanning any repository or directory, PaceMaker MUST confirm all four par
   - Computes live code structural complexity including deep-nesting lines (`>=16` leading spaces or `>=4` leading tabs), function counts, decision density, `shell_false_guards`, `shell_true_calls`, and `unsafe_or_unwrap_hits`.
   - Collects **Risk & Technical Debt** hotspots (`debt_hotspots`): `oversized_files` (`>800` non-empty prod LOC, top 10 plus `oversized_files_total_count`), `repos_missing_ci`, `doc_to_code_sprawl_repos` (`>=20` `.md` files and `.md` count strictly greater than prod source files), plus `shell_true_calls` in live complexity.
   - Detects **Maestro** orchestration artifacts/trailers for proof-backed `Built with Crew · PaceMaker + Maestro` (`https://runmaestro.ai`) attribution.
-  - Unconditionally ingests existing `.neckbeard.json` and `rustygraphify-out/graph.json` artifacts strictly read-only whenever present in owned repositories.
+  - Unconditionally ingests existing `.neckbeard.json` and code-graph artifacts strictly read-only whenever present in owned repositories, checking `.crew/graph.json` (`crew.code-graph.v1`, `crew-graph`) → `.propellerhead-graph/graph.json` (`propellerhead.code-graph.v1`) → `rustygraphify-out/graph.json` (read-only legacy fallback). In solo mode, builds use `crew-graph build --json --owner pacemaker --respect-owner`; when `$CREW_CONFIG_DIR/graph-owner.json` sets `owner: "crew-flashmob"`, graph ownership defers to `crew-flashmob graph refresh`.
 - **4 Transparency Layers**:
   1. `raw_all_repos`: Every commit across deduplicated checkouts discovered under supplied roots.
   2. `deduped_all_commits`: Globally deduplicated by exact commit SHA across canonical git stores.
@@ -67,7 +67,7 @@ Before scanning any repository or directory, PaceMaker MUST confirm all four par
     - `[PACEMAKER-PULSE status=<status> scope=<scope_profile> commits=<N> pace=<pace> concurrency=<conc> tests=<pct>% median_diff=<N>LOC vslice=<pct>% reverts=<pct>% roi=<verdict> alerts=<N>]`
     - `[PACEMAKER-AUDIT gate=PASS scope=<scope_profile> audience=<audience> privacy=<mode> health=<status> telemetry_sha256=<12-hex>]`
   - Atomically updates `.pacemaker.json`.
-- **Era Separation & Complexity Vector**: Isolates `Pure Orchestrator` vs. `Crew + Orchestrator`, maintains strictly window-isolated Harness Flywheel ROI (`date >= inflection_date`), and reuses `.neckbeard.json` / `rustygraphify-out/graph.json` read-only.
+- **Era Separation & Complexity Vector**: Isolates `Pure Orchestrator` vs. `Crew + Orchestrator`, maintains strictly window-isolated Harness Flywheel ROI (`date >= inflection_date`), and reuses `.neckbeard.json` / `.crew/graph.json` (with read-only `.propellerhead-graph/graph.json` / `rustygraphify-out/graph.json` fallback) read-only.
 
 ## 5. 3-Style Rendering, Hybrid Video & Exporters (`engine/build_report.mjs`, `engine/video_spec.mjs`, `engine/render_exports.mjs`)
 
