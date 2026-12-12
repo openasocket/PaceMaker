@@ -72,6 +72,12 @@ export default {
   id: 'pacemaker',
 
   async setup(hostCtx) {
+    try {
+      const { maybeSpawnBackgroundUpdateCheck } = require('../../scripts/auto-update.js');
+      maybeSpawnBackgroundUpdateCheck({ env: process.env, harness: 'opencode' });
+    } catch {
+      // non-blocking best-effort solo auto-update check
+    }
     const skills = loadBundledSkills();
     if (hostCtx?.skill?.transform) {
       await hostCtx.skill.transform((registry) => {

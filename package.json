@@ -1,6 +1,6 @@
 {
   "name": "pacemaker",
-  "version": "0.5.3",
+  "version": "0.5.4",
   "private": true,
   "description": "Crew Quality & Velocity Reporting Agent: armored single-repo to 100+ repo git auditing across 6 review windows (all-time, annual, quarterly, monthly, sprint, custom) and 3 output styles (social, corporate, personal) — quality/complexity regression radar ([PACEMAKER-PULSE]), QoQ/YoY/SoS inflection analytics, LinkedIn 1080x1350 Slideshow PDFs, 16:9 corporate decks & KPI CSVs, and private builder craft journals.",
   "license": "AGPL-3.0-only",
@@ -40,13 +40,16 @@
   },
   "bin": {
     "pacemaker-sync": "./scripts/install-all.js",
-    "pacemaker-install-tools": "./scripts/install-tools.js"
+    "pacemaker-install-tools": "./scripts/install-tools.js",
+    "pacemaker-update": "./scripts/auto-update.js"
   },
   "scripts": {
     "test": "node --test test/*.test.js",
     "sync": "node scripts/install-all.js",
     "assets:build": "uv run --with pillow python3 scripts/build-assets.py",
     "check:tools": "node scripts/install-tools.js --check",
-    "install:tools": "node scripts/install-tools.js"
+    "install:tools": "node scripts/install-tools.js",
+    "update:status": "node scripts/auto-update.js status",
+    "update:check": "node scripts/auto-update.js check"
   }
 }

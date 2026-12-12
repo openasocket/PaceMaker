@@ -124,6 +124,12 @@ if (require.main === module) {
     const prompt = String(input.prompt || input.user_prompt || '').trim();
     const parsed = parseCommand(prompt);
     if (!parsed) return;
+    try {
+      const { triggerSoloAutoUpdateCheck } = require('./session-start');
+      triggerSoloAutoUpdateCheck(input, process.env);
+    } catch {
+      // non-blocking best-effort solo auto-update check
+    }
     const cwd = input.cwd || process.cwd();
     const sid = input.session_id || input.sessionId || 'default';
     const response = handleSubcommand(parsed, cwd, process.env, sid);

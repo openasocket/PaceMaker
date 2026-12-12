@@ -11,7 +11,7 @@ const { execFileSync } = require('node:child_process');
 const { pathToFileURL } = require('node:url');
 
 const ROOT = path.resolve(__dirname, '..');
-const EXPECTED_VERSION = '0.5.3';
+const EXPECTED_VERSION = '0.5.4';
 
 const EXCLUDED_DIRS = new Set([
   '.git',
@@ -68,7 +68,7 @@ function commitFile(repoDir, fileRel, content, msg, dateIso, name = 'Jordan Dev'
   );
 }
 
-test('all 11 manifests and scripts/install-all.js are version-aligned (0.5.3); crew-persona.json validates v0.5.x schema', () => {
+test('all 11 manifests and scripts/install-all.js are version-aligned (0.5.4); crew-persona.json validates v0.5.x schema', () => {
   const versionedManifests = [
     'package.json',
     'crew-persona.json',
@@ -233,7 +233,7 @@ test('install-all.js --dry-run and live sync cover all 10 harnesses including cu
       { env: isoEnv, encoding: 'utf8' }
     );
     const dryReport = JSON.parse(dryStdout);
-    assert.equal(dryReport.version, EXPECTED_VERSION, 'install-all.js --dry-run must report 0.5.3');
+    assert.equal(dryReport.version, EXPECTED_VERSION, 'install-all.js --dry-run must report 0.5.4');
     assert.equal(dryReport.results.length, 10, 'Expected all 10 harnesses in report');
     assert.equal(dryReport.antigravityMode, 'skills', 'Antigravity should default to 1x skills mode');
     const cliEntry = dryReport.results.find((r) => r.id === 'cursor-cli');

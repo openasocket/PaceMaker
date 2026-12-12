@@ -75,6 +75,7 @@ const SYNC_ITEMS = [
   'agents',
   'skills',
   'hooks',
+  'scripts',
   'engine',
 ];
 
@@ -141,7 +142,7 @@ function readCurrentVersion(rootDir = ROOT) {
   } catch {
     // fallback
   }
-  return '0.5.3';
+  return '0.5.4';
 }
 
 function getHomeDir(env = process.env) {

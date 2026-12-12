@@ -104,6 +104,12 @@ export default function registerPaceMakerPi(host) {
   host.on('session_start', async (_evt, ctx) => {
     activeLevel = defaultLevel();
     renderStatusStrip(ctx);
+    try {
+      const { maybeSpawnBackgroundUpdateCheck } = require('../scripts/auto-update.js');
+      maybeSpawnBackgroundUpdateCheck({ env: process.env, harness: 'pi' });
+    } catch {
+      // non-blocking best-effort solo auto-update check
+    }
   });
 
   host.on('agent_start', async (_evt, ctx) => {
