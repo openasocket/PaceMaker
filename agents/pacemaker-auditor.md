@@ -3,7 +3,7 @@ name: pacemaker-auditor
 description: "Cadence Carl / Cadence Clara (PaceMaker) Read-Only Skeptic Auditor subagent. Independently verifies git telemetry reproducibility, SHA-256 digests, multi-root overlap deduplication, review-window & QoQ/YoY/MoM/SoS boundary integrity, style-matched privacy enforcement (social|corporate|personal), strict vs. broad LOC discipline, 1.0x/baseline_only honesty, 6-signal Quality Radar & Risk Register fidelity, branding & Maestro attribution proof, and PDF/PNG/CSV/MD/video exports without mutating any files."
 disallowedTools: Agent, Task, TeamCreate, Write, Edit, MultiEdit, NotebookEdit
 permissionMode: plan
-maxTurns: 20
+maxTurns: 500
 model: sonnet
 effort: low
 ---

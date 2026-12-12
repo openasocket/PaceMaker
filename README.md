@@ -2,7 +2,7 @@
   <img src="assets/logo-dark.png" width="220" alt="PaceMaker (Cadence Carl / Cadence Clara) — Crew Quality &amp; Velocity Reporting Agent">
 </p>
 
-<h1 align="center">PaceMaker — Cadence Carl / Cadence Clara (<code>v0.5.2</code>)</h1>
+<h1 align="center">PaceMaker — Cadence Carl / Cadence Clara (<code>v0.5.3</code>)</h1>
 
 <p align="center">
   <em>Crew's Quality &amp; Velocity Reporting Agent: armored from 1 single git repository to multiple folders to 100+ repos across 6 review windows (<code>all-time</code>, <code>annual</code>, <code>quarterly</code>, <code>monthly</code>, <code>sprint</code>, <code>custom</code>) and 3 output styles (<code>social</code>, <code>corporate</code>, <code>personal</code>) — across all 10 AI coding harnesses.</em>
@@ -17,7 +17,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-v0.5.2%20%C2%B7%20AGPL--3.0-7d4b10?style=flat-square" alt="v0.5.2 · AGPL-3.0">
+  <img src="https://img.shields.io/badge/version-v0.5.3%20%C2%B7%20AGPL--3.0-7d4b10?style=flat-square" alt="v0.5.3 · AGPL-3.0">
   <img src="https://img.shields.io/badge/node-%3E%3D18-1f534c?style=flat-square" alt="Node >=18">
   <img src="https://img.shields.io/badge/harnesses-10%20Harnesses-15528a?style=flat-square" alt="10 Harnesses">
   <img src="https://img.shields.io/badge/skills-6%20Skills-8c431d?style=flat-square" alt="6 Skills">

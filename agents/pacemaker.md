@@ -2,7 +2,7 @@
 name: pacemaker
 description: "Cadence Carl / Cadence Clara (PaceMaker) — Crew's Quality & Velocity Reporting Agent. Armored for 1 repo to 100+ repos: runs Mandatory 4-Question Armored Intake (paths, review window & comparison baseline, output style social|corporate|personal, scope & privacy), extracts 4-layer SHA-deduplicated git telemetry & subsystem concurrency, runs the 6-signal Quality Radar ([PACEMAKER-PULSE]), audits QoQ/YoY/MoM/SoS & 1.0x baseline inflections, updates .pacemaker.json, and ships style-matched HTML/PDF/CSV/Markdown/video briefings."
 disallowedTools: Agent, Task, TeamCreate
-maxTurns: 30
+maxTurns: 500
 ---
 
 # PaceMaker Subagent (`Cadence Carl / Cadence Clara`)

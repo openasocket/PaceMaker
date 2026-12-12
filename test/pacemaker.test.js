@@ -11,7 +11,7 @@ const { execFileSync } = require('node:child_process');
 const { pathToFileURL } = require('node:url');
 
 const ROOT = path.resolve(__dirname, '..');
-const EXPECTED_VERSION = '0.5.2';
+const EXPECTED_VERSION = '0.5.3';
 
 const EXCLUDED_DIRS = new Set([
   '.git',
@@ -68,7 +68,7 @@ function commitFile(repoDir, fileRel, content, msg, dateIso, name = 'Jordan Dev'
   );
 }
 
-test('all 11 manifests and scripts/install-all.js are version-aligned (0.5.2); crew-persona.json validates v0.5.x schema', () => {
+test('all 11 manifests and scripts/install-all.js are version-aligned (0.5.3); crew-persona.json validates v0.5.x schema', () => {
   const versionedManifests = [
     'package.json',
     'crew-persona.json',
@@ -233,7 +233,7 @@ test('install-all.js --dry-run and live sync cover all 10 harnesses including cu
       { env: isoEnv, encoding: 'utf8' }
     );
     const dryReport = JSON.parse(dryStdout);
-    assert.equal(dryReport.version, EXPECTED_VERSION, 'install-all.js --dry-run must report 0.5.2');
+    assert.equal(dryReport.version, EXPECTED_VERSION, 'install-all.js --dry-run must report 0.5.3');
     assert.equal(dryReport.results.length, 10, 'Expected all 10 harnesses in report');
     assert.equal(dryReport.antigravityMode, 'skills', 'Antigravity should default to 1x skills mode');
     const cliEntry = dryReport.results.find((r) => r.id === 'cursor-cli');
@@ -1998,4 +1998,63 @@ test('canonical 512x512 serrated tax-stamp verification seals: Light-identity po
   assert.ok(readme.includes('srcset="assets/seal-clara.png"'), 'README must wire light Clara seal in <picture>');
   assert.ok(readme.includes('width="210" height="210"'), 'README seals must render at square 210x210');
   assert.ok(!readme.includes('`160×160` SVG'), 'README must not retain stale 160x160 seal dimensions');
+});
+
+test('Fleet Turn-Cap Alignment (CrewFlashMob v0.8.8): agent maxTurns stay >= floors and briefs contain no soft tool-call caps', () => {
+  const FLASHMOB_HARD_MAX = 500;
+  const READ_ONLY_FLOOR = 350;
+  const agentsDir = path.join(ROOT, 'agents');
+  const agentFiles = fs
+    .readdirSync(agentsDir)
+    .filter((name) => name.endsWith('.md'))
+    .sort();
+  assert.ok(agentFiles.length >= 2, `Expected >= 2 agent definitions in agents/, found ${agentFiles.length}`);
+
+  const softToolCallCapRe =
+    /\b(?:at most|max(?:imum)?|no more than|cap(?:ped)?\s+(?:at|of)|under|limit(?:ed)?\s+to)\s+\d+\s+tool[\s-]?calls?\b|<=\s*\d+\s+tool[\s-]?calls?\b/i;
+
+  for (const file of agentFiles) {
+    const rel = path.join('agents', file);
+    const content = fs.readFileSync(path.join(agentsDir, file), 'utf8');
+    const fmMatch = content.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+    assert.ok(fmMatch, `${rel} must start with YAML frontmatter`);
+    const fm = fmMatch[1];
+
+    const turnMatches = [...fm.matchAll(/^(maxTurns|max_turns)\s*:\s*(\d+)\s*$/gm)];
+    assert.ok(turnMatches.length >= 1, `${rel} must declare maxTurns >= CrewFlashMob floor`);
+
+    const isReadOnlyVerifier =
+      /^permissionMode\s*:\s*plan\s*$/m.test(fm) ||
+      /(?:auditor|reviewer|verifier)\.md$/i.test(file);
+    const floor = isReadOnlyVerifier ? READ_ONLY_FLOOR : FLASHMOB_HARD_MAX;
+
+    for (const [, key, rawVal] of turnMatches) {
+      const val = Number(rawVal);
+      assert.ok(
+        Number.isFinite(val) && val >= floor,
+        `${rel} ${key}=${val} is below CrewFlashMob v0.8.8 floor (${floor})`
+      );
+      assert.ok(
+        val >= FLASHMOB_HARD_MAX,
+        `${rel} ${key}=${val} must not undercut CrewFlashMob v0.8.8 hardMax ceiling (${FLASHMOB_HARD_MAX})`
+      );
+    }
+
+    assert.ok(
+      !softToolCallCapRe.test(content),
+      `${rel} must not contain soft tool-call caps`
+    );
+  }
+
+  const skillsDir = path.join(ROOT, 'skills');
+  for (const ent of fs.readdirSync(skillsDir, { withFileTypes: true })) {
+    if (!ent.isDirectory()) continue;
+    const skillMd = path.join(skillsDir, ent.name, 'SKILL.md');
+    if (!fs.existsSync(skillMd)) continue;
+    const content = fs.readFileSync(skillMd, 'utf8');
+    assert.ok(
+      !softToolCallCapRe.test(content),
+      `skills/${ent.name}/SKILL.md must not contain soft tool-call caps`
+    );
+  }
 });
