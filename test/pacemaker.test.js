@@ -2058,3 +2058,38 @@ test('Fleet Turn-Cap Alignment (CrewFlashMob v0.8.8): agent maxTurns stay >= flo
     );
   }
 });
+
+test('primary skill includes zero-bloat standalone Micro-Spark hook (<= 480 B) covering gate, when, and how', () => {
+  const skillPath = path.join(ROOT, 'skills', 'pacemaker', 'SKILL.md');
+  const content = fs.readFileSync(skillPath, 'utf8');
+  const sparkLines = content.split(/\r?\n/).filter((line) => /^\s*-\s+\*\*Micro-Spark\*\*:/.test(line));
+  assert.equal(sparkLines.length, 1, 'skills/pacemaker/SKILL.md must define exactly one standalone Micro-Spark bullet');
+
+  const hookLine = sparkLines[0];
+  const hookBytes = Buffer.byteLength(`${hookLine}\n`, 'utf8');
+  assert.ok(hookBytes <= 480, `Micro-Spark hook must stay <= 480 B (got ${hookBytes} B)`);
+
+  // Gate & zero-bloat skip
+  assert.ok(hookLine.includes('CREW_MICROSPARK'), 'hook must document CREW_MICROSPARK env gate');
+  assert.ok(hookLine.includes('CREW_MICROSPARK_STANDALONE'), 'hook must document CREW_MICROSPARK_STANDALONE env gate');
+  assert.ok(hookLine.includes('microspark.json'), 'hook must reference microspark.json config');
+  assert.ok(hookLine.includes('personas.pacemaker'), 'hook must reference personas.pacemaker toggle');
+  assert.ok(hookLine.includes('crew-flashmob microspark'), 'hook must reference crew-flashmob microspark CLI');
+  assert.ok(hookLine.includes('persona-contract'), 'hook must reference persona-contract verification');
+  assert.ok(hookLine.includes('toggle'), 'hook must reference toggle command');
+  assert.match(hookLine, /0-tok|0\s+tok/i, 'hook must state 0-token skip when disabled/trivial/absent');
+
+  // When to use (PaceMaker standalone triggers + Wave 1/2)
+  assert.ok(hookLine.includes('roadmap sequencing'), 'hook must include roadmap sequencing trigger');
+  assert.ok(hookLine.includes('de-risking large launches'), 'hook must include de-risking large launches trigger');
+  assert.ok(hookLine.includes('slice ordering'), 'hook must include slice ordering trigger');
+  assert.match(hookLine, /Wave\s*1\/2/i, 'hook must note Wave 1/2 eligibility');
+
+  // How to use (zero-tool check + lens + SPARK_HYPOTHESIS wire format)
+  assert.ok(hookLine.includes('zero-tool'), 'hook must enforce zero-tool assumption check');
+  assert.ok(hookLine.includes('20% slice'), 'hook must include PaceMaker 20% slice lens');
+  assert.ok(
+    hookLine.includes('SPARK_HYPOTHESIS | id=SPK-## | breaks=A#|none | target='),
+    'hook must include canonical SPARK_HYPOTHESIS output format'
+  );
+});
