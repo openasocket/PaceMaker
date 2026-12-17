@@ -11,7 +11,7 @@ const { execFileSync } = require('node:child_process');
 const { pathToFileURL } = require('node:url');
 
 const ROOT = path.resolve(__dirname, '..');
-const EXPECTED_VERSION = '0.5.4';
+const EXPECTED_VERSION = '0.5.5';
 
 const EXCLUDED_DIRS = new Set([
   '.git',
@@ -68,7 +68,7 @@ function commitFile(repoDir, fileRel, content, msg, dateIso, name = 'Jordan Dev'
   );
 }
 
-test('all 11 manifests and scripts/install-all.js are version-aligned (0.5.4); crew-persona.json validates v0.5.x schema', () => {
+test('all 11 manifests and scripts/install-all.js are version-aligned (0.5.5); crew-persona.json validates v0.5.x schema', () => {
   const versionedManifests = [
     'package.json',
     'crew-persona.json',
@@ -233,7 +233,7 @@ test('install-all.js --dry-run and live sync cover all 10 harnesses including cu
       { env: isoEnv, encoding: 'utf8' }
     );
     const dryReport = JSON.parse(dryStdout);
-    assert.equal(dryReport.version, EXPECTED_VERSION, 'install-all.js --dry-run must report 0.5.4');
+    assert.equal(dryReport.version, EXPECTED_VERSION, 'install-all.js --dry-run must report 0.5.5');
     assert.equal(dryReport.results.length, 10, 'Expected all 10 harnesses in report');
     assert.equal(dryReport.antigravityMode, 'skills', 'Antigravity should default to 1x skills mode');
     const cliEntry = dryReport.results.find((r) => r.id === 'cursor-cli');
@@ -2059,9 +2059,33 @@ test('Fleet Turn-Cap Alignment (CrewFlashMob v0.8.8): agent maxTurns stay >= flo
   }
 });
 
-test('primary skill includes zero-bloat standalone Micro-Spark hook (<= 480 B) covering gate, when, and how', () => {
+test('primary skill includes zero-bloat standalone Micro-Spark hook (<= 480 B) covering gate, when, how, wave 1/2, and SKILL.md budgets', () => {
   const skillPath = path.join(ROOT, 'skills', 'pacemaker', 'SKILL.md');
   const content = fs.readFileSync(skillPath, 'utf8');
+
+  // (e) SKILL.md byte budget + disable-model-invocation: true + description <= 140 B
+  const totalSkillBytes = Buffer.byteLength(content, 'utf8');
+  assert.ok(
+    totalSkillBytes <= 16384,
+    `skills/pacemaker/SKILL.md total size must stay <= 16384 B (got ${totalSkillBytes} B)`
+  );
+  const fmMatch = content.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+  assert.ok(fmMatch, 'skills/pacemaker/SKILL.md must have YAML frontmatter');
+  assert.match(
+    fmMatch[1],
+    /^disable-model-invocation:\s*true\s*$/m,
+    'skills/pacemaker/SKILL.md must keep disable-model-invocation: true'
+  );
+  const descMatch = fmMatch[1].match(/^description:\s*(.+)$/m);
+  assert.ok(descMatch, 'skills/pacemaker/SKILL.md must declare a single-line description');
+  let descVal = descMatch[1].trim();
+  assert.ok(!['>', '|', '>-', '|-'].includes(descVal), 'skills/pacemaker/SKILL.md description must be single-line');
+  if ((descVal.startsWith('"') && descVal.endsWith('"')) || (descVal.startsWith("'") && descVal.endsWith("'"))) {
+    descVal = descVal.slice(1, -1);
+  }
+  const descBytes = Buffer.byteLength(descVal, 'utf8');
+  assert.ok(descBytes <= 140, `skills/pacemaker/SKILL.md description must stay <= 140 B (got ${descBytes} B)`);
+
   const sparkLines = content.split(/\r?\n/).filter((line) => /^\s*-\s+\*\*Micro-Spark\*\*:/.test(line));
   assert.equal(sparkLines.length, 1, 'skills/pacemaker/SKILL.md must define exactly one standalone Micro-Spark bullet');
 
@@ -2069,27 +2093,47 @@ test('primary skill includes zero-bloat standalone Micro-Spark hook (<= 480 B) c
   const hookBytes = Buffer.byteLength(`${hookLine}\n`, 'utf8');
   assert.ok(hookBytes <= 480, `Micro-Spark hook must stay <= 480 B (got ${hookBytes} B)`);
 
-  // Gate & zero-bloat skip
-  assert.ok(hookLine.includes('CREW_MICROSPARK'), 'hook must document CREW_MICROSPARK env gate');
-  assert.ok(hookLine.includes('CREW_MICROSPARK_STANDALONE'), 'hook must document CREW_MICROSPARK_STANDALONE env gate');
+  // (a) Gate & zero-bloat skip conditions
+  assert.ok(hookLine.includes('CREW_MICROSPARK!=off/0'), 'hook must document CREW_MICROSPARK!=off/0 env gate');
+  assert.ok(hookLine.includes('CREW_MICROSPARK_STANDALONE!=0'), 'hook must document CREW_MICROSPARK_STANDALONE!=0 env gate');
   assert.ok(hookLine.includes('microspark.json'), 'hook must reference microspark.json config');
   assert.ok(hookLine.includes('personas.pacemaker'), 'hook must reference personas.pacemaker toggle');
-  assert.ok(hookLine.includes('crew-flashmob microspark'), 'hook must reference crew-flashmob microspark CLI');
-  assert.ok(hookLine.includes('persona-contract'), 'hook must reference persona-contract verification');
-  assert.ok(hookLine.includes('toggle'), 'hook must reference toggle command');
-  assert.match(hookLine, /0-tok|0\s+tok/i, 'hook must state 0-token skip when disabled/trivial/absent');
+  assert.match(hookLine, /0-tok\s+skip\s+if\s+off\/trivial\/no\s+CLI/i, 'hook must state 0-token skip for off/trivial/no CLI');
 
-  // When to use (PaceMaker standalone triggers + Wave 1/2)
+  // (b) PaceMaker standalone triggers (WHEN to use)
   assert.ok(hookLine.includes('roadmap sequencing'), 'hook must include roadmap sequencing trigger');
   assert.ok(hookLine.includes('de-risking large launches'), 'hook must include de-risking large launches trigger');
   assert.ok(hookLine.includes('slice ordering'), 'hook must include slice ordering trigger');
-  assert.match(hookLine, /Wave\s*1\/2/i, 'hook must note Wave 1/2 eligibility');
 
-  // How to use (zero-tool check + lens + SPARK_HYPOTHESIS wire format)
-  assert.ok(hookLine.includes('zero-tool'), 'hook must enforce zero-tool assumption check');
-  assert.ok(hookLine.includes('20% slice'), 'hook must include PaceMaker 20% slice lens');
+  // (c) SPARK_HYPOTHESIS | format & toggle command (HOW to use)
   assert.ok(
-    hookLine.includes('SPARK_HYPOTHESIS | id=SPK-## | breaks=A#|none | target='),
-    'hook must include canonical SPARK_HYPOTHESIS output format'
+    hookLine.includes('crew-flashmob microspark persona-contract|toggle --persona pacemaker'),
+    'hook must include canonical crew-flashmob microspark persona-contract|toggle --persona pacemaker command'
   );
+  assert.ok(hookLine.includes('zero-tool'), 'hook must enforce zero-tool assumption check');
+  assert.ok(hookLine.includes('20% slice->80% learning'), 'hook must include PaceMaker 20% slice->80% learning lens');
+  assert.ok(hookLine.includes('reversible doors'), 'hook must include reversible doors lens');
+  assert.match(hookLine, /\b1-3\b/, 'hook must bound output to 1-3 hypotheses');
+  assert.ok(
+    hookLine.includes('SPARK_HYPOTHESIS | id=SPK-## | breaks=A#|none | target= | hypothesis= | check='),
+    'hook must include full canonical SPARK_HYPOTHESIS wire format'
+  );
+
+  // (d) Wave 1 & 2 eligibility
+  assert.match(hookLine, /Wave\s*1\/2/i, 'hook must note Wave 1 & 2 eligibility');
+
+  // Zero-bloat isolation: sub-skills must not duplicate the standalone Micro-Spark hook
+  for (const subSkill of [
+    'pacemaker-audit',
+    'pacemaker-inflection',
+    'pacemaker-report',
+    'pacemaker-executive',
+    'pacemaker-pulse',
+  ]) {
+    const subContent = fs.readFileSync(path.join(ROOT, 'skills', subSkill, 'SKILL.md'), 'utf8');
+    assert.ok(
+      !/Micro-Spark/i.test(subContent),
+      `skills/${subSkill}/SKILL.md must stay zero-bloat and not duplicate the Micro-Spark hook`
+    );
+  }
 });
