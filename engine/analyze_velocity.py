@@ -1204,7 +1204,7 @@ def read_crew_graph_owner(env: dict[str, str] | None = None) -> dict[str, Any]:
         "owned_by_flashmob": owned_by_flashmob,
         "owner_file": "$CREW_CONFIG_DIR/graph-owner.json",
         "delegate_command": (
-            "crew-flashmob graph refresh"
+            "crew-flashmob graph build"
             if owned_by_flashmob
             else "crew-graph build --json --owner pacemaker --respect-owner"
         ),

@@ -2137,3 +2137,53 @@ test('primary skill includes zero-bloat standalone Micro-Spark hook (<= 480 B) c
     );
   }
 });
+
+test('graph-aware SKILL.md files bootstrap missing .crew/graph.json without skip-before-build and require GRAPH-ABSENT disclosure', () => {
+  const graphSkills = [
+    { name: 'pacemaker', maxBytes: 16384 },
+    { name: 'pacemaker-audit', maxBytes: 8192 },
+    { name: 'pacemaker-inflection', maxBytes: 8192 },
+  ];
+
+  for (const { name, maxBytes } of graphSkills) {
+    const rel = `skills/${name}/SKILL.md`;
+    const content = fs.readFileSync(path.join(ROOT, rel), 'utf8');
+    const bytes = Buffer.byteLength(content, 'utf8');
+    assert.ok(bytes <= maxBytes, `${rel} exceeded byte budget (${bytes} B > ${maxBytes} B)`);
+
+    // Frontmatter zero-bloat guardrails
+    const fmMatch = content.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+    assert.ok(fmMatch, `${rel} must contain YAML frontmatter`);
+    assert.match(fmMatch[1], /^disable-model-invocation:\s*true\s*$/m, `${rel} must keep disable-model-invocation: true`);
+    const descMatch = fmMatch[1].match(/^description:\s*(.+)$/m);
+    assert.ok(descMatch, `${rel} must declare single-line description`);
+    let descVal = descMatch[1].trim();
+    if ((descVal.startsWith('"') && descVal.endsWith('"')) || (descVal.startsWith("'") && descVal.endsWith("'"))) {
+      descVal = descVal.slice(1, -1);
+    }
+    assert.ok(Buffer.byteLength(descVal, 'utf8') <= 140, `${rel} description must stay <= 140 B`);
+
+    // No self-defeating skip-before-build check on missing .crew/graph.json
+    assert.ok(
+      !/test\s+-f\s+\.crew\/graph\.json/i.test(content),
+      `${rel} must not contain self-defeating "test -f .crew/graph.json" skip-before-build gate`
+    );
+    assert.ok(
+      !/defer\s+(?:graph\s+)?rebuilds\s+to\s+`?crew-flashmob graph refresh`?/i.test(content),
+      `${rel} must bootstrap via crew-flashmob graph build rather than deferring to refresh`
+    );
+
+    // Bootstrap gate + ownership handoff + explicit GRAPH-ABSENT disclosure
+    assert.ok(content.includes('CREW_GRAPH_NAVIGATION_MODE!=disabled'), `${rel} must gate on CREW_GRAPH_NAVIGATION_MODE!=disabled`);
+    assert.ok(content.includes('command -v crew-graph'), `${rel} must probe command -v crew-graph`);
+    assert.ok(content.includes('crew-flashmob graph build'), `${rel} must bootstrap via crew-flashmob graph build when owned by crew-flashmob`);
+    assert.ok(
+      content.includes('crew-graph build --json --owner pacemaker --respect-owner'),
+      `${rel} must include solo crew-graph bootstrap command`
+    );
+    assert.ok(
+      content.includes('GRAPH-ABSENT: no reachability/sink analysis (reason=<...>)'),
+      `${rel} must require explicit 1-line GRAPH-ABSENT disclosure`
+    );
+  }
+});

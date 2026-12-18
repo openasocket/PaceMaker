@@ -53,12 +53,14 @@ const CREW_GRAPH_REPO = 'openasocket/crew-graph';
 const CREW_GRAPH_REPO_URL = `https://github.com/${CREW_GRAPH_REPO}`;
 const CREW_GRAPH_GIT_URL = `${CREW_GRAPH_REPO_URL}.git`;
 const CREW_GRAPH_RELEASE_BASE_URL = `${CREW_GRAPH_REPO_URL}/releases/latest/download`;
+const MIN_CREW_GRAPH_VERSION = '0.4.0';
 const FLASHMOB_OWNER = 'crew-flashmob';
 const PACEMAKER_OWNER = 'pacemaker';
 const CREW_GRAPH_STORE_REL = '.crew/graph.json';
 const OWNER_ID_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const HEX_SHA256_RE = /^[a-fA-F0-9]{64}$/;
 const SAFE_ASSET_NAME_RE = /^[A-Za-z0-9._-]+$/;
+const SEMVER_EXTRACT_RE = /\b(\d{1,5})\.(\d{1,5})\.(\d{1,5})\b/;
 
 const CREW_GRAPH_RELEASE_TARGETS = Object.freeze({
   'darwin:arm64': Object.freeze({
@@ -142,6 +144,7 @@ const TOOL_CATALOG = Object.freeze({
     id: 'crew-graph',
     category: 'graph',
     binaries: Object.freeze(['crew-graph']),
+    minVersion: MIN_CREW_GRAPH_VERSION,
     optional: true,
     purpose: 'Standalone pure-Rust 25-language code-graph builder (AGPL-3.0-only) producing .crew/graph.json',
   }),
@@ -1004,6 +1007,63 @@ function isValidOwnerId(raw) {
   return typeof raw === 'string' && OWNER_ID_RE.test(raw.trim());
 }
 
+function isTruthyEnvFlag(val) {
+  if (typeof val !== 'string') return false;
+  const norm = val.trim().toLowerCase();
+  return norm === '1' || norm === 'true' || norm === 'yes' || norm === 'on';
+}
+
+function isEnclaveBlocked(env = process.env, explicitEnclave = false) {
+  if (explicitEnclave) return true;
+  if (!env || typeof env !== 'object') return false;
+  return (
+    isTruthyEnvFlag(getEnvCaseInsensitive(env, 'CREW_ENCLAVE')) ||
+    isTruthyEnvFlag(getEnvCaseInsensitive(env, 'CREW_NO_NETWORK'))
+  );
+}
+
+function parseSemver(raw) {
+  if (typeof raw !== 'string') return null;
+  const m = SEMVER_EXTRACT_RE.exec(raw.slice(0, 256));
+  if (!m) return null;
+  return [Number(m[1]), Number(m[2]), Number(m[3])];
+}
+
+function compareSemver(a, b) {
+  const pa = parseSemver(a);
+  const pb = parseSemver(b);
+  if (!pa || !pb) return 0;
+  for (let i = 0; i < 3; i += 1) {
+    if (pa[i] !== pb[i]) return pa[i] < pb[i] ? -1 : 1;
+  }
+  return 0;
+}
+
+/**
+ * Strictly offline local `crew-graph --version` probe (zero network, shell: false).
+ */
+function getCrewGraphVersion(binaryPath, options = {}) {
+  if (!binaryPath || typeof binaryPath !== 'string') return null;
+  const spawnFn = options.spawnFn || spawnSync;
+  const env = scrubChildEnv(options.env || process.env);
+  const timeoutMs = Math.max(500, Math.min(10000, Number(options.timeoutMs) || 3000));
+  try {
+    const res = spawnFn(binaryPath, ['--version'], {
+      env,
+      encoding: 'utf8',
+      timeout: timeoutMs,
+      shell: false,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    if (!res || res.error || res.status !== 0) return null;
+    const text = `${res.stdout || ''} ${res.stderr || ''}`.trim();
+    const parsed = parseSemver(text);
+    return parsed ? parsed.join('.') : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Fail-closed reader for `$CREW_CONFIG_DIR/graph-owner.json` (Option A contract).
  * Throws if `$CREW_CONFIG_DIR` or `graph-owner.json` is a symlink.
@@ -1110,7 +1170,9 @@ function resolveGraphCommand(options = {}) {
   const repoOwner = options.repoRoot ? inspectRepoGraphOwner(options.repoRoot) : { exists: false, owner: null, ownedByFlashmob: false };
   const ownedByFlashmob = Boolean(globalOwner.ownedByFlashmob || repoOwner.ownedByFlashmob);
   if (ownedByFlashmob) {
-    const sub = options.subcommand === 'build' ? 'build' : 'refresh';
+    const sub = options.subcommand
+      ? (options.subcommand === 'build' ? 'build' : 'refresh')
+      : (options.repoRoot && !repoOwner.exists ? 'build' : 'refresh');
     return {
       mode: 'delegate',
       owner: FLASHMOB_OWNER,
@@ -1497,7 +1559,8 @@ function buildInstallPlan(options = {}) {
     categories: options.categories || [],
   });
   const noSudo = Boolean(options.noSudo);
-  const enclave = Boolean(options.enclave);
+  const upgrade = Boolean(options.upgrade);
+  const enclave = isEnclaveBlocked(env, Boolean(options.enclave));
   const isRoot = typeof options.isRoot === 'boolean'
     ? options.isRoot
     : (typeof process.getuid === 'function' ? process.getuid() === 0 : false);
@@ -1514,7 +1577,7 @@ function buildInstallPlan(options = {}) {
     ownerFile: globalGraphOwner.ownerFile,
     storePath: CREW_GRAPH_STORE_REL,
     delegateCommand: ownedByFlashmob
-      ? 'crew-flashmob graph refresh'
+      ? (options.repoRoot && !repoGraphOwner.exists ? 'crew-flashmob graph build' : 'crew-flashmob graph refresh')
       : 'crew-graph build --json --owner pacemaker --respect-owner',
   };
 
@@ -1539,12 +1602,32 @@ function buildInstallPlan(options = {}) {
       }
     }
 
+    const minVersion = spec.minVersion || null;
+    const installedVersion = (id === 'crew-graph' && installedPath && !options.skipVersionProbe)
+      ? getCrewGraphVersion(installedPath, { env, spawnFn: options.versionSpawnFn })
+      : null;
+    const outdated = Boolean(
+      installedVersion && minVersion && compareSemver(installedVersion, minVersion) < 0
+    );
+    const upgradeHint = (id === 'crew-graph' && outdated)
+      ? (ownedByFlashmob ? 'crew-flashmob graph upgrade' : 'node scripts/install-tools.js --tools crew-graph --upgrade')
+      : null;
+
     const explicitCrewGraph = id === 'crew-graph' && explicitTools.includes('crew-graph');
     if (id === 'crew-graph' && ownedByFlashmob && !explicitCrewGraph) {
-      const action = installedPath ? 'already-installed' : 'delegated-to-flashmob';
-      const note = installedPath
-        ? 'Graph tooling is owned by CrewFlashMob ($CREW_CONFIG_DIR/graph-owner.json); use `crew-flashmob graph refresh` to rebuild.'
-        : 'Graph tooling is owned by CrewFlashMob ($CREW_CONFIG_DIR/graph-owner.json). Run `crew-flashmob graph build` or pass `--tools crew-graph` explicitly.';
+      const action = installedPath
+        ? (upgrade ? 'delegated-to-flashmob' : 'already-installed')
+        : 'delegated-to-flashmob';
+      let note;
+      if (installedPath && outdated) {
+        note = `crew-graph v${installedVersion} is OUTDATED (< v${minVersion}); owned by CrewFlashMob — run \`crew-flashmob graph upgrade\`.`;
+      } else if (installedPath && upgrade) {
+        note = 'Graph tooling is owned by CrewFlashMob ($CREW_CONFIG_DIR/graph-owner.json); run `crew-flashmob graph upgrade` or pass `--tools crew-graph --upgrade` explicitly.';
+      } else if (installedPath) {
+        note = 'Graph tooling is owned by CrewFlashMob ($CREW_CONFIG_DIR/graph-owner.json); use `crew-flashmob graph build` (or `refresh`) to update.';
+      } else {
+        note = 'Graph tooling is owned by CrewFlashMob ($CREW_CONFIG_DIR/graph-owner.json). Run `crew-flashmob graph build` or pass `--tools crew-graph` explicitly.';
+      }
       return {
         id,
         category: spec.category,
@@ -1552,6 +1635,7 @@ function buildInstallPlan(options = {}) {
         optional: spec.optional,
         installed: Boolean(installedPath),
         installedPath: installedPath || null,
+        ...(minVersion ? { installedVersion, minVersion, outdated, ...(upgradeHint ? { upgradeHint } : {}) } : {}),
         managedBy: FLASHMOB_OWNER,
         action,
         manager: null,
@@ -1565,12 +1649,36 @@ function buildInstallPlan(options = {}) {
     }
 
     const plan = resolveInstallCommand(id, { platform, arch, managers, noSudo, isRoot });
-    const action = installedPath
-      ? 'already-installed'
-      : (enclave ? 'enclave-blocked' : (plan && plan.binary ? 'install' : 'manual-required'));
-    const note = (!installedPath && enclave)
-      ? `Enclave mode blocks outbound package-manager installation for ${id}; pre-provision offline binary manually.`
-      : (plan ? plan.note : null);
+    const wantsUpgrade = Boolean(installedPath && upgrade);
+    const effectiveArgs = plan
+      ? (wantsUpgrade && plan.manager === 'cargo' && !plan.args.includes('--force')
+        ? [...plan.args.slice(0, -1), '--force', plan.args[plan.args.length - 1]]
+        : [...plan.args])
+      : [];
+    const effectiveCommand = plan && plan.display
+      ? (wantsUpgrade && plan.manager === 'cargo' && !plan.args.includes('--force')
+        ? `${path.basename(plan.binary || plan.manager)} ${effectiveArgs.join(' ')}`
+        : plan.display)
+      : null;
+
+    let action;
+    if (installedPath && !wantsUpgrade) {
+      action = 'already-installed';
+    } else if (enclave) {
+      action = 'enclave-blocked';
+    } else if (plan && plan.binary) {
+      action = wantsUpgrade ? 'upgrade' : 'install';
+    } else {
+      action = 'manual-required';
+    }
+
+    let note = plan ? plan.note : null;
+    if (action === 'enclave-blocked') {
+      note = `Enclave mode blocks outbound package-manager ${wantsUpgrade ? 'upgrade' : 'installation'} for ${id}; pre-provision offline binary manually.`;
+    } else if (installedPath && outdated && !wantsUpgrade) {
+      note = `crew-graph v${installedVersion} is OUTDATED (< v${minVersion}); run \`${upgradeHint}\` (or \`crew-flashmob graph upgrade\`).`;
+    }
+
     return {
       id,
       category: spec.category,
@@ -1578,6 +1686,7 @@ function buildInstallPlan(options = {}) {
       optional: spec.optional,
       installed: Boolean(installedPath),
       installedPath: installedPath || null,
+      ...(minVersion ? { installedVersion, minVersion, outdated, ...(upgradeHint ? { upgradeHint } : {}) } : {}),
       ...(id === 'crew-graph'
         ? {
           managedBy: ownedByFlashmob ? FLASHMOB_OWNER : PACEMAKER_OWNER,
@@ -1594,8 +1703,8 @@ function buildInstallPlan(options = {}) {
       action,
       manager: enclave ? null : (plan ? plan.manager : null),
       binary: enclave ? null : (plan ? plan.binary : null),
-      args: enclave ? [] : (plan ? plan.args : []),
-      command: enclave ? null : (plan ? plan.display : null),
+      args: enclave ? [] : effectiveArgs,
+      command: enclave ? null : effectiveCommand,
       note,
       homepage: plan ? plan.homepage : null,
       suggestedManagers: (plan && plan.suggestedManagers) || [],
@@ -1606,12 +1715,14 @@ function buildInstallPlan(options = {}) {
     platform,
     arch,
     enclave,
+    upgrade,
     managers: Object.keys(managers).sort(),
     chromiumFlags,
     graphOwner,
     totalSelected: items.length,
-    alreadyInstalled: items.filter((i) => i.installed).length,
-    toInstall: items.filter((i) => i.action === 'install').length,
+    alreadyInstalled: items.filter((i) => i.installed && i.action === 'already-installed').length,
+    outdatedCount: items.filter((i) => Boolean(i.outdated)).length,
+    toInstall: items.filter((i) => i.action === 'install' || i.action === 'upgrade').length,
     delegatedToFlashmob: items.filter((i) => i.action === 'delegated-to-flashmob').length,
     enclaveBlocked: items.filter((i) => i.action === 'enclave-blocked').length,
     manualRequired: items.filter((i) => i.action === 'manual-required').length,
@@ -1665,7 +1776,7 @@ function executeInstallPlan(plan, options = {}) {
       continue;
     }
     if (dryRun) {
-      const rec = { ...item, status: 'would-install', ok: true };
+      const rec = { ...item, status: item.action === 'upgrade' ? 'would-upgrade' : 'would-install', ok: true };
       results.push(rec);
       if (onProgress) onProgress(rec);
       continue;
@@ -1741,8 +1852,10 @@ function executeInstallPlan(plan, options = {}) {
     summary: {
       total: plan.totalSelected,
       alreadyInstalled: plan.alreadyInstalled,
+      outdated: typeof plan.outdatedCount === 'number' ? plan.outdatedCount : results.filter((r) => Boolean(r.outdated)).length,
       installed: installedCount,
       wouldInstall: results.filter((r) => r.status === 'would-install').length,
+      wouldUpgrade: results.filter((r) => r.status === 'would-upgrade').length,
       delegatedToFlashmob: delegatedCount,
       enclaveBlocked: enclaveBlockedCount,
       failed: failedCount,
@@ -1781,6 +1894,10 @@ function formatJsonReport(report, options = {}) {
       status: r.status,
       ok: r.ok,
       ...(r.managedBy ? { managedBy: r.managedBy } : {}),
+      ...(r.installedVersion ? { installedVersion: r.installedVersion } : {}),
+      ...(r.minVersion ? { minVersion: r.minVersion } : {}),
+      ...(typeof r.outdated === 'boolean' ? { outdated: r.outdated } : {}),
+      ...(r.upgradeHint ? { upgradeHint: r.upgradeHint } : {}),
       ...(r.installedPath ? { installedPath: path.basename(r.installedPath) } : {}),
       ...(r.manager ? { manager: r.manager } : {}),
       ...(r.command && !r.installed ? { command: r.command } : {}),
@@ -1860,6 +1977,7 @@ function parseCliArgs(argv = []) {
     dryRun: false,
     checkOnly: false,
     listOnly: false,
+    upgrade: false,
     enclave: false,
     json: false,
     noSudo: false,
@@ -1882,6 +2000,8 @@ function parseCliArgs(argv = []) {
       opts.listOnly = true;
       opts.checkOnly = true;
       opts.dryRun = true;
+    } else if (a === '--upgrade') {
+      opts.upgrade = true;
     } else if (a === '--enclave') {
       opts.enclave = true;
     } else if (a === '--json') {
@@ -1939,7 +2059,8 @@ function printUsage() {
     '  --check                         Inspect installed status & Chromium keychain flags (no installs)',
     '  --list                          List PaceMaker optional tools, categories & install status',
     '  --dry-run                       Preview exact install plan without executing subprocesses',
-    '  --enclave                       Air-gapped enclave mode: zero outbound installs (fail-closed if missing)',
+    '  --upgrade                       Re-install / upgrade already-installed tools (e.g., crew-graph via release or cargo --force)',
+    '  --enclave                       Air-gapped enclave mode: zero outbound installs/upgrades (fail-closed if missing)',
     '  --category <csv>                Filter by category: graph,analytics,runtime,dora,exports,video,all',
     '  --tools <csv>                   Filter by tool IDs: crew-graph,duckdb,python3,uv,gh,chromium (playwright),ffmpeg',
     '  --platform <darwin|linux|win32> Override OS target for --dry-run / --check inspection',
@@ -1980,6 +2101,7 @@ function main(argv = process.argv.slice(2)) {
       categories: opts.categories,
       tools: opts.tools,
       noSudo: opts.noSudo,
+      upgrade: opts.upgrade,
       enclave: opts.enclave,
     });
   } catch (err) {
@@ -2004,13 +2126,16 @@ function main(argv = process.argv.slice(2)) {
     onProgress: (rec) => {
       if (opts.json) return;
       if (rec.status === 'skipped-installed') {
+        const verSuffix = rec.installedVersion
+          ? ` (v${rec.installedVersion}${rec.outdated ? `, OUTDATED < v${rec.minVersion}; run \`${rec.upgradeHint || 'crew-flashmob graph upgrade'}\`` : ''})`
+          : '';
         const extra = rec.id === 'chromium'
           ? ` [flags=${rec.headlessFlagsVerified ? 'ok' : 'check'}]`
           : (rec.managedBy === FLASHMOB_OWNER ? ' [owner=crew-flashmob]' : '');
-        console.log(`  [ok]     ${rec.id.padEnd(10)} (${rec.category.padEnd(9)}) installed at ${fmtText(rec.installedPath)}${extra}`);
+        console.log(`  [ok]     ${rec.id.padEnd(10)} (${rec.category.padEnd(9)}) installed at ${fmtText(rec.installedPath)}${verSuffix}${extra}`);
       } else if (rec.status === 'delegated-to-flashmob') {
         console.log(`  [owner]  ${rec.id.padEnd(10)} (${rec.category.padEnd(9)}) ${fmtText(rec.note || '')}`);
-      } else if (rec.status === 'would-install') {
+      } else if (rec.status === 'would-install' || rec.status === 'would-upgrade') {
         console.log(`  [plan]   ${rec.id.padEnd(10)} (${rec.category.padEnd(9)}) -> ${fmtText(rec.command)}`);
       } else if (rec.status === 'enclave-blocked') {
         console.log(`  [enclave] ${rec.id.padEnd(9)} (${rec.category.padEnd(9)}) ${fmtText(rec.note || '')}`);
@@ -2063,6 +2188,7 @@ module.exports = {
   CREW_GRAPH_GIT_URL,
   CREW_GRAPH_RELEASE_BASE_URL,
   CREW_GRAPH_RELEASE_TARGETS,
+  MIN_CREW_GRAPH_VERSION,
   FLASHMOB_OWNER,
   PACEMAKER_OWNER,
   CREW_GRAPH_STORE_REL,
@@ -2079,6 +2205,10 @@ module.exports = {
   scrubSecrets,
   getHomeDir,
   resolveCrewConfigDir,
+  isEnclaveBlocked,
+  parseSemver,
+  compareSemver,
+  getCrewGraphVersion,
   readGraphOwner,
   inspectRepoGraphOwner,
   buildCrewGraphArgs,
