@@ -32,6 +32,7 @@ python3 engine/analyze_velocity.py \
   [--exclude "sandbox,archive"] \
   [--privacy auto|strict|internal|local] \
   [--cutoff 2026-12-31T23:59:59Z] \
+  [--format json|toon] \
   [--verify]
 ```
 *(Canonical quarterly format is `--window quarterly --quarter 2026-Q1`; shorthand `--quarter Q1 --year 2026` is also accepted.)*

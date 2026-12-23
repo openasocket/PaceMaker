@@ -22,6 +22,7 @@ python3 engine/compute_metrics.py \
   [--social-copy-out <output-dir>/linkedin_post_draft.md] \
   [--csv-out <output-dir>/exports/kpi_summary.csv] \
   [--journal-out <output-dir>/personal_retrospective.md] \
+  [--format json|toon] \
   [--audience executive|technical]
 ```
 

@@ -50,6 +50,7 @@ if str(_ENGINE_DIR) not in sys.path:
 
 import bus_factor as bus_factor_mod  # noqa: E402
 import duckdb_store as duckdb_mod  # noqa: E402
+import toon_format as toon_mod  # noqa: E402
 import vibes_correlate as vibes_mod  # noqa: E402
 
 SCHEMA_VERSION = "3.0.0"
@@ -3270,6 +3271,8 @@ def analyze_workspace(
         "window_config": win_cfg,
         "comparison_summary": comparison_summary,
         "layers": telemetry["layers"],
+        "repos": repos_public,
+        "monthly_series": monthly_series,
         "vibes_provenance": vibes_provenance,
         "bus_factor_and_hotspots": bus_factor_payload,
         "analytics_backend": analytics_backend,
@@ -3298,8 +3301,10 @@ def build_compact_summary(
     result: dict[str, Any],
     *,
     max_bytes: int = MAX_SUMMARY_JSON_BYTES,
+    include_tables: bool = False,
+    cap_json: bool = True,
 ) -> dict[str, Any]:
-    """Build a compact structured stdout JSON summary strictly <= 8192 UTF-8 bytes (incl. newline)."""
+    """Build a compact structured stdout summary (JSON-capped <= 8192 B unless cap_json=False for post-TOON capping)."""
     cap = max(512, min(MAX_SUMMARY_JSON_BYTES, int(max_bytes)))
     meta = result.get("meta") or {}
     priv_mode = str(meta.get("privacy_mode") or "auto")
@@ -3357,6 +3362,47 @@ def build_compact_summary(
             "db_path": _safe_summary_path(ab.get("db_path"), strip_home=strip_home, basename_only=basename_only),
         },
     }
+
+    if include_tables:
+        summary["repos"] = [
+            {
+                "display_name": r.get("display_name"),
+                "visibility": r.get("visibility"),
+                "commits": int(r.get("commits", 0)),
+                "prog_ins": int(r.get("prog_ins", 0)),
+                "prog_del": int(r.get("prog_del", 0)),
+                "ai_commits": int(r.get("ai_co_authored", 0)),
+                "test_commits": int(r.get("test_commits", 0)),
+                "first_date": r.get("first_date"),
+                "last_date": r.get("last_date"),
+            }
+            for r in (result.get("repos") or [])
+        ]
+        summary["by_language"] = [
+            {
+                "language": row.get("language"),
+                "files": int(row.get("files", 0)),
+                "code_lines": int(row.get("code_lines", 0)),
+                "is_programming": bool(row.get("is_programming", False)),
+            }
+            for row in (live.get("by_language") or [])
+        ]
+        summary["monthly_series"] = [
+            {
+                "month": m.get("month"),
+                "commits": int(m.get("solo_commits", 0)),
+                "active_days": int(m.get("active_days", 0)),
+                "commits_per_day": m.get("commits_per_active_day", 0.0),
+                "prog_ins": int(m.get("programming_code_insertions", 0)),
+                "ai_pct": m.get("ai_co_authored_pct", 0.0),
+                "repos": int(m.get("active_repos_count", 0)),
+                "subsystems": int(m.get("active_subsystems_count", 0)),
+            }
+            for m in (result.get("monthly_series") or [])
+        ]
+
+    if not cap_json:
+        return summary
 
     def _byte_len(obj: dict[str, Any]) -> int:
         return len(json.dumps(obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8")) + 1
@@ -4011,9 +4057,23 @@ def main() -> int:
     parser.add_argument("--backend", choices=ANALYTICS_BACKENDS, default="auto", help="Optional analytics backend: auto|duckdb|json (default: auto; writes zero extra files unless --duckdb-out is set)")
     parser.add_argument("--duckdb-out", type=pathlib.Path, default=None, help="Optional output path to materialize a DuckDB analytics database (e.g., .local/pacemaker.duckdb)")
     parser.add_argument("--summary-json", action="store_true", help="Emit compact <= 8192 UTF-8 byte JSON summary to stdout")
+    parser.add_argument("--format", type=str, default=None, help="Stdout receipt format: json (default) or toon (encode-only tabular TOON <= 8192 B)")
+    parser.add_argument("--toon", action="store_true", help="Shorthand for --format toon (encode-only tabular TOON stdout)")
+    parser.add_argument("--json", action="store_true", dest="json_flag", help="Explicitly emit JSON stdout receipt (default; conflicts with --format toon / --toon)")
     parser.add_argument("--verify", action="store_true", help="Re-read and verify canonical SHA-256 digests after write")
     parser.add_argument("--self-test", action="store_true", help="Run built-in deterministic self-test")
     args = parser.parse_args()
+
+    try:
+        out_fmt = toon_mod.resolve_cli_output_format(
+            args.format,
+            toon_flag=bool(args.toon),
+            json_flag=bool(args.json_flag),
+            summary_json_flag=bool(args.summary_json),
+        )
+    except toon_mod.ToonFormatError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
 
     if args.self_test:
         run_self_test()
@@ -4046,6 +4106,20 @@ def main() -> int:
         backend=args.backend,
         duckdb_out=args.duckdb_out,
     )
+    if out_fmt == "toon":
+        # Cap AFTER TOON encoding (never pre-truncate in JSON before encoding to TOON)
+        tabular_summary = build_compact_summary(
+            result,
+            max_bytes=MAX_SUMMARY_JSON_BYTES,
+            include_tables=True,
+            cap_json=False,
+        )
+        out_toon = toon_mod.cap_toon_payload(tabular_summary, MAX_SUMMARY_JSON_BYTES - 1)
+        if len((out_toon + "\n").encode("utf-8")) > MAX_SUMMARY_JSON_BYTES:
+            raise RuntimeError("Compact --format toon exceeded 8192-byte budget")
+        print(out_toon)
+        return 0
+
     if args.summary_json:
         compact = build_compact_summary(result, max_bytes=MAX_SUMMARY_JSON_BYTES)
         out_json = json.dumps(compact, separators=(",", ":"), ensure_ascii=False)

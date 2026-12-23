@@ -54,6 +54,12 @@ import threading
 import time
 from typing import Any
 
+_ENGINE_DIR = pathlib.Path(__file__).resolve().parent
+if str(_ENGINE_DIR) not in sys.path:
+    sys.path.insert(0, str(_ENGINE_DIR))
+
+import toon_format as toon_mod  # noqa: E402
+
 SCHEMA_VERSION = "1.0.0"
 ENGINE_NAME = "pacemaker.bus_factor"
 
@@ -2487,8 +2493,9 @@ def build_bounded_summary(
     *,
     out_path: str | None = None,
     max_bytes: int = DEFAULT_MAX_SUMMARY_BYTES,
+    cap_json: bool = True,
 ) -> dict[str, Any]:
-    """Build a compact LLM-facing JSON summary strictly <= max_bytes (capped at 8192 UTF-8 bytes incl. newline)."""
+    """Build a compact LLM-facing summary (JSON-capped <= max_bytes unless cap_json=False for post-TOON capping)."""
     cap = min(MAX_SUMMARY_BYTES_HARD_CAP, max(MIN_SUMMARY_BYTES, int(max_bytes)))
     port = full_payload.get("portfolio") or {}
     bf = full_payload.get("bus_factor") or {}
@@ -2583,6 +2590,9 @@ def build_bounded_summary(
         if pm in ("auto", "strict") or (pm == "internal" and len(home_str) > 3 and home_str in safe_out):
             safe_out = pathlib.Path(out_path).name
         summary["out_path"] = safe_out
+
+    if not cap_json:
+        return summary
 
     def _byte_len(obj: dict[str, Any]) -> int:
         return len(json.dumps(obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8")) + 1
@@ -2996,7 +3006,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--max-summary-bytes",
         type=int,
         default=DEFAULT_MAX_SUMMARY_BYTES,
-        help="Max UTF-8 bytes for stdout JSON summary (capped at 8192)",
+        help="Max UTF-8 bytes for stdout summary (capped at 8192)",
+    )
+    p.add_argument(
+        "--format",
+        type=str,
+        default=None,
+        help="Stdout summary format: json (default) or toon (encode-only tabular TOON <= 8192 B)",
+    )
+    p.add_argument(
+        "--toon",
+        action="store_true",
+        help="Shorthand for --format toon (encode-only tabular TOON stdout)",
+    )
+    p.add_argument(
+        "--json",
+        action="store_true",
+        dest="json_flag",
+        help="Explicitly emit JSON stdout summary (default; conflicts with --format toon / --toon)",
     )
     p.add_argument("--self-test", action="store_true", help="Run hermetic self-test suite")
     return p
@@ -3006,8 +3033,24 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
 
+    try:
+        out_fmt = toon_mod.resolve_cli_output_format(
+            args.format,
+            toon_flag=bool(args.toon),
+            json_flag=bool(args.json_flag),
+        )
+    except toon_mod.ToonFormatError as exc:
+        err_obj = {"status": "error", "error_type": type(exc).__name__, "message": str(exc)}
+        print(json.dumps(err_obj, separators=(",", ":"), ensure_ascii=False), file=sys.stderr)
+        return 2
+
     if args.self_test:
         result = run_self_test()
+        if out_fmt == "toon":
+            out_str = toon_mod.cap_toon_payload(result, DEFAULT_MAX_SUMMARY_BYTES - 1)
+            assert len((out_str + "\n").encode("utf-8")) <= DEFAULT_MAX_SUMMARY_BYTES
+            print(out_str)
+            return 0
         out_str = json.dumps(result, separators=(",", ":"), ensure_ascii=False)
         assert len((out_str + "\n").encode("utf-8")) <= DEFAULT_MAX_SUMMARY_BYTES
         print(out_str)
@@ -3061,13 +3104,27 @@ def main(argv: list[str] | None = None) -> int:
                 if canonical_sha256(reloaded) != saved_sha:
                     raise BusFactorError("bus_factor_sha256 verification failed after write")
 
+        eff_cap = min(MAX_SUMMARY_BYTES_HARD_CAP, max(MIN_SUMMARY_BYTES, args.max_summary_bytes))
+        if out_fmt == "toon":
+            # Cap AFTER TOON encoding (never pre-truncate in JSON before encoding to TOON)
+            summary = build_bounded_summary(
+                payload,
+                out_path=out_path_str,
+                max_bytes=eff_cap,
+                cap_json=False,
+            )
+            out_toon = toon_mod.cap_toon_payload(summary, eff_cap - 1)
+            if len((out_toon + "\n").encode("utf-8")) > eff_cap:
+                raise BusFactorError("Stdout TOON summary exceeded byte budget")
+            print(out_toon)
+            return 0
+
         summary = build_bounded_summary(
             payload,
             out_path=out_path_str,
             max_bytes=args.max_summary_bytes,
         )
         out_json = json.dumps(summary, separators=(",", ":"), ensure_ascii=False)
-        eff_cap = min(MAX_SUMMARY_BYTES_HARD_CAP, max(MIN_SUMMARY_BYTES, args.max_summary_bytes))
         if len((out_json + "\n").encode("utf-8")) > eff_cap:
             raise BusFactorError("Stdout summary exceeded byte budget")
         print(out_json)

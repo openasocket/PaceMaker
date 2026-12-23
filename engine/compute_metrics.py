@@ -49,6 +49,7 @@ if str(_ENGINE_DIR) not in sys.path:
     sys.path.insert(0, str(_ENGINE_DIR))
 
 import bus_factor as bus_factor_mod  # noqa: E402
+import toon_format as toon_mod  # noqa: E402
 
 SCHEMA_VERSION = "3.0.0"
 OUTPUT_STYLES = ("social", "corporate", "personal")
@@ -7299,8 +7300,10 @@ def build_compact_summary(
     csv_out: pathlib.Path | str | None = None,
     journal_out: pathlib.Path | str | None = None,
     max_bytes: int = MAX_SUMMARY_JSON_BYTES,
+    include_tables: bool = False,
+    cap_json: bool = True,
 ) -> dict[str, Any]:
-    """Build a compact structured JSON summary guaranteed strictly <= max_bytes UTF-8 bytes."""
+    """Build a compact structured summary (JSON-capped <= max_bytes unless cap_json=False for post-TOON capping)."""
     cap = max(512, min(MAX_SUMMARY_JSON_BYTES, int(max_bytes)))
     meta = story.get("meta") or {}
     l3 = (story.get("layers") or {}).get("solo_and_agent_deduped") or {}
@@ -7407,6 +7410,60 @@ def build_compact_summary(
             "knowledge_silo_pct": bf_i.get("knowledge_silo_pct"),
             "burning_files_count": int(hs_i.get("burning_files_count", 0)),
         }
+
+    if include_tables:
+        scorecard = corp.get("scorecard_rows") or []
+        if scorecard:
+            summary["scorecard"] = [
+                {
+                    "id": r.get("id"),
+                    "kpi": r.get("kpi"),
+                    "current": r.get("current"),
+                    "prior": r.get("prior"),
+                    "delta": r.get("delta"),
+                    "status": r.get("status"),
+                    "unit": r.get("unit", ""),
+                }
+                for r in scorecard
+            ]
+        radar_sigs = radar.get("signals") or {}
+        if isinstance(radar_sigs, dict) and radar_sigs:
+            summary["quality_signals"] = [
+                {
+                    "signal": k,
+                    "status": (v or {}).get("status"),
+                    "summary": (v or {}).get("summary", ""),
+                }
+                for k, v in radar_sigs.items()
+                if isinstance(v, dict)
+            ]
+        risk_reg = corp.get("risk_and_debt_register") or []
+        if risk_reg:
+            summary["risk_register"] = [
+                {
+                    "severity": r.get("severity"),
+                    "category": r.get("category"),
+                    "target": r.get("target"),
+                    "finding": r.get("finding"),
+                }
+                for r in risk_reg
+            ]
+        top_repos = story.get("top_repos") or []
+        if top_repos:
+            summary["top_repos"] = [
+                {
+                    "display_name": r.get("display_name"),
+                    "visibility": r.get("visibility"),
+                    "commits": int(r.get("commits", 0)),
+                    "prog_ins": int(r.get("prog_ins", 0)),
+                    "ai_commits": int(r.get("ai_co_authored", 0)),
+                    "test_commits": int(r.get("test_commits", 0)),
+                }
+                for r in top_repos
+            ]
+
+    if not cap_json:
+        return summary
 
     def _byte_len(obj: dict[str, Any]) -> int:
         # Reserve 1 byte for trailing newline when printed to stdout
@@ -9288,6 +9345,9 @@ def main() -> int:
     parser.add_argument("--bus-factor", type=pathlib.Path, default=None, help="Optional path to bus_factor.py JSON artifact (bounded read, symlink-refused; overrides embedded telemetry bus_factor_and_hotspots)")
     parser.add_argument("--vibes-rework-threshold", type=float, default=DEFAULT_VIBES_REWORK_THRESHOLD_PP, help="Advisory threshold in percentage points when VIBES-attested 14d rework exceeds human baseline (default: 10.0)")
     parser.add_argument("--summary-json", action="store_true", help="Emit compact <= 8192 byte structured JSON summary to stdout while writing full metrics_story.json to --out")
+    parser.add_argument("--format", type=str, default=None, help="Stdout receipt format: json (default) or toon (encode-only tabular TOON <= 8192 B)")
+    parser.add_argument("--toon", action="store_true", help="Shorthand for --format toon (encode-only tabular TOON stdout)")
+    parser.add_argument("--json", action="store_true", dest="json_flag", help="Explicitly emit JSON stdout receipt (default; conflicts with --format toon / --toon)")
     parser.add_argument("--style", choices=OUTPUT_STYLES, default="social", help="Output style payload: social | corporate | personal (default: social)")
     parser.add_argument("--audience", choices=("executive", "technical"), default=None, help="Primary framing audience (default: technical for corporate, executive for social/personal)")
     parser.add_argument("--methodology", type=pathlib.Path, default=None, help="Optional output path for methodology.md")
@@ -9298,6 +9358,17 @@ def main() -> int:
     parser.add_argument("--store-out", type=pathlib.Path, default=None, help="Optional path to update PaceMaker Single-Owner Store (.pacemaker.json)")
     parser.add_argument("--self-test", action="store_true", help="Run built-in deterministic self-test")
     args = parser.parse_args()
+
+    try:
+        out_fmt = toon_mod.resolve_cli_output_format(
+            args.format,
+            toon_flag=bool(args.toon),
+            json_flag=bool(args.json_flag),
+            summary_json_flag=bool(args.summary_json),
+        )
+    except toon_mod.ToonFormatError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
 
     if args.self_test:
         run_self_test()
@@ -9356,6 +9427,24 @@ def main() -> int:
 
     if args.store_out:
         write_pacemaker_store(args.store_out, story)
+
+    if out_fmt == "toon":
+        # Cap AFTER TOON encoding (never pre-truncate in JSON before encoding to TOON)
+        tabular_summary = build_compact_summary(
+            story,
+            out_path=args.out,
+            social_copy_out=args.social_copy_out,
+            csv_out=args.csv_out,
+            journal_out=args.journal_out,
+            max_bytes=MAX_SUMMARY_JSON_BYTES,
+            include_tables=True,
+            cap_json=False,
+        )
+        out_toon = toon_mod.cap_toon_payload(tabular_summary, MAX_SUMMARY_JSON_BYTES - 1)
+        if len((out_toon + "\n").encode("utf-8")) > MAX_SUMMARY_JSON_BYTES:
+            raise RuntimeError("Compact --format toon exceeded 8192-byte budget")
+        print(out_toon)
+        return 0
 
     if args.summary_json:
         compact = build_compact_summary(
