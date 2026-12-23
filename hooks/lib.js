@@ -265,6 +265,47 @@ function formatStoreDigest(cwd = process.cwd()) {
   return `[PACEMAKER-STORE] ${parts.join(' · ')}`;
 }
 
+function isNonSymlinkDir(dirPath) {
+  try {
+    const st = fs.lstatSync(dirPath);
+    return !st.isSymbolicLink() && st.isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function existsNonSymlink(targetPath) {
+  try {
+    const st = fs.lstatSync(targetPath);
+    return !st.isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+function buildClaudePersonaCandidates(personaId, home, effectiveEnv) {
+  const defaultClaudeDir = path.resolve(path.join(home, '.claude'));
+  const claudeDir = (effectiveEnv.CLAUDE_CONFIG_DIR && String(effectiveEnv.CLAUDE_CONFIG_DIR).trim())
+    ? path.resolve(String(effectiveEnv.CLAUDE_CONFIG_DIR).trim())
+    : defaultClaudeDir;
+  const claudeDirs = claudeDir !== defaultClaudeDir ? [claudeDir, defaultClaudeDir] : [claudeDir];
+  const candidates = [];
+  for (const cDir of claudeDirs) {
+    if (!isNonSymlinkDir(cDir)) continue;
+    const pluginsDir = path.join(cDir, 'plugins');
+    if (!isNonSymlinkDir(pluginsDir)) continue;
+    const mpDir = path.join(pluginsDir, 'marketplaces');
+    if (isNonSymlinkDir(mpDir)) {
+      candidates.push({ source: 'claude-code', target: path.join(mpDir, personaId) });
+    }
+    const cacheDir = path.join(pluginsDir, 'cache');
+    if (isNonSymlinkDir(cacheDir)) {
+      candidates.push({ source: 'claude-code-cache', target: path.join(cacheDir, personaId) });
+    }
+  }
+  return candidates;
+}
+
 function detectInstalledPersona(personaId, handoffTag, env = process.env, homeOverride = null) {
   const effectiveEnv = env && typeof env === 'object' ? env : process.env;
   const home = homeOverride || effectiveEnv.HOME || effectiveEnv.USERPROFILE || os.homedir();
@@ -277,17 +318,13 @@ function detectInstalledPersona(personaId, handoffTag, env = process.env, homeOv
   const cursorCliDir = (effectiveEnv.CURSOR_CLI_CONFIG_DIR && String(effectiveEnv.CURSOR_CLI_CONFIG_DIR).trim())
     ? path.resolve(String(effectiveEnv.CURSOR_CLI_CONFIG_DIR).trim())
     : cursorDir;
-  const claudeDir = (effectiveEnv.CLAUDE_CONFIG_DIR && String(effectiveEnv.CLAUDE_CONFIG_DIR).trim())
-    ? path.resolve(String(effectiveEnv.CLAUDE_CONFIG_DIR).trim())
-    : path.join(home, '.claude');
   const codexDir = (effectiveEnv.CODEX_HOME && String(effectiveEnv.CODEX_HOME).trim())
     ? path.resolve(String(effectiveEnv.CODEX_HOME).trim())
     : path.join(home, '.codex');
 
   const candidates = [
     { source: 'crew-registry', target: path.join(crewConfigDir, 'registry', 'personas', `${personaId}.json`) },
-    { source: 'claude-code', target: path.join(claudeDir, 'plugins', 'marketplaces', personaId) },
-    { source: 'claude-code-cache', target: path.join(claudeDir, 'plugins', 'cache', personaId) },
+    ...buildClaudePersonaCandidates(personaId, home, effectiveEnv),
     { source: 'openai-codex', target: path.join(codexDir, 'plugins', 'cache', personaId) },
     { source: 'cursor', target: path.join(cursorDir, 'plugins', personaId) },
     { source: 'cursor-skills', target: path.join(cursorDir, 'skills', personaId) },
@@ -303,11 +340,7 @@ function detectInstalledPersona(personaId, handoffTag, env = process.env, homeOv
 
   const found = [];
   for (const c of candidates) {
-    try {
-      if (fs.existsSync(c.target)) found.push(c);
-    } catch {
-      // ignore unreadable path
-    }
+    if (existsNonSymlink(c.target)) found.push(c);
   }
 
   return {

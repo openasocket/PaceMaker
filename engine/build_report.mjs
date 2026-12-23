@@ -132,6 +132,24 @@ const DEFAULT_WRAPPED_SVG = `<svg class="bg-photo" viewBox="0 0 1440 900" preser
   <circle cx="280" cy="740" r="260" fill="rgba(94,178,171,0.09)"/>
 </svg>`;
 
+function isNonSymlinkDir(dirPath) {
+  try {
+    const st = fs.lstatSync(dirPath);
+    return !st.isSymbolicLink() && st.isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function existsNonSymlink(targetPath) {
+  try {
+    const st = fs.lstatSync(targetPath);
+    return !st.isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
 export function detectHipster(env = process.env, homeOverride = null) {
   const effectiveEnv = env && typeof env === 'object' ? env : process.env;
   const home = homeOverride || effectiveEnv.HOME || effectiveEnv.USERPROFILE || os.homedir();
@@ -144,17 +162,32 @@ export function detectHipster(env = process.env, homeOverride = null) {
   const cursorCliDir = (effectiveEnv.CURSOR_CLI_CONFIG_DIR && String(effectiveEnv.CURSOR_CLI_CONFIG_DIR).trim())
     ? path.resolve(String(effectiveEnv.CURSOR_CLI_CONFIG_DIR).trim())
     : cursorDir;
+  const defaultClaudeDir = path.resolve(path.join(home, '.claude'));
   const claudeDir = (effectiveEnv.CLAUDE_CONFIG_DIR && String(effectiveEnv.CLAUDE_CONFIG_DIR).trim())
     ? path.resolve(String(effectiveEnv.CLAUDE_CONFIG_DIR).trim())
-    : path.join(home, '.claude');
+    : defaultClaudeDir;
+  const claudeDirs = claudeDir !== defaultClaudeDir ? [claudeDir, defaultClaudeDir] : [claudeDir];
+  const claudeCandidates = [];
+  for (const cDir of claudeDirs) {
+    if (!isNonSymlinkDir(cDir)) continue;
+    const pluginsDir = path.join(cDir, 'plugins');
+    if (!isNonSymlinkDir(pluginsDir)) continue;
+    const mpDir = path.join(pluginsDir, 'marketplaces');
+    if (isNonSymlinkDir(mpDir)) {
+      claudeCandidates.push({ source: 'claude-code', target: path.join(mpDir, 'hipster') });
+    }
+    const cacheDir = path.join(pluginsDir, 'cache');
+    if (isNonSymlinkDir(cacheDir)) {
+      claudeCandidates.push({ source: 'claude-code-cache', target: path.join(cacheDir, 'hipster') });
+    }
+  }
   const codexDir = (effectiveEnv.CODEX_HOME && String(effectiveEnv.CODEX_HOME).trim())
     ? path.resolve(String(effectiveEnv.CODEX_HOME).trim())
     : path.join(home, '.codex');
 
   const candidates = [
     { source: 'crew-registry', target: path.join(crewConfigDir, 'registry', 'personas', 'hipster.json') },
-    { source: 'claude-code', target: path.join(claudeDir, 'plugins', 'marketplaces', 'hipster') },
-    { source: 'claude-code-cache', target: path.join(claudeDir, 'plugins', 'cache', 'hipster') },
+    ...claudeCandidates,
     { source: 'openai-codex', target: path.join(codexDir, 'plugins', 'cache', 'hipster') },
     { source: 'cursor', target: path.join(cursorDir, 'plugins', 'hipster') },
     { source: 'cursor-skills', target: path.join(cursorDir, 'skills', 'hipster') },
@@ -168,13 +201,7 @@ export function detectHipster(env = process.env, homeOverride = null) {
     { source: 'omp', target: path.join(home, '.omp', 'agent', 'extensions', 'hipster') },
   ];
 
-  const found = candidates.filter((c) => {
-    try {
-      return fs.existsSync(c.target);
-    } catch {
-      return false;
-    }
-  });
+  const found = candidates.filter((c) => existsNonSymlink(c.target));
 
   return {
     installed: found.length > 0,

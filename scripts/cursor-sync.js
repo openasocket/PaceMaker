@@ -136,7 +136,7 @@ function mergeCursorHooksJson(existing, pluginId, pluginDir) {
   return base;
 }
 
-function syncCursorRootTree({ rootDir, cursorRoot, pluginId, syncItems = [], stopDir = null }) {
+function syncCursorRootTree({ rootDir, cursorRoot, pluginId, syncItems = [], stopDir = null, noHooks = false }) {
   assertNoAncestorSymlinks(cursorRoot, 'cursor root', stopDir);
   const rootSt = assertNotSymlinkIfExists(cursorRoot, 'cursor root');
   if (rootSt && !rootSt.isDirectory()) {
@@ -219,25 +219,27 @@ function syncCursorRootTree({ rootDir, cursorRoot, pluginId, syncItems = [], sto
   }
 
   // Idempotently merge hooks into <cursorRoot>/hooks.json (atomic wx + randomBytes + cleanup)
-  const hooksFile = path.join(cursorRoot, 'hooks.json');
-  assertNoAncestorSymlinks(hooksFile, 'cursor hooks.json', stopDir);
-  const hooksSt = assertNotSymlinkIfExists(hooksFile, 'cursor hooks.json');
-  let existingHooks = {};
-  if (hooksSt) {
-    const rawHooks = readRegularFileBounded(hooksFile, MAX_CONFIG_BYTES, 'cursor hooks.json', stopDir);
-    const parsed = JSON.parse(rawHooks);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      throw new Error('Invalid cursor hooks.json: root must be a JSON object');
+  if (!noHooks) {
+    const hooksFile = path.join(cursorRoot, 'hooks.json');
+    assertNoAncestorSymlinks(hooksFile, 'cursor hooks.json', stopDir);
+    const hooksSt = assertNotSymlinkIfExists(hooksFile, 'cursor hooks.json');
+    let existingHooks = {};
+    if (hooksSt) {
+      const rawHooks = readRegularFileBounded(hooksFile, MAX_CONFIG_BYTES, 'cursor hooks.json', stopDir);
+      const parsed = JSON.parse(rawHooks);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error('Invalid cursor hooks.json: root must be a JSON object');
+      }
+      existingHooks = parsed;
     }
-    existingHooks = parsed;
+    const mergedHooks = mergeCursorHooksJson(existingHooks, pluginId, pluginDest);
+    writeFileAtomic(hooksFile, JSON.stringify(mergedHooks, null, 2) + '\n', 0o600, 'cursor hooks.json', stopDir);
   }
-  const mergedHooks = mergeCursorHooksJson(existingHooks, pluginId, pluginDest);
-  writeFileAtomic(hooksFile, JSON.stringify(mergedHooks, null, 2) + '\n', 0o600, 'cursor hooks.json', stopDir);
 
   return { pluginDest, copiedCount: items.length };
 }
 
-function syncCursorHarness({ rootDir, pluginId, version, env = process.env, home, dryRun = false, syncItems = [] }) {
+function syncCursorHarness({ rootDir, pluginId, version, env = process.env, home, dryRun = false, noHooks = false, syncItems = [] }) {
   const resolvedHome = home || (env && (env.HOME || env.USERPROFILE)) || os.homedir();
   const cursorRoot = resolveCursorRoot(resolvedHome, env);
   const binPath = findCursorBinary(env);
@@ -271,7 +273,7 @@ function syncCursorHarness({ rootDir, pluginId, version, env = process.env, home
   }
 
   const stopDir = resolveStopDir(cursorRoot, resolvedHome);
-  const { pluginDest, copiedCount } = syncCursorRootTree({ rootDir, cursorRoot, pluginId, syncItems, stopDir });
+  const { pluginDest, copiedCount } = syncCursorRootTree({ rootDir, cursorRoot, pluginId, syncItems, stopDir, noHooks });
   return {
     harness: 'Cursor IDE',
     id: 'cursor',
@@ -281,11 +283,13 @@ function syncCursorHarness({ rootDir, pluginId, version, env = process.env, home
     pruned: [],
     targets: [pluginDest],
     copiedCount,
-    action: `synced plugin, rules, skills, agents & hooks -> v${version}`,
+    action: noHooks
+      ? `synced plugin, rules, skills & agents (hooks skipped) -> v${version}`
+      : `synced plugin, rules, skills, agents & hooks -> v${version}`,
   };
 }
 
-function syncCursorCliHarness({ rootDir, pluginId, version, env = process.env, home, dryRun = false, syncItems = [] }) {
+function syncCursorCliHarness({ rootDir, pluginId, version, env = process.env, home, dryRun = false, noHooks = false, syncItems = [] }) {
   const resolvedHome = home || (env && (env.HOME || env.USERPROFILE)) || os.homedir();
   const cliRoot = resolveCursorCliRoot(resolvedHome, env);
   const binPath = findCursorCliBinary(env);
@@ -321,7 +325,7 @@ function syncCursorCliHarness({ rootDir, pluginId, version, env = process.env, h
   }
 
   const stopDir = resolveStopDir(cliRoot, resolvedHome);
-  const { pluginDest, copiedCount } = syncCursorRootTree({ rootDir, cursorRoot: cliRoot, pluginId, syncItems, stopDir });
+  const { pluginDest, copiedCount } = syncCursorRootTree({ rootDir, cursorRoot: cliRoot, pluginId, syncItems, stopDir, noHooks });
   return {
     harness: 'Cursor CLI (cursor-cli)',
     id: 'cursor-cli',
@@ -332,7 +336,9 @@ function syncCursorCliHarness({ rootDir, pluginId, version, env = process.env, h
     pruned: [],
     targets: [pluginDest],
     copiedCount,
-    action: `synced skills, agents, rules & hooks.json to ${cliRoot} -> v${version}`,
+    action: noHooks
+      ? `synced skills, agents & rules (hooks skipped) to ${cliRoot} -> v${version}`
+      : `synced skills, agents, rules & hooks.json to ${cliRoot} -> v${version}`,
   };
 }
 
